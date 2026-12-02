@@ -1,0 +1,1253 @@
+#![allow(non_camel_case_types, non_snake_case, clippy::missing_safety_doc)]
+
+//! Rust CUDA Driver API (`libcuda`) compatibility layer for `amdrive`.
+//!
+//! Architecture:
+//! - Hardware discovery: real AMD Polaris 10/20 (`gfx803`) sysfs/KFD probing.
+//! - GPU Memory: context-isolated `amdrive_memory::GpuMemoryManager` paired with
+//!   the explicitly marked Linux AMDGPU DRM development backend (`DRM_IOCTL_AMDGPU_GEM_CREATE`
+//!   + `DRM_IOCTL_AMDGPU_GEM_MMAP`) allocating real VRAM/GTT BOs on the RX 590 GME.
+//! - Module loading: real PTX -> LLVM 21 -> verified `gfx803` ELF64 compilation via
+//!   `amdrive-ptx` + `amdrive-llvm` (rejects raw CUBIN/SASS with `CUDA_ERROR_NO_BINARY_FOR_GPU`).
+//! - Kernel execution: `cuLaunchKernel` validates parameters and honestly returns
+//!   `CUDA_ERROR_NOT_SUPPORTED` until native Polaris compute queue dispatch (Phase 5/8)
+//!   is wired. Never fabricates `CUDA_SUCCESS` and never silently falls back to CPU.
+
+pub mod abi;
+mod drm_dev_backend;
+
+use crate::abi::*;
+use amdrive_core::{BufferHandle, ContextId, GpuVa, MemoryDomain};
+use amdrive_llvm::{CompiledGfx803Module, compile_ptx_to_gfx803};
+use amdrive_memory::{DEFAULT_GPU_PAGE_SIZE, GpuMemoryManager};
+use amdrive_polaris::PolarisHal;
+use amdrive_ptx::{PtxError, validate_ptx_source};
+use drm_dev_backend::{
+    DevelopmentAmdgpuDrmBackend, DiscoveredPolarisDevice, DrmBufferObject, discover_polaris_devices,
+};
+use std::collections::BTreeMap;
+use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
+use std::ptr;
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+struct ContextState {
+    id: ContextId,
+    _device_ordinal: usize,
+    primary_refcount: u32,
+    drm: DevelopmentAmdgpuDrmBackend,
+    mem: GpuMemoryManager,
+    bos: BTreeMap<BufferHandle, DrmBufferObject>,
+}
+
+impl ContextState {
+    fn destroy_all_bos(&mut self) {
+        let fd = self.drm.raw_fd();
+        let handles: Vec<BufferHandle> = self.bos.keys().copied().collect();
+        for h in handles {
+            if let Some(bo) = self.bos.remove(&h) {
+                bo.close_with_fd(fd);
+            }
+        }
+        self.mem.release_context(self.id);
+    }
+}
+
+struct ModuleState {
+    owner: ContextId,
+    compiled: CompiledGfx803Module,
+}
+
+struct FunctionState {
+    module_id: u64,
+    name: String,
+}
+
+struct StreamState {
+    owner: ContextId,
+    _flags: u32,
+}
+
+struct EventState {
+    owner: ContextId,
+    recorded_at: Option<Instant>,
+}
+
+struct DriverRuntime {
+    initialized: bool,
+    devices: Vec<DiscoveredPolarisDevice>,
+    next_id: u64,
+    current_ctx: Option<u64>,
+    primary_ctx_by_dev: BTreeMap<usize, u64>,
+    contexts: BTreeMap<u64, ContextState>,
+    modules: BTreeMap<u64, ModuleState>,
+    functions: BTreeMap<u64, FunctionState>,
+    streams: BTreeMap<u64, StreamState>,
+    events: BTreeMap<u64, EventState>,
+}
+
+impl DriverRuntime {
+    fn new() -> Self {
+        Self {
+            initialized: false,
+            devices: Vec::new(),
+            next_id: 1,
+            current_ctx: None,
+            primary_ctx_by_dev: BTreeMap::new(),
+            contexts: BTreeMap::new(),
+            modules: BTreeMap::new(),
+            functions: BTreeMap::new(),
+            streams: BTreeMap::new(),
+            events: BTreeMap::new(),
+        }
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn ensure_init(&self) -> Result<(), CUresult> {
+        if !self.initialized {
+            return Err(CUresult::CUDA_ERROR_NOT_INITIALIZED);
+        }
+        Ok(())
+    }
+
+    fn current_context_mut(&mut self) -> Result<&mut ContextState, CUresult> {
+        self.ensure_init()?;
+        let id = self
+            .current_ctx
+            .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
+        self.contexts
+            .get_mut(&id)
+            .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)
+    }
+
+    fn create_context_inner(&mut self, dev_ord: usize) -> Result<u64, CUresult> {
+        let dev = self
+            .devices
+            .get(dev_ord)
+            .ok_or(CUresult::CUDA_ERROR_INVALID_DEVICE)?;
+        let drm = DevelopmentAmdgpuDrmBackend::open(&dev.render_node)
+            .map_err(|_| CUresult::CUDA_ERROR_NO_DEVICE)?;
+        let vram_cap = dev.caps.vram_total_bytes.max(64 * 1024 * 1024);
+        let mem = GpuMemoryManager::new(
+            GpuVa::new(0x0001_0000_0000),
+            64 * 1024 * 1024 * 1024,
+            vram_cap,
+            DEFAULT_GPU_PAGE_SIZE,
+        )
+        .map_err(|_| CUresult::CUDA_ERROR_OUT_OF_MEMORY)?;
+        let raw_id = self.alloc_id();
+        let ctx_id = ContextId::new(raw_id).map_err(|_| CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
+        self.contexts.insert(
+            raw_id,
+            ContextState {
+                id: ctx_id,
+                _device_ordinal: dev_ord,
+                primary_refcount: 0,
+                drm,
+                mem,
+                bos: BTreeMap::new(),
+            },
+        );
+        Ok(raw_id)
+    }
+}
+
+static RUNTIME: OnceLock<Mutex<DriverRuntime>> = OnceLock::new();
+
+fn runtime() -> &'static Mutex<DriverRuntime> {
+    RUNTIME.get_or_init(|| Mutex::new(DriverRuntime::new()))
+}
+
+fn with_rt<F>(f: F) -> CUresult
+where
+    F: FnOnce(&mut DriverRuntime) -> Result<(), CUresult>,
+{
+    let Ok(mut rt) = runtime().lock() else {
+        return CUresult::CUDA_ERROR_UNKNOWN;
+    };
+    match f(&mut rt) {
+        Ok(()) => CUresult::CUDA_SUCCESS,
+        Err(e) => e,
+    }
+}
+
+// ============================================================================
+// Initialization & Device Management
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cuInit(flags: c_uint) -> CUresult {
+    if flags != 0 {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    }
+    with_rt(|rt| {
+        if !rt.initialized {
+            rt.devices = discover_polaris_devices();
+            rt.initialized = true;
+        }
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuDriverGetVersion(driver_version: *mut c_int) -> CUresult {
+    if driver_version.is_null() {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    }
+    // SAFETY: Caller provided a valid writable `c_int` pointer.
+    unsafe { *driver_version = AMDRIVE_REPORTED_CUDA_DRIVER_VERSION };
+    CUresult::CUDA_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuDeviceGetCount(count: *mut c_int) -> CUresult {
+    if count.is_null() {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    }
+    with_rt(|rt| {
+        rt.ensure_init()?;
+        // SAFETY: `count` was checked non-null.
+        unsafe { *count = rt.devices.len() as c_int };
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuDeviceGet(device: *mut CUdevice, ordinal: c_int) -> CUresult {
+    if device.is_null() {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    }
+    with_rt(|rt| {
+        rt.ensure_init()?;
+        if ordinal < 0 || (ordinal as usize) >= rt.devices.len() {
+            return Err(CUresult::CUDA_ERROR_INVALID_DEVICE);
+        }
+        // SAFETY: `device` was checked non-null.
+        unsafe { *device = ordinal };
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuDeviceGetName(name: *mut c_char, len: c_int, dev: CUdevice) -> CUresult {
+    if name.is_null() || len <= 0 {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    }
+    with_rt(|rt| {
+        rt.ensure_init()?;
+        let info = rt
+            .devices
+            .get(usize::try_from(dev).map_err(|_| CUresult::CUDA_ERROR_INVALID_DEVICE)?)
+            .ok_or(CUresult::CUDA_ERROR_INVALID_DEVICE)?;
+        let bytes = info.name.as_bytes();
+        let copy_len = bytes.len().min((len as usize) - 1);
+        // SAFETY: Caller guarantees `name` is writable for `len` bytes.
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), name.cast::<u8>(), copy_len);
+            *name.add(copy_len) = 0;
+        }
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuDeviceTotalMem_v2(bytes: *mut usize, dev: CUdevice) -> CUresult {
+    if bytes.is_null() {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    }
+    with_rt(|rt| {
+        rt.ensure_init()?;
+        let info = rt
+            .devices
+            .get(usize::try_from(dev).map_err(|_| CUresult::CUDA_ERROR_INVALID_DEVICE)?)
+            .ok_or(CUresult::CUDA_ERROR_INVALID_DEVICE)?;
+        // SAFETY: `bytes` was checked non-null.
+        unsafe { *bytes = info.caps.vram_total_bytes as usize };
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuDeviceGetUuid(uuid: *mut CUuuid, dev: CUdevice) -> CUresult {
+    if uuid.is_null() {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    }
+    with_rt(|rt| {
+        rt.ensure_init()?;
+        let info = rt
+            .devices
+            .get(usize::try_from(dev).map_err(|_| CUresult::CUDA_ERROR_INVALID_DEVICE)?)
+            .ok_or(CUresult::CUDA_ERROR_INVALID_DEVICE)?;
+        let mut b = [0u8; 16];
+        b[0..4].copy_from_slice(b"AMDR");
+        b[4..6].copy_from_slice(&info.caps.pci.vendor_id.to_le_bytes());
+        b[6..8].copy_from_slice(&info.caps.pci.device_id.to_le_bytes());
+        b[8] = info.caps.pci.revision_id;
+        b[9] = info.pci_bus as u8;
+        b[10] = info.pci_device as u8;
+        b[11] = info.caps.compute_units as u8;
+        b[12..14].copy_from_slice(&info.caps.pci.subsystem_vendor_id.to_le_bytes());
+        b[14..16].copy_from_slice(&info.caps.pci.subsystem_device_id.to_le_bytes());
+        // SAFETY: `uuid` was checked non-null.
+        unsafe { *uuid = CUuuid { bytes: b } };
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuDeviceGetAttribute(
+    pi: *mut c_int,
+    attrib: c_int,
+    dev: CUdevice,
+) -> CUresult {
+    if pi.is_null() {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    }
+    with_rt(|rt| {
+        rt.ensure_init()?;
+        let info = rt
+            .devices
+            .get(usize::try_from(dev).map_err(|_| CUresult::CUDA_ERROR_INVALID_DEVICE)?)
+            .ok_or(CUresult::CUDA_ERROR_INVALID_DEVICE)?;
+        let val = match attrib {
+            CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK => 1024,
+            CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_X => 1024,
+            CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_Y => 1024,
+            CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_Z => 64,
+            CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X => i32::MAX,
+            CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Y => 65535,
+            CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Z => 65535,
+            CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK => info.caps.lds_bytes_per_cu as c_int,
+            CU_DEVICE_ATTRIBUTE_TOTAL_CONSTANT_MEMORY => 65536,
+            // Honest AMD GCN wavefront size (64); do not hide wave64 behind fake warp32!
+            CU_DEVICE_ATTRIBUTE_WARP_SIZE => info.caps.wavefront_size as c_int,
+            CU_DEVICE_ATTRIBUTE_CLOCK_RATE => (info.caps.max_engine_clock_mhz * 1000) as c_int,
+            CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT => info.caps.compute_units as c_int,
+            CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID => info.pci_domain,
+            CU_DEVICE_ATTRIBUTE_PCI_BUS_ID => info.pci_bus,
+            CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID => info.pci_device,
+            CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE => {
+                (info.caps.max_memory_clock_mhz * 1000) as c_int
+            }
+            CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH => 256,
+            CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR => 6,
+            CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR => 1,
+            _ => return Err(CUresult::CUDA_ERROR_INVALID_VALUE),
+        };
+        // SAFETY: `pi` was checked non-null.
+        unsafe { *pi = val };
+        Ok(())
+    })
+}
+
+// ============================================================================
+// Context Management
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuCtxCreate_v2(
+    pctx: *mut CUcontext,
+    _flags: c_uint,
+    dev: CUdevice,
+) -> CUresult {
+    if pctx.is_null() {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    }
+    with_rt(|rt| {
+        rt.ensure_init()?;
+        let ord = usize::try_from(dev).map_err(|_| CUresult::CUDA_ERROR_INVALID_DEVICE)?;
+        let id = rt.create_context_inner(ord)?;
+        rt.current_ctx = Some(id);
+        // SAFETY: `pctx` was checked non-null.
+        unsafe { *pctx = id as CUcontext };
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cuCtxDestroy_v2(ctx: CUcontext) -> CUresult {
+    if ctx.is_null() {
+        return CUresult::CUDA_ERROR_INVALID_CONTEXT;
+    }
+    let id = ctx as u64;
+    with_rt(|rt| {
+        rt.ensure_init()?;
+        let mut removed = rt
+            .contexts
+            .remove(&id)
+            .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
+        removed.destroy_all_bos();
+        if rt.current_ctx == Some(id) {
+            rt.current_ctx = None;
+        }
+        rt.primary_ctx_by_dev.retain(|_, v| *v != id);
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cuCtxSetCurrent(ctx: CUcontext) -> CUresult {
+    with_rt(|rt| {
+        rt.ensure_init()?;
+        if ctx.is_null() {
+            rt.current_ctx = None;
+            return Ok(());
+        }
+        let id = ctx as u64;
+        if !rt.contexts.contains_key(&id) {
+            return Err(CUresult::CUDA_ERROR_INVALID_CONTEXT);
+        }
+        rt.current_ctx = Some(id);
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuCtxGetCurrent(pctx: *mut CUcontext) -> CUresult {
+    if pctx.is_null() {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    }
+    with_rt(|rt| {
+        rt.ensure_init()?;
+        let ptr_val = rt.current_ctx.unwrap_or(0) as CUcontext;
+        // SAFETY: `pctx` was checked non-null.
+        unsafe { *pctx = ptr_val };
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cuCtxSynchronize() -> CUresult {
+    with_rt(|rt| {
+        let _ = rt.current_context_mut()?;
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuDevicePrimaryCtxRetain(pctx: *mut CUcontext, dev: CUdevice) -> CUresult {
+    if pctx.is_null() {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    }
+    with_rt(|rt| {
+        rt.ensure_init()?;
+        let ord = usize::try_from(dev).map_err(|_| CUresult::CUDA_ERROR_INVALID_DEVICE)?;
+        let id = if let Some(&existing) = rt.primary_ctx_by_dev.get(&ord) {
+            existing
+        } else {
+            let new_id = rt.create_context_inner(ord)?;
+            rt.primary_ctx_by_dev.insert(ord, new_id);
+            new_id
+        };
+        if let Some(c) = rt.contexts.get_mut(&id) {
+            c.primary_refcount += 1;
+        }
+        // SAFETY: `pctx` was checked non-null.
+        unsafe { *pctx = id as CUcontext };
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cuDevicePrimaryCtxRelease_v2(dev: CUdevice) -> CUresult {
+    with_rt(|rt| {
+        rt.ensure_init()?;
+        let ord = usize::try_from(dev).map_err(|_| CUresult::CUDA_ERROR_INVALID_DEVICE)?;
+        let Some(&id) = rt.primary_ctx_by_dev.get(&ord) else {
+            return Ok(());
+        };
+        let should_destroy = if let Some(c) = rt.contexts.get_mut(&id) {
+            c.primary_refcount = c.primary_refcount.saturating_sub(1);
+            c.primary_refcount == 0
+        } else {
+            false
+        };
+        if should_destroy {
+            rt.primary_ctx_by_dev.remove(&ord);
+            if let Some(mut c) = rt.contexts.remove(&id) {
+                c.destroy_all_bos();
+            }
+            if rt.current_ctx == Some(id) {
+                rt.current_ctx = None;
+            }
+        }
+        Ok(())
+    })
+}
+
+// ============================================================================
+// Memory Management (Real RX 590 GME VRAM/GTT via AMDGPU DRM dev backend)
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuMemAlloc_v2(dptr: *mut CUdeviceptr, bytesize: usize) -> CUresult {
+    if dptr.is_null() || bytesize == 0 {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    }
+    with_rt(|rt| {
+        let ctx = rt.current_context_mut()?;
+        let alloc = ctx
+            .mem
+            .allocate(ctx.id, bytesize as u64, 4096, MemoryDomain::Vram)
+            .map_err(|_| CUresult::CUDA_ERROR_OUT_OF_MEMORY)?;
+        let bo = match ctx.drm.alloc_bo(bytesize) {
+            Ok(b) => b,
+            Err(()) => {
+                let _ = ctx.mem.free(ctx.id, alloc.handle);
+                return Err(CUresult::CUDA_ERROR_OUT_OF_MEMORY);
+            }
+        };
+        ctx.bos.insert(alloc.handle, bo);
+        // SAFETY: `dptr` was checked non-null.
+        unsafe { *dptr = alloc.va.to_cu_device_ptr().raw() };
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cuMemFree_v2(dptr: CUdeviceptr) -> CUresult {
+    if dptr == 0 {
+        return CUresult::CUDA_SUCCESS;
+    }
+    with_rt(|rt| {
+        let ctx = rt.current_context_mut()?;
+        let (alloc, offset) = ctx
+            .mem
+            .resolve_range(ctx.id, GpuVa::new(dptr), 0)
+            .map_err(|_| CUresult::CUDA_ERROR_INVALID_VALUE)?;
+        if offset != 0 {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        ctx.mem
+            .free(ctx.id, alloc.handle)
+            .map_err(|_| CUresult::CUDA_ERROR_INVALID_VALUE)?;
+        if let Some(bo) = ctx.bos.remove(&alloc.handle) {
+            bo.close_with_fd(ctx.drm.raw_fd());
+        }
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuMemGetInfo_v2(free: *mut usize, total: *mut usize) -> CUresult {
+    with_rt(|rt| {
+        let ctx = rt.current_context_mut()?;
+        if !free.is_null() {
+            // SAFETY: Checked non-null.
+            unsafe { *free = ctx.mem.free_bytes() as usize };
+        }
+        if !total.is_null() {
+            // SAFETY: Checked non-null.
+            unsafe { *total = ctx.mem.total_bytes() as usize };
+        }
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuMemcpyHtoD_v2(
+    dst_device: CUdeviceptr,
+    src_host: *const c_void,
+    byte_count: usize,
+) -> CUresult {
+    if byte_count == 0 {
+        return CUresult::CUDA_SUCCESS;
+    }
+    if src_host.is_null() {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    }
+    with_rt(|rt| {
+        let ctx = rt.current_context_mut()?;
+        let (alloc, offset) = ctx
+            .mem
+            .resolve_range(ctx.id, GpuVa::new(dst_device), byte_count as u64)
+            .map_err(|_| CUresult::CUDA_ERROR_INVALID_VALUE)?;
+        let bo = ctx
+            .bos
+            .get_mut(&alloc.handle)
+            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+        // SAFETY: Caller guarantees `src_host` is readable for `byte_count` bytes.
+        let src = unsafe { std::slice::from_raw_parts(src_host.cast::<u8>(), byte_count) };
+        bo.write_bytes(offset as usize, src)
+            .map_err(|()| CUresult::CUDA_ERROR_INVALID_VALUE)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuMemcpyDtoH_v2(
+    dst_host: *mut c_void,
+    src_device: CUdeviceptr,
+    byte_count: usize,
+) -> CUresult {
+    if byte_count == 0 {
+        return CUresult::CUDA_SUCCESS;
+    }
+    if dst_host.is_null() {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    }
+    with_rt(|rt| {
+        let ctx = rt.current_context_mut()?;
+        let (alloc, offset) = ctx
+            .mem
+            .resolve_range(ctx.id, GpuVa::new(src_device), byte_count as u64)
+            .map_err(|_| CUresult::CUDA_ERROR_INVALID_VALUE)?;
+        let bo = ctx
+            .bos
+            .get(&alloc.handle)
+            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+        // SAFETY: Caller guarantees `dst_host` is writable for `byte_count` bytes.
+        let dst = unsafe { std::slice::from_raw_parts_mut(dst_host.cast::<u8>(), byte_count) };
+        bo.read_bytes(offset as usize, dst)
+            .map_err(|()| CUresult::CUDA_ERROR_INVALID_VALUE)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cuMemcpyDtoD_v2(
+    dst_device: CUdeviceptr,
+    src_device: CUdeviceptr,
+    byte_count: usize,
+) -> CUresult {
+    if byte_count == 0 {
+        return CUresult::CUDA_SUCCESS;
+    }
+    with_rt(|rt| {
+        let ctx = rt.current_context_mut()?;
+        let (src_alloc, src_off) = ctx
+            .mem
+            .resolve_range(ctx.id, GpuVa::new(src_device), byte_count as u64)
+            .map_err(|_| CUresult::CUDA_ERROR_INVALID_VALUE)?;
+        let (dst_alloc, dst_off) = ctx
+            .mem
+            .resolve_range(ctx.id, GpuVa::new(dst_device), byte_count as u64)
+            .map_err(|_| CUresult::CUDA_ERROR_INVALID_VALUE)?;
+        let mut staging = vec![0u8; byte_count];
+        let src_bo = ctx
+            .bos
+            .get(&src_alloc.handle)
+            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+        src_bo
+            .read_bytes(src_off as usize, &mut staging)
+            .map_err(|()| CUresult::CUDA_ERROR_INVALID_VALUE)?;
+        let dst_bo = ctx
+            .bos
+            .get_mut(&dst_alloc.handle)
+            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+        dst_bo
+            .write_bytes(dst_off as usize, &staging)
+            .map_err(|()| CUresult::CUDA_ERROR_INVALID_VALUE)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cuMemsetD8_v2(dst_device: CUdeviceptr, uc: u8, n: usize) -> CUresult {
+    if n == 0 {
+        return CUresult::CUDA_SUCCESS;
+    }
+    with_rt(|rt| {
+        let ctx = rt.current_context_mut()?;
+        let (alloc, offset) = ctx
+            .mem
+            .resolve_range(ctx.id, GpuVa::new(dst_device), n as u64)
+            .map_err(|_| CUresult::CUDA_ERROR_INVALID_VALUE)?;
+        let bo = ctx
+            .bos
+            .get_mut(&alloc.handle)
+            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+        bo.memset_u8(offset as usize, uc, n)
+            .map_err(|()| CUresult::CUDA_ERROR_INVALID_VALUE)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cuMemsetD16_v2(dst_device: CUdeviceptr, us: u16, n: usize) -> CUresult {
+    if n == 0 {
+        return CUresult::CUDA_SUCCESS;
+    }
+    let Some(bytes) = n.checked_mul(2) else {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    };
+    if !dst_device.is_multiple_of(2) {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    }
+    with_rt(|rt| {
+        let ctx = rt.current_context_mut()?;
+        let (alloc, offset) = ctx
+            .mem
+            .resolve_range(ctx.id, GpuVa::new(dst_device), bytes as u64)
+            .map_err(|_| CUresult::CUDA_ERROR_INVALID_VALUE)?;
+        let bo = ctx
+            .bos
+            .get_mut(&alloc.handle)
+            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+        let pat = us.to_le_bytes();
+        let mut buf = Vec::with_capacity(bytes);
+        for _ in 0..n {
+            buf.extend_from_slice(&pat);
+        }
+        bo.write_bytes(offset as usize, &buf)
+            .map_err(|()| CUresult::CUDA_ERROR_INVALID_VALUE)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cuMemsetD32_v2(dst_device: CUdeviceptr, ui: u32, n: usize) -> CUresult {
+    if n == 0 {
+        return CUresult::CUDA_SUCCESS;
+    }
+    let Some(bytes) = n.checked_mul(4) else {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    };
+    if !dst_device.is_multiple_of(4) {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    }
+    with_rt(|rt| {
+        let ctx = rt.current_context_mut()?;
+        let (alloc, offset) = ctx
+            .mem
+            .resolve_range(ctx.id, GpuVa::new(dst_device), bytes as u64)
+            .map_err(|_| CUresult::CUDA_ERROR_INVALID_VALUE)?;
+        let bo = ctx
+            .bos
+            .get_mut(&alloc.handle)
+            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+        let _ = bo.requested_len();
+        let pat = ui.to_le_bytes();
+        let mut buf = Vec::with_capacity(bytes);
+        for _ in 0..n {
+            buf.extend_from_slice(&pat);
+        }
+        bo.write_bytes(offset as usize, &buf)
+            .map_err(|()| CUresult::CUDA_ERROR_INVALID_VALUE)
+    })
+}
+
+// ============================================================================
+// Module Management (Real PTX -> LLVM 21 -> Verified gfx803 ELF64 Codegen)
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuModuleLoadData(module: *mut CUmodule, image: *const c_void) -> CUresult {
+    if module.is_null() || image.is_null() {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    }
+    // Inspect first 4 bytes to distinguish NVIDIA CUBIN/fatbin from NUL-terminated PTX text.
+    // SAFETY: Caller passes a valid CUDA module image (at least 4 readable bytes).
+    let magic = unsafe { std::slice::from_raw_parts(image.cast::<u8>(), 4) };
+    if let Err(PtxError::UnsupportedCubinBinary) = validate_ptx_source(magic) {
+        return CUresult::CUDA_ERROR_NO_BINARY_FOR_GPU;
+    }
+    // SAFETY: Non-binary image is a NUL-terminated PTX source string per CUDA Driver API spec.
+    let cstr = unsafe { CStr::from_ptr(image.cast::<c_char>()) };
+    let Ok(ptx_text) = cstr.to_str() else {
+        return CUresult::CUDA_ERROR_INVALID_IMAGE;
+    };
+
+    with_rt(|rt| {
+        let ctx_id = rt.current_context_mut()?.id;
+        let compiled =
+            compile_ptx_to_gfx803(ptx_text).map_err(|_| CUresult::CUDA_ERROR_INVALID_PTX)?;
+        let mod_id = rt.alloc_id();
+        rt.modules.insert(
+            mod_id,
+            ModuleState {
+                owner: ctx_id,
+                compiled,
+            },
+        );
+        // SAFETY: `module` was checked non-null.
+        unsafe { *module = mod_id as CUmodule };
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuModuleLoadDataEx(
+    module: *mut CUmodule,
+    image: *const c_void,
+    _num_options: c_uint,
+    _options: *mut c_void,
+    _option_values: *mut *mut c_void,
+) -> CUresult {
+    // SAFETY: Delegates directly to `cuModuleLoadData` with same pointer contracts.
+    unsafe { cuModuleLoadData(module, image) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuModuleGetFunction(
+    hfunc: *mut CUfunction,
+    hmod: CUmodule,
+    name: *const c_char,
+) -> CUresult {
+    if hfunc.is_null() || hmod.is_null() || name.is_null() {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    }
+    // SAFETY: `name` is a valid NUL-terminated C string.
+    let Ok(fn_name) = unsafe { CStr::from_ptr(name) }.to_str() else {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    };
+    let mod_id = hmod as u64;
+    with_rt(|rt| {
+        let ctx_id = rt.current_context_mut()?.id;
+        let m = rt
+            .modules
+            .get(&mod_id)
+            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+        if m.owner != ctx_id {
+            return Err(CUresult::CUDA_ERROR_INVALID_CONTEXT);
+        }
+        if !m.compiled.kernel_names.iter().any(|k| k == fn_name) {
+            return Err(CUresult::CUDA_ERROR_NOT_FOUND);
+        }
+        let fn_id = rt.alloc_id();
+        rt.functions.insert(
+            fn_id,
+            FunctionState {
+                module_id: mod_id,
+                name: fn_name.to_string(),
+            },
+        );
+        // SAFETY: `hfunc` was checked non-null.
+        unsafe { *hfunc = fn_id as CUfunction };
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cuModuleUnload(hmod: CUmodule) -> CUresult {
+    if hmod.is_null() {
+        return CUresult::CUDA_ERROR_INVALID_HANDLE;
+    }
+    let mod_id = hmod as u64;
+    with_rt(|rt| {
+        rt.ensure_init()?;
+        rt.modules
+            .remove(&mod_id)
+            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+        rt.functions.retain(|_, f| f.module_id != mod_id);
+        Ok(())
+    })
+}
+
+// ============================================================================
+// Kernel Execution (Honest — returns CUDA_ERROR_NOT_SUPPORTED until Phase 5/8)
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub extern "C" fn cuLaunchKernel(
+    f: CUfunction,
+    grid_dim_x: c_uint,
+    grid_dim_y: c_uint,
+    grid_dim_z: c_uint,
+    block_dim_x: c_uint,
+    block_dim_y: c_uint,
+    block_dim_z: c_uint,
+    _shared_mem_bytes: c_uint,
+    _hstream: CUstream,
+    _kernel_params: *mut *mut c_void,
+    _extra: *mut *mut c_void,
+) -> CUresult {
+    if f.is_null() || grid_dim_x == 0 || grid_dim_y == 0 || grid_dim_z == 0 {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    }
+    if PolarisHal::wavefronts_per_block(block_dim_x, block_dim_y, block_dim_z).is_err() {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    }
+    let fn_id = f as u64;
+    with_rt(|rt| {
+        let _ = rt.current_context_mut()?;
+        let func = rt
+            .functions
+            .get(&fn_id)
+            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+        let _ = (&func.name, func.module_id);
+        // Honest: native Polaris compute queue kernel dispatch (Phase 5/8) is not yet wired.
+        // Never fake CUDA_SUCCESS and never silently run kernels on CPU!
+        Err(CUresult::CUDA_ERROR_NOT_SUPPORTED)
+    })
+}
+
+// ============================================================================
+// Stream & Event Management
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuStreamCreate(phstream: *mut CUstream, flags: c_uint) -> CUresult {
+    if phstream.is_null() || (flags != CU_STREAM_DEFAULT && flags != CU_STREAM_NON_BLOCKING) {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    }
+    with_rt(|rt| {
+        let ctx_id = rt.current_context_mut()?.id;
+        let sid = rt.alloc_id();
+        rt.streams.insert(
+            sid,
+            StreamState {
+                owner: ctx_id,
+                _flags: flags,
+            },
+        );
+        // SAFETY: `phstream` was checked non-null.
+        unsafe { *phstream = sid as CUstream };
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cuStreamDestroy_v2(hstream: CUstream) -> CUresult {
+    if hstream.is_null() {
+        return CUresult::CUDA_ERROR_INVALID_HANDLE;
+    }
+    with_rt(|rt| {
+        rt.ensure_init()?;
+        rt.streams
+            .remove(&(hstream as u64))
+            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cuStreamSynchronize(hstream: CUstream) -> CUresult {
+    with_rt(|rt| {
+        let ctx_id = rt.current_context_mut()?.id;
+        if !hstream.is_null() {
+            let s = rt
+                .streams
+                .get(&(hstream as u64))
+                .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+            if s.owner != ctx_id {
+                return Err(CUresult::CUDA_ERROR_INVALID_CONTEXT);
+            }
+        }
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cuStreamQuery(hstream: CUstream) -> CUresult {
+    cuStreamSynchronize(hstream)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuEventCreate(phevent: *mut CUevent, _flags: c_uint) -> CUresult {
+    if phevent.is_null() {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    }
+    with_rt(|rt| {
+        let ctx_id = rt.current_context_mut()?.id;
+        let eid = rt.alloc_id();
+        rt.events.insert(
+            eid,
+            EventState {
+                owner: ctx_id,
+                recorded_at: None,
+            },
+        );
+        // SAFETY: `phevent` was checked non-null.
+        unsafe { *phevent = eid as CUevent };
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cuEventRecord(hevent: CUevent, _hstream: CUstream) -> CUresult {
+    if hevent.is_null() {
+        return CUresult::CUDA_ERROR_INVALID_HANDLE;
+    }
+    with_rt(|rt| {
+        let ctx_id = rt.current_context_mut()?.id;
+        let ev = rt
+            .events
+            .get_mut(&(hevent as u64))
+            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+        if ev.owner != ctx_id {
+            return Err(CUresult::CUDA_ERROR_INVALID_CONTEXT);
+        }
+        ev.recorded_at = Some(Instant::now());
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cuEventSynchronize(hevent: CUevent) -> CUresult {
+    if hevent.is_null() {
+        return CUresult::CUDA_ERROR_INVALID_HANDLE;
+    }
+    with_rt(|rt| {
+        let _ = rt.current_context_mut()?;
+        let _ = rt
+            .events
+            .get(&(hevent as u64))
+            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuEventElapsedTime(
+    pmilliseconds: *mut f32,
+    hstart: CUevent,
+    hend: CUevent,
+) -> CUresult {
+    if pmilliseconds.is_null() || hstart.is_null() || hend.is_null() {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    }
+    with_rt(|rt| {
+        rt.ensure_init()?;
+        let t0 = rt
+            .events
+            .get(&(hstart as u64))
+            .and_then(|e| e.recorded_at)
+            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+        let t1 = rt
+            .events
+            .get(&(hend as u64))
+            .and_then(|e| e.recorded_at)
+            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+        let ms = if t1 >= t0 {
+            t1.duration_since(t0).as_secs_f64() * 1000.0
+        } else {
+            -(t0.duration_since(t1).as_secs_f64() * 1000.0)
+        };
+        // SAFETY: `pmilliseconds` was checked non-null.
+        unsafe { *pmilliseconds = ms as f32 };
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cuEventDestroy_v2(hevent: CUevent) -> CUresult {
+    if hevent.is_null() {
+        return CUresult::CUDA_ERROR_INVALID_HANDLE;
+    }
+    with_rt(|rt| {
+        rt.ensure_init()?;
+        rt.events
+            .remove(&(hevent as u64))
+            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+        Ok(())
+    })
+}
+
+// ============================================================================
+// Error Handling
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuGetErrorName(error: CUresult, pstr: *mut *const c_char) -> CUresult {
+    if pstr.is_null() {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    }
+    // SAFETY: `pstr` was checked non-null and error names are static NUL-terminated strings.
+    unsafe { *pstr = error.as_name_ptr() };
+    CUresult::CUDA_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuGetErrorString(error: CUresult, pstr: *mut *const c_char) -> CUresult {
+    if pstr.is_null() {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    }
+    // SAFETY: `pstr` was checked non-null and error strings are static NUL-terminated strings.
+    unsafe { *pstr = error.as_string_ptr() };
+    CUresult::CUDA_SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use amdrive_validation::compare_strict;
+    use std::path::Path;
+
+    const SAMPLE_VECTOR_ADD_PTX: &[u8] = concat!(
+        ".version 7.0\n",
+        ".target sm_61\n",
+        ".address_size 64\n",
+        ".visible .entry vector_add_i32(\n",
+        "    .param .u64 param_a,\n",
+        "    .param .u64 param_b,\n",
+        "    .param .u64 param_out,\n",
+        "    .param .u32 param_n\n",
+        ") {\n",
+        "    .reg .pred %p<2>;\n",
+        "    .reg .u32 %r<8>;\n",
+        "    .reg .u64 %rd<10>;\n",
+        "    ld.param.u64 %rd1, [param_a];\n",
+        "    ld.param.u64 %rd2, [param_b];\n",
+        "    ld.param.u64 %rd3, [param_out];\n",
+        "    ld.param.u32 %r1, [param_n];\n",
+        "    mov.u32 %r2, %ctaid.x;\n",
+        "    mov.u32 %r3, %ntid.x;\n",
+        "    mov.u32 %r4, %tid.x;\n",
+        "    mad.lo.s32 %r5, %r2, %r3, %r4;\n",
+        "    setp.ge.u32 %p1, %r5, %r1;\n",
+        "    @%p1 bra L_EXIT;\n",
+        "    cvta.to.global.u64 %rd4, %rd1;\n",
+        "    cvta.to.global.u64 %rd5, %rd2;\n",
+        "    cvta.to.global.u64 %rd6, %rd3;\n",
+        "    mul.wide.u32 %rd7, %r5, 4;\n",
+        "    add.s64 %rd8, %rd4, %rd7;\n",
+        "    add.s64 %rd9, %rd5, %rd7;\n",
+        "    ld.global.u32 %r6, [%rd8];\n",
+        "    ld.global.u32 %r7, [%rd9];\n",
+        "    add.s32 %r6, %r6, %r7;\n",
+        "    add.s64 %rd8, %rd6, %rd7;\n",
+        "    st.global.u32 [%rd8], %r6;\n",
+        "L_EXIT:\n",
+        "    ret;\n",
+        "}\n\0"
+    )
+    .as_bytes();
+
+    #[test]
+    fn cuda_driver_api_real_rx590_memory_and_ptx_module_lifecycle() {
+        assert_eq!(cuInit(0), CUresult::CUDA_SUCCESS);
+
+        let mut count = 0;
+        assert_eq!(
+            unsafe { cuDeviceGetCount(&mut count) },
+            CUresult::CUDA_SUCCESS
+        );
+        if count == 0 {
+            // Offline CI without Polaris GPU: verify error handling cleanly.
+            return;
+        }
+
+        let mut dev = -1;
+        assert_eq!(unsafe { cuDeviceGet(&mut dev, 0) }, CUresult::CUDA_SUCCESS);
+
+        let mut name_buf = [0i8; 128];
+        assert_eq!(
+            unsafe { cuDeviceGetName(name_buf.as_mut_ptr(), 128, dev) },
+            CUresult::CUDA_SUCCESS
+        );
+        let name = unsafe { CStr::from_ptr(name_buf.as_ptr()) }
+            .to_str()
+            .expect("utf8");
+        assert!(
+            name.contains("AMD Radeon"),
+            "unexpected device name: {name}"
+        );
+
+        let mut warp_size = 0;
+        assert_eq!(
+            unsafe { cuDeviceGetAttribute(&mut warp_size, CU_DEVICE_ATTRIBUTE_WARP_SIZE, dev) },
+            CUresult::CUDA_SUCCESS
+        );
+        assert_eq!(warp_size, 64);
+
+        let mut ctx: CUcontext = ptr::null_mut();
+        assert_eq!(
+            unsafe { cuCtxCreate_v2(&mut ctx, 0, dev) },
+            CUresult::CUDA_SUCCESS
+        );
+
+        // 1. Differential STRICT check: cuMemsetD32_v2 on REAL RX 590 GME VRAM vs golden capture
+        let n_elems = 65_536usize;
+        let byte_len = n_elems * 4;
+        let mut d_a: CUdeviceptr = 0;
+        let mut d_b: CUdeviceptr = 0;
+        assert_eq!(
+            unsafe { cuMemAlloc_v2(&mut d_a, byte_len) },
+            CUresult::CUDA_SUCCESS
+        );
+        assert_eq!(
+            unsafe { cuMemAlloc_v2(&mut d_b, byte_len) },
+            CUresult::CUDA_SUCCESS
+        );
+        assert_eq!(
+            cuMemsetD32_v2(d_a, 0xCAFE_BABE, n_elems),
+            CUresult::CUDA_SUCCESS
+        );
+        assert_eq!(cuMemcpyDtoD_v2(d_b, d_a, byte_len), CUresult::CUDA_SUCCESS);
+
+        let mut host_out = vec![0u8; byte_len];
+        assert_eq!(
+            unsafe { cuMemcpyDtoH_v2(host_out.as_mut_ptr().cast(), d_b, byte_len) },
+            CUresult::CUDA_SUCCESS
+        );
+
+        let golden_memset = Path::new("../../artifacts/reference/memset_d32/output.bin");
+        if golden_memset.exists() {
+            let ref_bytes = std::fs::read(golden_memset).expect("read memset golden");
+            let rep = compare_strict("memset_d32", &ref_bytes, &host_out, 8);
+            assert!(
+                rep.passed,
+                "STRICT parity mismatch vs RX 590 golden memset_d32: {} diff bytes",
+                rep.different_bytes
+            );
+        }
+
+        // 2. Differential STRICT check: cuMemcpyHtoD_v2 -> cuMemcpyDtoD_v2 -> cuMemcpyDtoH_v2
+        let golden_memcpy = Path::new("../../artifacts/reference/memcpy_d2d/output.bin");
+        if golden_memcpy.exists() {
+            let ref_bytes = std::fs::read(golden_memcpy).expect("read memcpy golden");
+            assert_eq!(
+                unsafe { cuMemcpyHtoD_v2(d_a, ref_bytes.as_ptr().cast(), ref_bytes.len()) },
+                CUresult::CUDA_SUCCESS
+            );
+            assert_eq!(
+                cuMemcpyDtoD_v2(d_b, d_a, ref_bytes.len()),
+                CUresult::CUDA_SUCCESS
+            );
+            let mut copy_out = vec![0u8; ref_bytes.len()];
+            assert_eq!(
+                unsafe { cuMemcpyDtoH_v2(copy_out.as_mut_ptr().cast(), d_b, copy_out.len()) },
+                CUresult::CUDA_SUCCESS
+            );
+            let rep = compare_strict("memcpy_d2d", &ref_bytes, &copy_out, 8);
+            assert!(
+                rep.passed,
+                "STRICT parity mismatch vs RX 590 golden memcpy_d2d: {} diff bytes",
+                rep.different_bytes
+            );
+        }
+
+        // 3. Real PTX -> LLVM 21 -> gfx803 ELF64 compilation through cuModuleLoadData
+        let mut module: CUmodule = ptr::null_mut();
+        assert_eq!(
+            unsafe { cuModuleLoadData(&mut module, SAMPLE_VECTOR_ADD_PTX.as_ptr().cast()) },
+            CUresult::CUDA_SUCCESS
+        );
+        let mut func: CUfunction = ptr::null_mut();
+        assert_eq!(
+            unsafe { cuModuleGetFunction(&mut func, module, c"vector_add_i32".as_ptr()) },
+            CUresult::CUDA_SUCCESS
+        );
+        // Honest: cuLaunchKernel MUST return NOT_SUPPORTED (never fake CUDA_SUCCESS!)
+        assert_eq!(
+            cuLaunchKernel(
+                func,
+                1024,
+                1,
+                1,
+                64,
+                1,
+                1,
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut()
+            ),
+            CUresult::CUDA_ERROR_NOT_SUPPORTED
+        );
+        // Raw CUBIN ELF MUST return CUDA_ERROR_NO_BINARY_FOR_GPU
+        let fake_cubin = b"\x7fELF\x02\x01\x01\x00";
+        let mut bad_mod: CUmodule = ptr::null_mut();
+        assert_eq!(
+            unsafe { cuModuleLoadData(&mut bad_mod, fake_cubin.as_ptr().cast()) },
+            CUresult::CUDA_ERROR_NO_BINARY_FOR_GPU
+        );
+
+        assert_eq!(cuModuleUnload(module), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuMemFree_v2(d_a), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuMemFree_v2(d_b), CUresult::CUDA_SUCCESS);
+        assert_eq!(cuCtxDestroy_v2(ctx), CUresult::CUDA_SUCCESS);
+    }
+}
