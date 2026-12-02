@@ -38,9 +38,20 @@ use std::ptr;
 use std::sync::{Mutex, OnceLock};
 use std::thread::ThreadId;
 use std::time::Instant;
+pub use vulkan_dev_backend::{
+    BufferMemoryKind, StagingPoolStats, VulkanHeapInfo, VulkanMemoryTypeInfo,
+};
 use vulkan_dev_backend::{DevelopmentVulkanComputeBackend, VulkanBuffer, VulkanComputePipeline};
 
 type PipelineCacheKey = (u64, String, [u32; 3]);
+
+#[derive(Clone, Copy, Debug)]
+struct HostPinnedEntry {
+    handle: BufferHandle,
+    gpu_va: CUdeviceptr,
+    size: usize,
+    _flags: u32,
+}
 
 struct ContextState {
     id: ContextId,
@@ -48,13 +59,38 @@ struct ContextState {
     primary_refcount: u32,
     vk: DevelopmentVulkanComputeBackend,
     mem: GpuMemoryManager,
+    vram_total_bytes: u64,
+    gtt_total_bytes: u64,
+    device_vram_allocated: u64,
+    pinned_host_bytes: u64,
+    pure_device_local_allocs: u64,
+    bar2_fallback_allocs: u64,
     buffers: BTreeMap<BufferHandle, VulkanBuffer>,
-    /// Pinned host allocations keyed by host pointer address: `(handle, gpu_va, flags)`.
-    host_allocs: BTreeMap<usize, (BufferHandle, CUdeviceptr, u32)>,
+    /// Pinned host allocations keyed by host pointer base address.
+    host_allocs: BTreeMap<usize, HostPinnedEntry>,
     pipelines: BTreeMap<PipelineCacheKey, (VulkanComputePipeline, CompiledSpirvKernel)>,
 }
 
 impl ContextState {
+    fn resolve_pinned_host_range(
+        &self,
+        host_addr: usize,
+        byte_count: usize,
+    ) -> Option<(BufferHandle, CUdeviceptr, u64)> {
+        let (&base, &entry) = self.host_allocs.range(..=host_addr).next_back()?;
+        let offset = host_addr - base;
+        let end = offset.checked_add(byte_count)?;
+        if end <= entry.size {
+            Some((
+                entry.handle,
+                entry.gpu_va.saturating_add(offset as u64),
+                offset as u64,
+            ))
+        } else {
+            None
+        }
+    }
+
     fn destroy_all_resources(&mut self) {
         let _ = self.vk.synchronize();
         let pipe_keys: Vec<PipelineCacheKey> = self.pipelines.keys().cloned().collect();
@@ -70,6 +106,9 @@ impl ContextState {
                 self.vk.destroy_buffer(buf);
             }
         }
+        self.vk.destroy_staging_pool();
+        self.device_vram_allocated = 0;
+        self.pinned_host_bytes = 0;
         self.mem.release_context(self.id);
     }
 
@@ -132,6 +171,68 @@ pub fn current_context_gpu_telemetry() -> Option<ContextGpuTelemetry> {
         vk_device_name: ctx.vk.device_name.clone(),
         total_gpu_dispatches: ctx.vk.total_gpu_dispatches,
         last_gpu_dispatch_ns: ctx.vk.last_gpu_dispatch_ns,
+    })
+}
+
+/// Read-only memory architecture, staging pool, and budget telemetry for the current CUDA context.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContextMemoryTelemetry {
+    pub vk_device_name: String,
+    pub heaps: Vec<VulkanHeapInfo>,
+    pub memory_types: Vec<VulkanMemoryTypeInfo>,
+    pub vram_total_bytes: u64,
+    pub device_vram_allocated: u64,
+    pub pinned_host_bytes: u64,
+    pub staging_pool: StagingPoolStats,
+    pub pure_device_local_allocs: u64,
+    pub bar2_fallback_allocs: u64,
+    pub staged_h2d_transfers: u64,
+    pub staged_d2h_transfers: u64,
+    pub direct_pinned_dma_transfers: u64,
+}
+
+/// Physical Vulkan backing placement metadata for a live `CUdeviceptr`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BufferPlacementInfo {
+    pub memory_kind: BufferMemoryKind,
+    pub memory_type_index: u32,
+    pub allocated_size: u64,
+    pub is_cpu_mapped: bool,
+}
+
+/// Returns Vulkan heap/type layout, VRAM/GTT budgets, and staging pool counters for the active context.
+pub fn current_context_memory_telemetry() -> Option<ContextMemoryTelemetry> {
+    let rt = runtime().lock().ok()?;
+    let ctx_id = rt.current_ctx_raw()?;
+    let ctx = rt.contexts.get(&ctx_id)?;
+    Some(ContextMemoryTelemetry {
+        vk_device_name: ctx.vk.device_name.clone(),
+        heaps: ctx.vk.memory_heaps(),
+        memory_types: ctx.vk.memory_types(),
+        vram_total_bytes: ctx.vram_total_bytes,
+        device_vram_allocated: ctx.device_vram_allocated,
+        pinned_host_bytes: ctx.pinned_host_bytes,
+        staging_pool: ctx.vk.staging_pool_stats(),
+        pure_device_local_allocs: ctx.pure_device_local_allocs,
+        bar2_fallback_allocs: ctx.bar2_fallback_allocs,
+        staged_h2d_transfers: ctx.vk.staged_h2d_transfers,
+        staged_d2h_transfers: ctx.vk.staged_d2h_transfers,
+        direct_pinned_dma_transfers: ctx.vk.direct_pinned_dma_transfers,
+    })
+}
+
+/// Returns the physical Vulkan memory type and placement for `dptr` in the active context.
+pub fn current_context_buffer_placement(dptr: CUdeviceptr) -> Option<BufferPlacementInfo> {
+    let rt = runtime().lock().ok()?;
+    let ctx_id = rt.current_ctx_raw()?;
+    let ctx = rt.contexts.get(&ctx_id)?;
+    let (alloc, _) = ctx.mem.resolve_range(ctx.id, GpuVa::new(dptr), 0).ok()?;
+    let buf = ctx.buffers.get(&alloc.handle)?;
+    Some(BufferPlacementInfo {
+        memory_kind: buf.memory_kind,
+        memory_type_index: buf.memory_type_index,
+        allocated_size: buf.allocated_size,
+        is_cpu_mapped: !buf.mapped_host_ptr().is_null(),
     })
 }
 
@@ -282,10 +383,12 @@ impl DriverRuntime {
             DevelopmentVulkanComputeBackend::open(dev.caps.pci.vendor_id, dev.caps.pci.device_id)
                 .map_err(|_| CUresult::CUDA_ERROR_NO_DEVICE)?;
         let vram_cap = dev.caps.vram_total_bytes.max(64 * 1024 * 1024);
+        let gtt_cap = dev.caps.gtt_total_bytes.max(256 * 1024 * 1024);
+        let va_capacity = vram_cap.saturating_add(gtt_cap);
         let mem = GpuMemoryManager::new(
             GpuVa::new(0x0001_0000_0000),
             64 * 1024 * 1024 * 1024,
-            vram_cap,
+            va_capacity,
             DEFAULT_GPU_PAGE_SIZE,
         )
         .map_err(|_| CUresult::CUDA_ERROR_OUT_OF_MEMORY)?;
@@ -299,6 +402,12 @@ impl DriverRuntime {
                 primary_refcount: 0,
                 vk,
                 mem,
+                vram_total_bytes: vram_cap,
+                gtt_total_bytes: gtt_cap,
+                device_vram_allocated: 0,
+                pinned_host_bytes: 0,
+                pure_device_local_allocs: 0,
+                bar2_fallback_allocs: 0,
                 buffers: BTreeMap::new(),
                 host_allocs: BTreeMap::new(),
                 pipelines: BTreeMap::new(),
@@ -787,17 +896,30 @@ pub unsafe extern "C" fn cuMemAlloc_v2(dptr: *mut CUdeviceptr, bytesize: usize) 
     }
     with_rt(|rt| {
         let ctx = rt.current_context_mut()?;
+        let page_bytes = (bytesize as u64)
+            .checked_add(DEFAULT_GPU_PAGE_SIZE - 1)
+            .ok_or(CUresult::CUDA_ERROR_OUT_OF_MEMORY)?
+            & !(DEFAULT_GPU_PAGE_SIZE - 1);
+        if ctx.device_vram_allocated.saturating_add(page_bytes) > ctx.vram_total_bytes {
+            return Err(CUresult::CUDA_ERROR_OUT_OF_MEMORY);
+        }
         let alloc = ctx
             .mem
             .allocate(ctx.id, bytesize as u64, 4096, MemoryDomain::Vram)
             .map_err(|_| CUresult::CUDA_ERROR_OUT_OF_MEMORY)?;
-        let buf = match ctx.vk.alloc_buffer(bytesize) {
+        let buf = match ctx.vk.alloc_device_buffer(bytesize) {
             Ok(b) => b,
             Err(_) => {
                 let _ = ctx.mem.free(ctx.id, alloc.handle);
                 return Err(CUresult::CUDA_ERROR_OUT_OF_MEMORY);
             }
         };
+        match buf.memory_kind {
+            BufferMemoryKind::DeviceLocalPure => ctx.pure_device_local_allocs += 1,
+            BufferMemoryKind::DeviceLocalHostVisible => ctx.bar2_fallback_allocs += 1,
+            _ => {}
+        }
+        ctx.device_vram_allocated = ctx.device_vram_allocated.saturating_add(alloc.mapped_size);
         ctx.buffers.insert(alloc.handle, buf);
         // SAFETY: `dptr` was checked non-null.
         unsafe { *dptr = alloc.va.to_cu_device_ptr().raw() };
@@ -816,12 +938,13 @@ pub extern "C" fn cuMemFree_v2(dptr: CUdeviceptr) -> CUresult {
             .mem
             .resolve_range(ctx.id, GpuVa::new(dptr), 0)
             .map_err(|_| CUresult::CUDA_ERROR_INVALID_VALUE)?;
-        if offset != 0 {
+        if offset != 0 || alloc.domain != MemoryDomain::Vram {
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
         }
         ctx.mem
             .free(ctx.id, alloc.handle)
             .map_err(|_| CUresult::CUDA_ERROR_INVALID_VALUE)?;
+        ctx.device_vram_allocated = ctx.device_vram_allocated.saturating_sub(alloc.mapped_size);
         if let Some(buf) = ctx.buffers.remove(&alloc.handle) {
             let _ = ctx.vk.synchronize();
             ctx.vk.destroy_buffer(buf);
@@ -835,12 +958,15 @@ pub unsafe extern "C" fn cuMemGetInfo_v2(free: *mut usize, total: *mut usize) ->
     with_rt(|rt| {
         let ctx = rt.current_context_mut()?;
         if !free.is_null() {
+            let free_vram = ctx
+                .vram_total_bytes
+                .saturating_sub(ctx.device_vram_allocated);
             // SAFETY: Checked non-null.
-            unsafe { *free = ctx.mem.free_bytes() as usize };
+            unsafe { *free = free_vram as usize };
         }
         if !total.is_null() {
             // SAFETY: Checked non-null.
-            unsafe { *total = ctx.mem.total_bytes() as usize };
+            unsafe { *total = ctx.vram_total_bytes as usize };
         }
         Ok(())
     })
@@ -860,21 +986,40 @@ pub unsafe extern "C" fn cuMemcpyHtoD_v2(
     }
     with_rt(|rt| {
         let ctx = rt.current_context_mut()?;
-        let (alloc, offset) = ctx
+        let (dst_alloc, dst_off) = ctx
             .mem
             .resolve_range(ctx.id, GpuVa::new(dst_device), byte_count as u64)
             .map_err(|_| CUresult::CUDA_ERROR_INVALID_VALUE)?;
-        ctx.vk
-            .synchronize()
-            .map_err(|_| CUresult::CUDA_ERROR_UNKNOWN)?;
-        let buf = ctx
+
+        // Fast zero-extra-copy path: if `src_host` is inside a `cuMemHostAlloc` pinned GTT
+        // allocation, issue direct GPU DMA (`vkCmdCopyBuffer`) with zero CPU staging copy.
+        if let Some((src_handle, _, src_off)) =
+            ctx.resolve_pinned_host_range(src_host as usize, byte_count)
+        {
+            let src_buf = ctx
+                .buffers
+                .get(&src_handle)
+                .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+            let dst_buf = ctx
+                .buffers
+                .get(&dst_alloc.handle)
+                .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+            return ctx
+                .vk
+                .gpu_copy_pinned_direct(src_buf, src_off, dst_buf, dst_off, byte_count as u64)
+                .map_err(|_| CUresult::CUDA_ERROR_UNKNOWN);
+        }
+
+        let dst_buf = ctx
             .buffers
-            .get_mut(&alloc.handle)
+            .get(&dst_alloc.handle)
             .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
         // SAFETY: Caller guarantees `src_host` is readable for `byte_count` bytes.
-        let src = unsafe { std::slice::from_raw_parts(src_host.cast::<u8>(), byte_count) };
-        buf.write_bytes(offset as usize, src)
-            .map_err(|()| CUresult::CUDA_ERROR_INVALID_VALUE)
+        unsafe {
+            ctx.vk
+                .upload_host_to_device(dst_buf, dst_off, src_host.cast::<u8>(), byte_count)
+                .map_err(|_| CUresult::CUDA_ERROR_UNKNOWN)
+        }
     })
 }
 
@@ -892,21 +1037,40 @@ pub unsafe extern "C" fn cuMemcpyDtoH_v2(
     }
     with_rt(|rt| {
         let ctx = rt.current_context_mut()?;
-        let (alloc, offset) = ctx
+        let (src_alloc, src_off) = ctx
             .mem
             .resolve_range(ctx.id, GpuVa::new(src_device), byte_count as u64)
             .map_err(|_| CUresult::CUDA_ERROR_INVALID_VALUE)?;
-        ctx.vk
-            .synchronize()
-            .map_err(|_| CUresult::CUDA_ERROR_UNKNOWN)?;
-        let buf = ctx
+
+        // Fast zero-extra-copy path: if `dst_host` is inside a `cuMemHostAlloc` pinned GTT
+        // allocation, issue direct GPU DMA (`vkCmdCopyBuffer`) into cached GTT memory.
+        if let Some((dst_handle, _, dst_off)) =
+            ctx.resolve_pinned_host_range(dst_host as usize, byte_count)
+        {
+            let src_buf = ctx
+                .buffers
+                .get(&src_alloc.handle)
+                .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+            let dst_buf = ctx
+                .buffers
+                .get(&dst_handle)
+                .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+            return ctx
+                .vk
+                .gpu_copy_pinned_direct(src_buf, src_off, dst_buf, dst_off, byte_count as u64)
+                .map_err(|_| CUresult::CUDA_ERROR_UNKNOWN);
+        }
+
+        let src_buf = ctx
             .buffers
-            .get(&alloc.handle)
+            .get(&src_alloc.handle)
             .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
         // SAFETY: Caller guarantees `dst_host` is writable for `byte_count` bytes.
-        let dst = unsafe { std::slice::from_raw_parts_mut(dst_host.cast::<u8>(), byte_count) };
-        buf.read_bytes(offset as usize, dst)
-            .map_err(|()| CUresult::CUDA_ERROR_INVALID_VALUE)
+        unsafe {
+            ctx.vk
+                .download_device_to_host(src_buf, src_off, dst_host.cast::<u8>(), byte_count)
+                .map_err(|_| CUresult::CUDA_ERROR_UNKNOWN)
+        }
     })
 }
 
@@ -955,15 +1119,13 @@ pub extern "C" fn cuMemsetD8_v2(dst_device: CUdeviceptr, uc: u8, n: usize) -> CU
             .mem
             .resolve_range(ctx.id, GpuVa::new(dst_device), n as u64)
             .map_err(|_| CUresult::CUDA_ERROR_INVALID_VALUE)?;
-        ctx.vk
-            .synchronize()
-            .map_err(|_| CUresult::CUDA_ERROR_UNKNOWN)?;
         let buf = ctx
             .buffers
-            .get_mut(&alloc.handle)
+            .get(&alloc.handle)
             .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
-        buf.memset_u8(offset as usize, uc, n)
-            .map_err(|()| CUresult::CUDA_ERROR_INVALID_VALUE)
+        ctx.vk
+            .gpu_memset_d8(buf, offset, uc, n)
+            .map_err(|_| CUresult::CUDA_ERROR_UNKNOWN)
     })
 }
 
@@ -984,20 +1146,13 @@ pub extern "C" fn cuMemsetD16_v2(dst_device: CUdeviceptr, us: u16, n: usize) -> 
             .mem
             .resolve_range(ctx.id, GpuVa::new(dst_device), bytes as u64)
             .map_err(|_| CUresult::CUDA_ERROR_INVALID_VALUE)?;
-        ctx.vk
-            .synchronize()
-            .map_err(|_| CUresult::CUDA_ERROR_UNKNOWN)?;
         let buf = ctx
             .buffers
-            .get_mut(&alloc.handle)
+            .get(&alloc.handle)
             .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
-        let pat = us.to_le_bytes();
-        let mut staging = Vec::with_capacity(bytes);
-        for _ in 0..n {
-            staging.extend_from_slice(&pat);
-        }
-        buf.write_bytes(offset as usize, &staging)
-            .map_err(|()| CUresult::CUDA_ERROR_INVALID_VALUE)
+        ctx.vk
+            .gpu_memset_d16(buf, offset, us, n)
+            .map_err(|_| CUresult::CUDA_ERROR_UNKNOWN)
     })
 }
 
@@ -1049,6 +1204,13 @@ pub unsafe extern "C" fn cuMemHostAlloc(
     }
     with_rt(|rt| {
         let ctx = rt.current_context_mut()?;
+        let page_bytes = (bytesize as u64)
+            .checked_add(DEFAULT_GPU_PAGE_SIZE - 1)
+            .ok_or(CUresult::CUDA_ERROR_OUT_OF_MEMORY)?
+            & !(DEFAULT_GPU_PAGE_SIZE - 1);
+        if ctx.pinned_host_bytes.saturating_add(page_bytes) > ctx.gtt_total_bytes {
+            return Err(CUresult::CUDA_ERROR_OUT_OF_MEMORY);
+        }
         let alloc = ctx
             .mem
             .allocate(ctx.id, bytesize as u64, 4096, MemoryDomain::Gtt)
@@ -1062,9 +1224,17 @@ pub unsafe extern "C" fn cuMemHostAlloc(
         };
         let host_ptr = buf.mapped_host_ptr();
         let dptr = alloc.va.to_cu_device_ptr().raw();
+        ctx.pinned_host_bytes = ctx.pinned_host_bytes.saturating_add(alloc.mapped_size);
         ctx.buffers.insert(alloc.handle, buf);
-        ctx.host_allocs
-            .insert(host_ptr as usize, (alloc.handle, dptr, flags));
+        ctx.host_allocs.insert(
+            host_ptr as usize,
+            HostPinnedEntry {
+                handle: alloc.handle,
+                gpu_va: dptr,
+                size: bytesize,
+                _flags: flags,
+            },
+        );
         // SAFETY: `pp` was checked non-null.
         unsafe { *pp = host_ptr };
         Ok(())
@@ -1084,13 +1254,18 @@ pub extern "C" fn cuMemFreeHost(p: *mut c_void) -> CUresult {
     }
     with_rt(|rt| {
         let ctx = rt.current_context_mut()?;
-        let Some((handle, _, _)) = ctx.host_allocs.remove(&(p as usize)) else {
+        let Some(entry) = ctx.host_allocs.remove(&(p as usize)) else {
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
         };
-        ctx.mem
-            .free(ctx.id, handle)
+        let (alloc, _) = ctx
+            .mem
+            .resolve_range(ctx.id, GpuVa::new(entry.gpu_va), 0)
             .map_err(|_| CUresult::CUDA_ERROR_INVALID_VALUE)?;
-        if let Some(buf) = ctx.buffers.remove(&handle) {
+        ctx.mem
+            .free(ctx.id, entry.handle)
+            .map_err(|_| CUresult::CUDA_ERROR_INVALID_VALUE)?;
+        ctx.pinned_host_bytes = ctx.pinned_host_bytes.saturating_sub(alloc.mapped_size);
+        if let Some(buf) = ctx.buffers.remove(&entry.handle) {
             let _ = ctx.vk.synchronize();
             ctx.vk.destroy_buffer(buf);
         }
@@ -1109,7 +1284,7 @@ pub unsafe extern "C" fn cuMemHostGetDevicePointer_v2(
     }
     with_rt(|rt| {
         let ctx = rt.current_context_mut()?;
-        let Some(&(_, dptr, _)) = ctx.host_allocs.get(&(p as usize)) else {
+        let Some((_, dptr, _)) = ctx.resolve_pinned_host_range(p as usize, 1) else {
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
         };
         // SAFETY: `pdptr` was checked non-null.
