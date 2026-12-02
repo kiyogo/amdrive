@@ -220,15 +220,19 @@ license_compatibility = "COMPATIBLE (Apache-2.0)"
 name = "llama.cpp"
 url = "https://github.com/ggml-org/llama.cpp"
 branch = "master"
-commit_sha = "18264f8ee545896fbca793f5ddeb48b4e53d5d4b"
-commit_date = "2026-12-02T15:54:50Z"
+commit_sha = "ee4671584cbb7da8a281e7ee846c61083fb63f58"
+commit_date = "2026-12-03"
 license = "MIT"
-collected_at = "2026-12-02"
-studied_components = ["Level 3 end-to-end validation target (Vulkan/OpenCL vs CUDA on amdrive)"]
+collected_at = "2026-12-03"
+studied_components = [
+  "ggml/src/ggml-cuda/ (312 source files audited: 56 Runtime, 11 Driver, 14 cuBLAS, 12 cuBLASLt APIs)",
+  "44 quantization/dequantization/MMQ/MMVQ files & 9 warp/tensor intrinsics (__shfl_sync, __ballot_sync, __dp4a, mma.sync)",
+  "Transformer decoder layer math (RMSNorm, Q/K/V, strided-batched multi-head attention, Softmax, SwiGLU)"
+]
 reused_components = []
-modifications = "External validation workload (Phase 11)."
-attribution = "MIT."
-license_compatibility = "COMPATIBLE (external test workload)"
+modifications = "External validation target and compatibility audit (Milestones D & E); cloned transiently into /tmp/amdrive-llama-cpp, never vendored."
+attribution = "MIT (The ggml authors)."
+license_compatibility = "COMPATIBLE (MIT external validation workload)"
 
 [[reference]]
 name = "pytorch"

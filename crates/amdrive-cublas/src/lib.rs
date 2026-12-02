@@ -250,6 +250,41 @@ pub unsafe extern "C" fn cublasGetStream_v2(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn cublasSetMathMode(handle: cublasHandle_t, mode: c_int) -> cublasStatus_t {
+    if handle.is_null() {
+        return cublasStatus_t::CUBLAS_STATUS_NOT_INITIALIZED;
+    }
+    let Ok(reg) = registry().lock() else {
+        return cublasStatus_t::CUBLAS_STATUS_INTERNAL_ERROR;
+    };
+    if !reg.handles.contains_key(&(handle as u64)) {
+        return cublasStatus_t::CUBLAS_STATUS_NOT_INITIALIZED;
+    }
+    // Accept standard CUBLAS_DEFAULT_MATH (0), CUBLAS_TENSOR_OP_MATH (1), CUBLAS_PEDANTIC_MATH (2),
+    // CUBLAS_TF32_TENSOR_OP_MATH (3), CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION (16).
+    if matches!(mode, 0 | 1 | 2 | 3 | 16) {
+        cublasStatus_t::CUBLAS_STATUS_SUCCESS
+    } else {
+        cublasStatus_t::CUBLAS_STATUS_INVALID_VALUE
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cublasGetStatusString(status: cublasStatus_t) -> *const std::ffi::c_char {
+    let s: &'static [u8] = match status {
+        cublasStatus_t::CUBLAS_STATUS_SUCCESS => b"CUBLAS_STATUS_SUCCESS\0",
+        cublasStatus_t::CUBLAS_STATUS_NOT_INITIALIZED => b"CUBLAS_STATUS_NOT_INITIALIZED\0",
+        cublasStatus_t::CUBLAS_STATUS_ALLOC_FAILED => b"CUBLAS_STATUS_ALLOC_FAILED\0",
+        cublasStatus_t::CUBLAS_STATUS_INVALID_VALUE => b"CUBLAS_STATUS_INVALID_VALUE\0",
+        cublasStatus_t::CUBLAS_STATUS_ARCH_MISMATCH => b"CUBLAS_STATUS_ARCH_MISMATCH\0",
+        cublasStatus_t::CUBLAS_STATUS_EXECUTION_FAILED => b"CUBLAS_STATUS_EXECUTION_FAILED\0",
+        cublasStatus_t::CUBLAS_STATUS_INTERNAL_ERROR => b"CUBLAS_STATUS_INTERNAL_ERROR\0",
+        cublasStatus_t::CUBLAS_STATUS_NOT_SUPPORTED => b"CUBLAS_STATUS_NOT_SUPPORTED\0",
+    };
+    s.as_ptr().cast()
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn cublasSscal_v2(
     handle: cublasHandle_t,
     n: c_int,

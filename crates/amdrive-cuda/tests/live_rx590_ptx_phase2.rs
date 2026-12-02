@@ -170,6 +170,31 @@ const PHASE2_PTX: &[u8] = concat!(
     "    st.global.u64 [%rd6], %rd4;\n",
     "L_LOC_END:\n",
     "    ret;\n",
+    "}\n",
+    ".visible .entry ex2_math_kernel(\n",
+    "    .param .u64 p_in,\n",
+    "    .param .u64 p_out,\n",
+    "    .param .u32 p_n\n",
+    ") {\n",
+    "    .reg .pred %p<2>;\n",
+    "    .reg .u32 %r<4>;\n",
+    "    .reg .u64 %rd<5>;\n",
+    "    .reg .f32 %f<3>;\n",
+    "    ld.param.u64 %rd1, [p_in];\n",
+    "    ld.param.u64 %rd2, [p_out];\n",
+    "    ld.param.u32 %r1, [p_n];\n",
+    "    mov.u32 %r2, %ctaid.x;\n",
+    "    mov.u32 %r3, %tid.x;\n",
+    "    mad.lo.u32 %r2, %r2, 64, %r3;\n",
+    "    setp.ge.u32 %p1, %r2, %r1;\n",
+    "    @%p1 bra L_EX2_END;\n",
+    "    mad.wide.u32 %rd3, %r2, 4, %rd1;\n",
+    "    mad.wide.u32 %rd4, %r2, 4, %rd2;\n",
+    "    ld.global.f32 %f1, [%rd3];\n",
+    "    ex2.approx.f32 %f2, %f1;\n",
+    "    st.global.f32 [%rd4], %f2;\n",
+    "L_EX2_END:\n",
+    "    ret;\n",
     "}\n\0"
 )
 .as_bytes();
@@ -481,6 +506,62 @@ fn live_rx590_phase2_ptx_predication_vec4_fp16_local_func_u64() {
             }
             assert_eq!(cuMemFree_v2(d_u64), CUresult::CUDA_SUCCESS);
             assert_eq!(cuMemFree_v2(d_u32), CUresult::CUDA_SUCCESS);
+        }
+
+        // 5. Regression test for ex2.approx.f32 (Khronos GLSL.std.450 Exp2 = 29, NOT 28/Log!)
+        {
+            let mut f: CUfunction = ptr::null_mut();
+            assert_eq!(
+                cuModuleGetFunction(&mut f, module, c"ex2_math_kernel".as_ptr()),
+                CUresult::CUDA_SUCCESS
+            );
+            let h_in: Vec<f32> = vec![-4.0, -2.0, -1.0, 0.0, 0.5, 1.0, 2.0, 3.0];
+            let n = h_in.len();
+            let mut d_in: CUdeviceptr = 0;
+            let mut d_out: CUdeviceptr = 0;
+            assert_eq!(cuMemAlloc_v2(&mut d_in, n * 4), CUresult::CUDA_SUCCESS);
+            assert_eq!(cuMemAlloc_v2(&mut d_out, n * 4), CUresult::CUDA_SUCCESS);
+            assert_eq!(
+                cuMemcpyHtoD_v2(d_in, h_in.as_ptr().cast(), n * 4),
+                CUresult::CUDA_SUCCESS
+            );
+            let mut n_u32 = n as u32;
+            let mut params: [*mut c_void; 3] = [
+                (&mut d_in as *mut CUdeviceptr).cast(),
+                (&mut d_out as *mut CUdeviceptr).cast(),
+                (&mut n_u32 as *mut u32).cast(),
+            ];
+            assert_eq!(
+                cuLaunchKernel(
+                    f,
+                    1,
+                    1,
+                    1,
+                    64,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut()
+                ),
+                CUresult::CUDA_SUCCESS
+            );
+            assert_eq!(cuCtxSynchronize(), CUresult::CUDA_SUCCESS);
+            let mut got = vec![0.0f32; n];
+            assert_eq!(
+                cuMemcpyDtoH_v2(got.as_mut_ptr().cast(), d_out, n * 4),
+                CUresult::CUDA_SUCCESS
+            );
+            for (i, (&x, &g)) in h_in.iter().zip(got.iter()).enumerate() {
+                let exp = x.exp2();
+                assert!(
+                    g.is_finite() && (g - exp).abs() <= 1e-6 * exp.max(1.0),
+                    "ex2.approx.f32 mismatch at {i}: x={x}, got={g}, exp={exp}"
+                );
+            }
+            assert_eq!(cuMemFree_v2(d_out), CUresult::CUDA_SUCCESS);
+            assert_eq!(cuMemFree_v2(d_in), CUresult::CUDA_SUCCESS);
         }
 
         assert_eq!(cuModuleUnload(module), CUresult::CUDA_SUCCESS);

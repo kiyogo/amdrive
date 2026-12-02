@@ -17,10 +17,10 @@ pub(crate) use amdrive_cuda::{
     cuDevicePrimaryCtxRetain, cuDeviceTotalMem_v2, cuDriverGetVersion, cuEventCreate,
     cuEventDestroy_v2, cuEventElapsedTime, cuEventQuery, cuEventRecord, cuEventSynchronize, cuInit,
     cuLaunchKernel, cuMemAlloc_v2, cuMemFree_v2, cuMemFreeHost, cuMemGetInfo_v2, cuMemHostAlloc,
-    cuMemcpyDtoD_v2, cuMemcpyDtoDAsync_v2, cuMemcpyDtoH_v2, cuMemcpyDtoHAsync_v2, cuMemcpyHtoD_v2,
-    cuMemcpyHtoDAsync_v2, cuMemsetD8_v2, cuMemsetD8Async, cuModuleGetFunction, cuModuleLoadData,
-    cuModuleUnload, cuStreamCreate, cuStreamDestroy_v2, cuStreamQuery, cuStreamSynchronize,
-    cuStreamWaitEvent,
+    cuMemHostGetDevicePointer_v2, cuMemcpyDtoD_v2, cuMemcpyDtoDAsync_v2, cuMemcpyDtoH_v2,
+    cuMemcpyDtoHAsync_v2, cuMemcpyHtoD_v2, cuMemcpyHtoDAsync_v2, cuMemsetD8_v2, cuMemsetD8Async,
+    cuModuleGetFunction, cuModuleLoadData, cuModuleUnload, cuStreamCreate, cuStreamDestroy_v2,
+    cuStreamQuery, cuStreamSynchronize, cuStreamWaitEvent,
 };
 
 #[cfg(not(feature = "static-driver"))]
@@ -115,6 +115,11 @@ mod dynamic {
             flags: c_uint,
         ) -> CUresult;
         pub safe fn cuMemFreeHost(p: *mut c_void) -> CUresult;
+        pub unsafe fn cuMemHostGetDevicePointer_v2(
+            pdptr: *mut CUdeviceptr,
+            p: *mut c_void,
+            flags: c_uint,
+        ) -> CUresult;
         pub unsafe fn cuMemGetInfo_v2(free: *mut usize, total: *mut usize) -> CUresult;
         pub unsafe fn cuMemcpyHtoD_v2(
             dst_device: CUdeviceptr,

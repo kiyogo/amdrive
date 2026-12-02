@@ -278,6 +278,78 @@ pub extern "C" fn cudaDeviceSynchronize() -> cudaError_t {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn cudaDeviceGetAttribute(
+    value: *mut c_int,
+    attr: c_int,
+    device: c_int,
+) -> cudaError_t {
+    if value.is_null() {
+        return record_error(cudaError_t::cudaErrorInvalidValue);
+    }
+    if let Err(e) = ensure_runtime_init() {
+        return e;
+    }
+    let mut cu_dev: CUdevice = -1;
+    // SAFETY: `cu_dev` is a valid stack slot.
+    let rc = unsafe { cuDeviceGet(&mut cu_dev, device) };
+    if rc != CUresult::CUDA_SUCCESS {
+        return map_cu(rc);
+    }
+    // SAFETY: `value` was checked non-null.
+    map_cu(unsafe { cuDeviceGetAttribute(value, attr, cu_dev) })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cudaDeviceGetPCIBusId(
+    pci_bus_id: *mut c_char,
+    len: c_int,
+    device: c_int,
+) -> cudaError_t {
+    if pci_bus_id.is_null() || len <= 0 {
+        return record_error(cudaError_t::cudaErrorInvalidValue);
+    }
+    if let Err(e) = ensure_runtime_init() {
+        return e;
+    }
+    let mut cu_dev: CUdevice = -1;
+    // SAFETY: `cu_dev` is valid.
+    let rc = unsafe { cuDeviceGet(&mut cu_dev, device) };
+    if rc != CUresult::CUDA_SUCCESS {
+        return map_cu(rc);
+    }
+    let (mut domain, mut bus, mut dev_id) = (0, 0, 0);
+    // SAFETY: Valid stack slots.
+    unsafe {
+        let _ = cuDeviceGetAttribute(&mut domain, CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID, cu_dev);
+        let _ = cuDeviceGetAttribute(&mut bus, CU_DEVICE_ATTRIBUTE_PCI_BUS_ID, cu_dev);
+        let _ = cuDeviceGetAttribute(&mut dev_id, CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID, cu_dev);
+    }
+    let formatted = format!("{domain:04x}:{bus:02x}:{dev_id:02x}.0");
+    let bytes = formatted.as_bytes();
+    if (len as usize) <= bytes.len() {
+        return record_error(cudaError_t::cudaErrorInvalidValue);
+    }
+    // SAFETY: Caller guarantees `pci_bus_id` is writable for `len` bytes (> `bytes.len()`).
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), pci_bus_id.cast::<u8>(), bytes.len());
+        *pci_bus_id.add(bytes.len()) = 0;
+    }
+    cudaError_t::cudaSuccess
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cudaSetDeviceFlags(flags: c_uint) -> cudaError_t {
+    if let Err(e) = ensure_runtime_init() {
+        return e;
+    }
+    // Standard CUDA device flags bitmask (schedule + map host + lmem resize).
+    if (flags & !0x1F) != 0 {
+        return record_error(cudaError_t::cudaErrorInvalidValue);
+    }
+    cudaError_t::cudaSuccess
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn cudaDeviceReset() -> cudaError_t {
     let prev = {
         let Ok(mut st) = state().lock() else {
@@ -369,6 +441,29 @@ pub extern "C" fn cudaFreeHost(ptr_in: *mut c_void) -> cudaError_t {
         return e;
     }
     map_cu(cuMemFreeHost(ptr_in))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cudaHostGetDevicePointer(
+    p_device: *mut *mut c_void,
+    p_host: *mut c_void,
+    flags: c_uint,
+) -> cudaError_t {
+    if p_device.is_null() || p_host.is_null() || flags != 0 {
+        return record_error(cudaError_t::cudaErrorInvalidValue);
+    }
+    if let Err(e) = ensure_primary_context() {
+        return e;
+    }
+    let mut dptr: CUdeviceptr = 0;
+    // SAFETY: `dptr` is a valid stack slot.
+    let rc = unsafe { cuMemHostGetDevicePointer_v2(&mut dptr, p_host, flags) };
+    if rc != CUresult::CUDA_SUCCESS {
+        return map_cu(rc);
+    }
+    // SAFETY: `p_device` was checked non-null.
+    unsafe { *p_device = dptr as *mut c_void };
+    cudaError_t::cudaSuccess
 }
 
 #[unsafe(no_mangle)]
@@ -576,6 +671,15 @@ pub extern "C" fn cudaEventQuery(event: cudaEvent_t) -> cudaError_t {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cudaEventCreate(pevent: *mut cudaEvent_t) -> cudaError_t {
+    // SAFETY: Delegates directly to `cudaEventCreateWithFlags` with flags = 0.
+    unsafe { cudaEventCreateWithFlags(pevent, 0) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cudaEventCreateWithFlags(
+    pevent: *mut cudaEvent_t,
+    flags: c_uint,
+) -> cudaError_t {
     if pevent.is_null() {
         return record_error(cudaError_t::cudaErrorInvalidValue);
     }
@@ -583,7 +687,7 @@ pub unsafe extern "C" fn cudaEventCreate(pevent: *mut cudaEvent_t) -> cudaError_
         return e;
     }
     // SAFETY: `pevent` is non-null and ABI-identical to `*mut CUevent`.
-    map_cu(unsafe { cuEventCreate(pevent, 0) })
+    map_cu(unsafe { cuEventCreate(pevent, flags) })
 }
 
 #[unsafe(no_mangle)]
