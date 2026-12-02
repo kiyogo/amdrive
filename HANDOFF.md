@@ -1,50 +1,66 @@
-# HANDOFF.md — Engineering Checkpoint
+# HANDOFF.md — Phase II Engineering Checkpoint
 
 Last updated: `2026-12-03`
 Active Repository Path: `/home/ngson/source/amdrive` (native `ext4`, synced with `https://github.com/kiyogo/amdrive`, `main` branch).
-Latest Verified Gate: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace -- --test-threads=1` (**48/48 PASS across 12 crates**, 0 warnings), standalone `gcc` C-ABI dynamic-link E2E (`tests/c-abi/cuda_c_e2e.c` **STRICT PASS**), offline `make -C kernel/linux modules` (`amdrive.ko` **BUILD_PASS**), and `amdrive-cli compare` (**10/10 PASS**, 0 differing bytes).
+Latest Verified Gate:
+- `cargo fmt --all --check`: **PASS**
+- `cargo clippy --workspace --all-targets -- -D warnings` + `dynamic-driver` feature checks (`amdrive-cudart`, `amdrive-cublas`): **PASS (0 warnings)**
+- `cargo test --workspace`: **68/68 PASS across 12 crates (0 failed, 0 ignored)**
+- Staged isolated standard CUDA ABI libraries (`AMDRIVE_PROFILE=release ./tools/build_cuda_abi_libs.sh` -> `dist/lib/`): **152 exported symbols** (`libcuda.so.1`: 90, `libcudart.so.11.0`: 45, `libcublas.so.11`: 17)
+- Live RX 590 GME C-ABI executables: `multi_lib_single_runtime` (**STRICT PASS**), unmodified `NVIDIA/cuda-samples@0ec046d5` `vectorAddDrv` & `matrixMulDrv` (**`Result = PASS`**), `llama_transformer_block` (**`NUMERICAL PASS`, `2.817 ms`, `max_abs_err = 5.343e-07`, `0/16384` mismatches**), `bench_rx590` (**`1,102.70 GFLOP/s` @ `2048³`**, odd-dim SGEMM **`STRICT PASS`**)
+- Track B offline kernel build (`make -C kernel/linux modules && modinfo && make -C kernel/linux clean`): **Linux `7.0.0-44-generic` `amdrive.ko` `OFFLINE_PASS` (8 Rust symbols, 0 SIMD, NEVER loaded on host)**
 
-## 1. Completed & Verified Work
+---
 
-1. **Read-Only Hardware & Environment Survey** (`reports/environment.json`, `reports/hardware.md`, `reports/dependency-status.md`, `reports/incident-pm4-001.md`):
-   - Live GPU: **AMD Radeon RX 590 GME** (`0000:03:00.0`, PCI `1002:6fdf` rev `0xe7`, Sapphire `1da2:e353`, VBIOS `113-4E353GU-S80`, 36 active CUs / 2304 SPs, `gfx803`, wavefront 64, 64 KiB LDS/CU, 8 GiB VRAM, 25 MHz timestamp clock).
-   - Forensic root-cause report `reports/incident-pm4-001.md` and `reverse-engineering/reports/pm4-vs-radv-comparison.md` established **SAFE DEVELOPMENT MODE (Rule #24)**: NEVER submit raw PM4 IBs onto the host display GPU.
-2. **No-Std Driver Core & Offline PM4 Conformance** (`amdrive-core`, `amdrive-polaris`, `amdrive-memory`, `amdrive-codeobject`):
-   - All `#![forbid(unsafe_code)]`; `amdrive-core`, `amdrive-polaris`, `amdrive-memory` are `#![no_std]`.
-   - Added offline Polaris 10 (`gfx803`) PM4 Type-3 compute IB disassembler & validator (`crates/amdrive-polaris/src/pm4_validator.rs`), verifying 32B IB alignment, cache barriers, SH register ranges, 40-bit shader VA bounds, `RSRC2` user-SGPR count match, 64 KiB LDS limit, scratch-vs-`TMPRING_SIZE` safety, and `CS_PARTIAL_FLUSH`.
-   - Verified end-to-end offline conformance across all 7 PTX fixtures (`crates/amdrive-llvm/tests/offline_conformance.rs`).
-3. **Dual-Target PTX Compiler (`amdrive-ptx`, `amdrive-llvm`)**:
-   - Added `.shared` LDS declarations, `ld.shared`/`st.shared`, `bar.sync 0`, and 8-bit PTX types.
-   - Target 1 (Native `gfx803`): Lowers PTX -> LLVM 21 `amdgcn-amd-amdhsa` IR -> `-O2` -> verified `EM_AMDGPU` (`0x2a`) ELF64 with `private_segment_fixed_size = 0`, `SCRATCH_EN = 0`, and real GCN `ds_write_b32`/`ds_read_b32`/`s_barrier` for LDS kernels.
-   - Target 2 (SAFE Milestone A): Zero-`unsafe` PTX AST -> Khronos SPIR-V 1.5 (`PhysicalStorageBuffer64` + `Int64` + `Workgroup` LDS + structured `OpSelectionMerge`/`OpLoopMerge` CFG) compiler in `crates/amdrive-ptx/src/spirv.rs`.
-4. **9 Immutable Real-Hardware Golden References (`artifacts/reference/`, `tools/capture/amd_reference_runner.py`)**:
-   - Captured on real RX 590 GME (`oracle_diff = 0` on all 9): `vector_add_i32`, `vector_sub_i32`, `vector_mul_i32`, `vector_add_f32`, `matmul_i32`, `shared_reverse_i32`, `reduce_sum_i32`, `memcpy_d2d`, `memset_d32`.
-5. **Milestone A LIVE RX 590 GME CUDA Execution (`amdrive-cuda`, `amdrive-cudart`, `amdrive-cublas`)**:
-   - `libamdrive_cuda.so` (41 exported `cu*` symbols incl. `cuModuleLoad`), `libamdrive_cudart.so` (37 exported `cuda*`/`__cuda*` symbols incl. `__cudaRegisterFatBinary`/`__cudaRegisterFunction`), and `libamdrive_cublas.so` (9 exported `cublas*` symbols: `SSCAL`, `SAXPY`, `SDOT`, `SGEMM` NN/NT/TN/TT).
-   - **ALL 9 golden workloads achieved STRICT PASS (0 diff bytes)** + `gemm_f32` (`bit_exact=true`), `atomic_sum_i32` (`STRICT PASS`), `rmsnorm_f32` (`NUMERICAL_PASS, max_ulp=2`), standalone `gcc` C-ABI dynamic-link test (`tests/c-abi/cuda_c_e2e.c`, **STRICT PASS**), and `cublasSgemm_v2` 256³ baseline (`25.40 GFLOP/s`).
-6. **Phase 4 Offline Linux 7.0 Kernel Driver (`amdrive-kmod` + `kernel/linux/amdrive.ko`)**:
-   - Compiles cleanly offline against `/lib/modules/7.0.0-44-generic/build` linking all 5 `#![no_std]` Rust Polaris 10 HAL/PM4 entry points into `amdrive.ko` (`allow_unsafe_bind=0` safety gate, NEVER loaded on host).
+## 1. Completed Phase II Deliverables (Track A vs Track B Strictly Separated)
 
-## 2. Current Blockers (Honest)
+### Track A — CUDA Application Compatibility (SAFE Milestone A Mesa RADV Vulkan 1.2 Backend)
+1. **Standard CUDA Library ABI (`tools/build_cuda_abi_libs.sh`, `include/*.h`):**
+   - Built `dist/lib/{libcuda.so.1, libcudart.so.11.0, libcublas.so.11}` with proper `DT_SONAME`, `DT_NEEDED=libcuda.so.1`, `DT_RUNPATH=$ORIGIN`, and `dynamic-driver` feature so all 3 libraries share ONE process-global `DriverRuntime` (`tests/c-abi/multi_lib_single_runtime.c`).
+2. **Expanded CUDA Driver, Runtime & cuBLAS APIs (`90 + 45 + 17 = 152` exports):**
+   - Driver (`crates/amdrive-cuda`): per-thread context stacks, `cuGetProcAddress`/`_v2`, `cuCtxCreate_v4`, primary context state/flags/reset, pinned GTT zero-copy host memory (`cuMemHostAlloc`/`cuMemHostGetDevicePointer_v2`), stream-validated async transfers/memsets, `cuStreamWaitEvent`/`cuEventQuery`, `cuFuncGetAttribute`, `cuOccupancyMaxActiveBlocksPerMultiprocessor`, `cuOccupancyMaxPotentialBlockSize` backed by real compiled `gfx803` descriptor metadata.
+   - Runtime (`crates/amdrive-cudart`): 45 exports incl. `cudaMallocHost`/`cudaHostAlloc`/`cudaHostGetDevicePointer`/`cudaFreeHost`, `cudaDeviceGetAttribute`, `cudaDeviceGetPCIBusId`, `cudaSetDeviceFlags`, `cudaEventCreateWithFlags`.
+   - cuBLAS (`crates/amdrive-cublas`): 17 exports incl. 16×16 `.shared` LDS-tiled SGEMM (`1,102.70 GFLOP/s` @ `2048³`, up to **17×** speedup over naive `8×8`), `cublasScopy_v2`, `cublasSnrm2_v2`, `cublasSgemv_v2`, `cublasSgemmBatched`, `cublasSgemmStridedBatched`, `cublasGemmEx` (`FP32->FP32`, `FP16->FP32`, `FP16->FP16`), `cublasSetMathMode`, `cublasGetStatusString`.
+3. **Expanded Dual-Target PTX Compiler & Pure-Rust LZ4 Fatbinary Parser (`crates/amdrive-ptx`):**
+   - Added predicated non-branch instructions, `.v2`/`.v4` vector loads/stores, native 8/16-bit global memory ops, FP16 (`UnpackHalf2x16`/`PackHalf2x16`), `.local` memory (zero-scratch `addrspace(5)` LLVM promotion + SPIR-V `Function` array), `.func`/`call` non-recursive AST inlining, `nvcc` hex floats & metadata, `mad.wide`, `rcp`/`lg2`/`sin`/`cos`/`not`, `membar`, `%nctaid`.
+   - Caught & fixed real SPIR-V bug on live RX 590 Softmax: `GLSL_EXP2` was `28` (`Log`) instead of `29` (`Exp2`), locked with regression test in `live_rx590_ptx_phase2.rs`.
+   - Implemented `#![forbid(unsafe_code)]` NVIDIA `0xBA55ED50` fatbinary parser + LZ4 block decompressor (`crates/amdrive-ptx/src/fatbin.rs`).
+4. **Milestone C — Unmodified Upstream Third-Party CUDA Applications (`reports/milestone-c-third-party-app.md`):**
+   - Compiled and ran **100% unmodified** upstream `NVIDIA/cuda-samples@0ec046d5` `vectorAddDrv.cpp` and `matrixMulDrv.cpp` (`320×640×320`, 4.933 ms) live on RX 590 GME -> both printed **`Result = PASS`**!
+5. **Milestones D, E, G, H — ML Framework Audits & End-to-End LLaMA Decoder Layer:**
+   - Audited 312 `ggml-cuda` files in `ggml-org/llama.cpp@ee467158` (`reports/llama-cpp-compatibility-gap.md`) and executed a complete 10-stage LLaMA Transformer Decoder Layer (`tests/c-abi/llama_transformer_block.c`) on RX 590 GME (`2.817 ms`, `3.70 MiB`, `max_abs_err = 5.343e-07`, `0/16384` mismatches).
+   - Audited 293 files in `pytorch/pytorch@c9eda4ee` (`reports/pytorch-compatibility-gap.md`) and `Comfy-Org/ComfyUI@82994d9c` (`reports/comfyui-compatibility-gap.md`).
+6. **Multi-Seed Differential Suite & Live RX 590 Benchmarks (`reports/benchmarks-rx590.md`):**
+   - Verified 3 seeds, IEEE-754 edge values, and unaligned lengths `N ∈ {1, 7, 63, 64, 65, 1000, 65537}` in `live_rx590_multiseed_differential.rs`; exposed Polaris `v_mad_f32` vs `v_fma_f32` behavior and the BAR2 WC CPU-read cliff (`0.05 GiB/s` @ 32 MiB vs `9.91 GiB/s` @ 128 MiB cached GTT).
 
-- **Milestone B (`amdrive.ko` live bind & direct raw PM4)**: `BLOCKED` on this single-GPU desktop host (Rule #24). Requires an isolated secondary GPU or VFIO passthrough VM.
-- **OpenCL ICD**: `/etc/OpenCL/vendors/` missing (`CL_PLATFORM_NOT_FOUND_KHR`).
-- **Ghidra/JDK**: Not installed (`GHIDRA_INSTALL_DIR` unset).
-- **External NTFS `/dev/sdc1` (`New Volume`)**: Left untouched after `incident-pm4-001` `$Bitmap` error; requires Windows `chkdsk /f`.
+### Track B — Native Rust AMD Driver (Milestone F `OFFLINE_PASS`; Milestone B `BLOCKED`)
+- Added 6 `#![no_std]` `#![forbid(unsafe_code)]` Polaris 10 subsystems to `crates/amdrive-polaris/src/`: `ring.rs`, `fence.rs`, `ih.rs`, `ucode.rs`, `scheduler.rs`, `recovery.rs` (30 tests incl. read-only IEEE CRC-32 validation of all 6 system `/lib/firmware/amdgpu/polaris10_*.bin.zst` headers — zero firmware blobs redistributed).
+- Exposed 8 `#![no_std]` Rust C-ABI entry points in `amdrive-kmod` / `kernel/linux/amdrive_shim.c`; verified offline Linux 7.0 `amdrive.ko` build with 0 SIMD instructions (`reports/milestone-f-native-driver-offline.md`).
 
-## 3. Recommended Next Steps
+---
 
-1. **LDS-Tiled SGEMM (`16×16` `.shared` tiling) in `amdrive-cublas` + Phase 12 Benchmark**: Measure speedup vs the `25.40 GFLOP/s` naive baseline on RX 590 GME, and add `cublasSgemmStridedBatched` + `cublasGemmEx` needed by `llama.cpp`.
-2. **Compressed Fatbinary Decompression (LZ4/ZSTD) & Clang `--cuda-gpu-arch=sm_61` Integration**: Decompress real `nvcc`/`clang` compressed PTX fatbins directly inside `crates/amdrive-cudart/src/fatbin.rs`.
-3. **QEMU Guest Kernel Validation (Phase 4B)**: Boot a minimal Linux 7.0 QEMU guest (`qemu-system-x86_64`) to test `insmod amdrive.ko` / `rmmod amdrive` self-checks in full isolation (never touching host `amdgpu`).
+## 2. Honest Remaining Blockers & Phase III Priorities
 
-## 4. Quick Verification Commands
+1. **Pure `DEVICE_LOCAL` VRAM + SDMA Staging Ring (Top Track A Performance Win):** Eliminates the 32 MiB BAR2 WC read cliff (`0.05 GiB/s` -> ~10 GiB/s) and unlocks ~200+ GiB/s internal GDDR5 D2D bandwidth.
+2. **Wave64-Emulated Warp-32 PTX Lowering + `dp4a` + ZSTD Fatbinaries:** Primary engineering prerequisite to unblock unmodified `llama.cpp` (`Milestone E`) and PyTorch (`Milestone G`), alongside operator installation of `clang++`/`nvcc`/`glslc`/`vulkan-headers`.
+3. **Isolated Secondary Polaris GPU / VFIO VM (`Milestone B`):** Required before ever binding `amdrive.ko` or submitting raw Polaris PM4 packets (`AGENTS.md` §6).
+
+---
+
+## 3. Verification Commands
 
 ```sh
-cargo run -p amdrive-cli -- test --offline
-cargo test -p amdrive-cuda --test live_rx590_differential -- --nocapture --test-threads=1
-cargo run -p amdrive-cli -- compare --strict vector_add_i32
-cargo run -p amdrive-cli -- compare --numerical vector_add_f32
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p amdrive-cudart --no-default-features --features dynamic-driver -- -D warnings
+cargo clippy -p amdrive-cublas --no-default-features --features dynamic-driver -- -D warnings
+cargo test --workspace
+AMDRIVE_PROFILE=release ./tools/build_cuda_abi_libs.sh
+./dist/multi_lib_single_runtime
+./dist/llama_transformer_block
+./dist/bench_rx590
+python3 tools/run_milestone_c_cuda_samples.py
+make -C kernel/linux modules && modinfo kernel/linux/amdrive.ko && make -C kernel/linux clean
 cargo run -p amdrive-cli -- doctor
-cargo run -p amdrive-cli -- info
+cargo run -p amdrive-cli -- status
 ```

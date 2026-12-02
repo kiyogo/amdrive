@@ -1,98 +1,55 @@
-# CUDA Driver & Runtime API Support Matrix (`amdrive-cuda` & `amdrive-cudart`)
+# CUDA Driver, Runtime & cuBLAS API Support Matrix (`dist/lib/`)
 
 Last updated: `2026-12-03`
 Target Hardware: AMD Radeon RX 590 GME (`1002:6fdf` rev `0xe7`, `gfx803`, 36 active CUs / 2304 SPs, 8 GiB VRAM)
-Backend Note:
-- **Milestone A (Active Safe Development Backend)**: Executes compiled `amdrive-ptx` SPIR-V 1.5 (`PhysicalStorageBuffer64`) compute shaders, GPU DMA (`vkCmdCopyBuffer` / `vkCmdFillBuffer`), and hardware 25 MHz timestamps directly on the physical RX 590 GME via Mesa RADV Vulkan 1.2 over official Linux `amdgpu 3.64.0`. Simultaneously compiles every PTX module through `amdrive-llvm` (`libLLVM.so.21.1 -O2`) -> `gfx803` ELF64 + `amdrive-codeobject` + offline `amdrive-polaris::pm4_validator`.
-- **Memory Transfer Path Distinction**: `cuMemcpyDtoD_v2` and `cuMemsetD32_v2` execute via **GPU DMA commands** (`vkCmdCopyBuffer`/`vkCmdFillBuffer`); `cuMemcpyHtoD_v2`, `cuMemcpyDtoH_v2`, `cuMemsetD8_v2`, `cuMemsetD16_v2`, and `cudaMemset` perform **CPU transfers into synchronized host-coherent mapped GPU VRAM/GTT memory** (not raw SDMA engine rings).
-- **Milestone B (Native `amdrive.ko` + Direct Raw Polaris PM4)**: `BLOCKED` on this single-GPU desktop host per SAFE DEVELOPMENT Rule #24 and `reports/incident-pm4-001.md`.
+Isolated Staged Libraries (`./tools/build_cuda_abi_libs.sh`):
+- `dist/lib/libcuda.so.1`: **90** exported `cu*` symbols (`DT_SONAME=libcuda.so.1`)
+- `dist/lib/libcudart.so.11.0`: **45** exported `cuda*`/`__cuda*` symbols (`DT_SONAME=libcudart.so.11.0`, `DT_NEEDED=libcuda.so.1`, `DT_RUNPATH=$ORIGIN`)
+- `dist/lib/libcublas.so.11`: **17** exported `cublas*` symbols (`DT_SONAME=libcublas.so.11`, `DT_NEEDED=libcuda.so.1`, `DT_RUNPATH=$ORIGIN`)
 
-Status values: `NOT_IMPLEMENTED`, `PARTIAL`, `OFFLINE_TESTED`, `DIFFERENTIAL_PASS`, `HARDWARE_VALIDATED`.
+Backend Distinction:
+- **Track A (`VULKAN_HARDWARE_PASS`):** Executes compiled `amdrive-ptx` SPIR-V 1.5 (`PhysicalStorageBuffer64` + `storageBuffer8/16BitAccess` + `shaderInt8/16/64` + `shaderFloat64`) compute shaders, GPU DMA (`vkCmdCopyBuffer`/`vkCmdFillBuffer`), and 25 MHz hardware timestamps on physical RX 590 GME via Mesa RADV Vulkan 1.2 while simultaneously compiling LLVM 21 `-O2` `gfx803` ELF64 + offline PM4 conformance validation.
+- **Track B (`NATIVE_HARDWARE_PASS`):** `BLOCKED` on single-GPU desktop host (`AGENTS.md` §6); offline `#![no_std]` subsystems & `amdrive.ko` Kbuild verified (`OFFLINE_PASS`).
 
-## 1. CUDA Driver API (`libamdrive_cuda.so` — 41 Exported C-ABI Symbols)
+Status Taxonomy: `IMPLEMENTED`, `OFFLINE_PASS`, `DIFFERENTIAL_PASS`, `VULKAN_HARDWARE_PASS`, `NATIVE_HARDWARE_PASS`, `BLOCKED`.
 
-### Initialization & Device
+---
 
-| CUDA Driver API | ABI Symbol | Status | Notes |
+## 1. CUDA Driver API (`dist/lib/libcuda.so.1` — 90 Exported Symbols)
+
+| Group | Exported Symbols | Status | Notes |
 |---|---|---|---|
-| `cuInit` | `cuInit` | `HARDWARE_VALIDATED` | Probes real Polaris10 (`gfx803`) devices via read-only Linux sysfs/KFD |
-| `cuDriverGetVersion` | `cuDriverGetVersion` | `OFFLINE_TESTED` | Honestly reports `11000` (CUDA 11.0 baseline target) |
-| `cuDeviceGetCount` | `cuDeviceGetCount` | `HARDWARE_VALIDATED` | Verified live on RX 590 GME (`count = 1`) |
-| `cuDeviceGet` | `cuDeviceGet` | `HARDWARE_VALIDATED` | Validates ordinal bounds |
-| `cuDeviceGetName` | `cuDeviceGetName` | `HARDWARE_VALIDATED` | Reports authentic AMD device name (never spoofs NVIDIA) |
-| `cuDeviceGetAttribute` | `cuDeviceGetAttribute` | `HARDWARE_VALIDATED` | Reports authentic `WARP_SIZE = 64` (GCN wavefront64), 36 CUs, 64 KiB LDS, live PCI BDF & clocks |
-| `cuDeviceTotalMem` | `cuDeviceTotalMem_v2` | `HARDWARE_VALIDATED` | Reads live `mem_info_vram_total` (8 GiB on host RX 590 GME) |
-| `cuDeviceGetUuid` | `cuDeviceGetUuid` | `OFFLINE_TESTED` | Deterministic hardware-derived 16-byte UUID from PCI IDs/BDF/CU count |
+| Init & Proc Lookup | `cuInit`, `cuDriverGetVersion`, `cuGetProcAddress`, `cuGetProcAddress_v2` | `VULKAN_HARDWARE_PASS` | Reports `11000`; dynamic symbol lookup verified live |
+| Device Query | `cuDeviceGetCount`, `cuDeviceGet`, `cuDeviceGetName`, `cuDeviceGetAttribute`, `cuDeviceTotalMem_v2`, `cuDeviceGetUuid`, `cuDeviceComputeCapability`, `cuDeviceGetPCIBusId` | `VULKAN_HARDWARE_PASS` | Authentic AMD RX 590 GME (`WARP_SIZE=64`, 36 CUs, 64 KiB LDS, `cc 6.1`, `INTEGRATED=0`, `COMPUTE_MODE=0`) |
+| Context & Stack | `cuCtxCreate_v2`, `cuCtxCreate_v4`, `cuCtxDestroy_v2`, `cuCtxSetCurrent`, `cuCtxGetCurrent`, `cuCtxPushCurrent_v2`, `cuCtxPopCurrent_v2`, `cuCtxGetDevice`, `cuCtxGetApiVersion`, `cuCtxSynchronize` | `VULKAN_HARDWARE_PASS` | Per-thread context stacks with cross-thread destroy cleanup; verified in multi-threaded live test & unmodified CUDA Samples |
+| Primary Context | `cuDevicePrimaryCtxRetain`, `cuDevicePrimaryCtxRelease_v2`, `cuDevicePrimaryCtxGetState`, `cuDevicePrimaryCtxSetFlags_v2`, `cuDevicePrimaryCtxReset_v2` | `VULKAN_HARDWARE_PASS` | Shared cleanly across `libcuda.so.1`, `libcudart.so.11.0`, and `libcublas.so.11` |
+| Device & Pinned Memory | `cuMemAlloc_v2`, `cuMemFree_v2`, `cuMemGetInfo_v2`, `cuMemHostAlloc`, `cuMemAllocHost_v2`, `cuMemFreeHost`, `cuMemHostGetDevicePointer_v2` | `VULKAN_HARDWARE_PASS` | Real GPU buffers (`vkGetBufferDeviceAddress`) + zero-copy pinned GTT host memory verified live |
+| Sync & Async Transfers / Memset | `cuMemcpyHtoD_v2`, `cuMemcpyDtoH_v2`, `cuMemcpyDtoD_v2`, `cuMemcpyHtoDAsync_v2`, `cuMemcpyDtoHAsync_v2`, `cuMemcpyDtoDAsync_v2`, `cuMemsetD8_v2`, `cuMemsetD16_v2`, `cuMemsetD32_v2`, `cuMemsetD8Async`, `cuMemsetD32Async` | `DIFFERENTIAL_PASS` | `DtoD` & `MemsetD32` execute GPU DMA (`vkCmdCopyBuffer`/`vkCmdFillBuffer`); `HtoD`/`DtoH` use synchronized mapped buffers |
+| Modules, Fatbin & Launch | `cuModuleLoad`, `cuModuleLoadData`, `cuModuleLoadDataEx`, `cuModuleGetFunction`, `cuModuleUnload`, `cuLaunchKernel` | `DIFFERENTIAL_PASS` | Supports text PTX, uncompressed & **LZ4** `0xBA55ED50` fatbinaries; honestly rejects CUBIN-only (`NO_BINARY_FOR_GPU`), ZSTD (`NOT_SUPPORTED`), Warp-32 (`INVALID_PTX`) |
+| Function Metadata & Occupancy | `cuFuncGetAttribute`, `cuOccupancyMaxActiveBlocksPerMultiprocessor`, `cuOccupancyMaxPotentialBlockSize` | `VULKAN_HARDWARE_PASS` | Backed by real compiled `gfx803` `amdhsa::kernel_descriptor_t` VGPR/LDS/scratch fields; verified by unmodified `matrixMulDrv` |
+| Streams, Events & Errors | `cuStreamCreate`, `cuStreamDestroy_v2`, `cuStreamSynchronize`, `cuStreamQuery`, `cuStreamWaitEvent`, `cuEventCreate`, `cuEventRecord`, `cuEventSynchronize`, `cuEventQuery`, `cuEventElapsedTime`, `cuEventDestroy_v2`, `cuGetErrorName`, `cuGetErrorString` | `VULKAN_HARDWARE_PASS` | 25 MHz RX 590 GME hardware timestamps (`VK_QUERY_TYPE_TIMESTAMP`) + non-`_v2` ABI aliases |
 
-### Context Management
+*(Unimplemented Driver surfaces such as `cuMemCreate`/`cuMemMap` VMM, `cuGraph*`, and `cuModuleGetGlobal_v2` are explicitly omitted / return honest error codes; never faked.)*
 
-| CUDA Driver API | ABI Symbol | Status | Notes |
+---
+
+## 2. CUDA Runtime API (`dist/lib/libcudart.so.11.0` — 45 Exported Symbols)
+
+| Group | Exported Symbols | Status | Notes |
 |---|---|---|---|
-| `cuCtxCreate` | `cuCtxCreate_v2` | `HARDWARE_VALIDATED` | Opens isolated Milestone A Vulkan 1.2 device (`shaderInt64`, `shaderFloat64`, `bufferDeviceAddress`) + `GpuMemoryManager` |
-| `cuCtxDestroy` | `cuCtxDestroy_v2` | `HARDWARE_VALIDATED` | Synchronizes GPU and destroys all owned pipelines, buffers, modules, streams, and events cleanly |
-| `cuCtxSetCurrent` | `cuCtxSetCurrent` | `HARDWARE_VALIDATED` | Verified cross-context switching & isolation |
-| `cuCtxGetCurrent` | `cuCtxGetCurrent` | `HARDWARE_VALIDATED` | Returns active context or NULL |
-| `cuCtxSynchronize` | `cuCtxSynchronize` | `HARDWARE_VALIDATED` | Executes real `vkQueueWaitIdle` synchronization on RX 590 GME |
-| `cuDevicePrimaryCtxRetain` | `cuDevicePrimaryCtxRetain` | `HARDWARE_VALIDATED` | Reference-counted per-device primary context used by `amdrive-cudart` |
-| `cuDevicePrimaryCtxRelease` | `cuDevicePrimaryCtxRelease_v2` | `HARDWARE_VALIDATED` | Releases GPU resources when refcount reaches 0 |
+| Version & Device | `cudaRuntimeGetVersion`, `cudaDriverGetVersion`, `cudaGetDeviceCount`, `cudaGetDevice`, `cudaSetDevice`, `cudaSetDeviceFlags`, `cudaGetDeviceProperties`, `cudaDeviceGetAttribute`, `cudaDeviceGetPCIBusId`, `cudaDeviceSynchronize`, `cudaDeviceReset` | `VULKAN_HARDWARE_PASS` | Delegates dynamically to `libcuda.so.1` (`dynamic-driver`) |
+| Memory & Pinned Host | `cudaMalloc`, `cudaFree`, `cudaMallocHost`, `cudaHostAlloc`, `cudaHostGetDevicePointer`, `cudaFreeHost`, `cudaMemGetInfo`, `cudaMemcpy`, `cudaMemcpyAsync`, `cudaMemset`, `cudaMemsetAsync` | `DIFFERENTIAL_PASS` | Verified in `multi_lib_single_runtime`, `llama_transformer_block`, `bench_rx590` |
+| Streams & Events | `cudaStreamCreate`, `cudaStreamCreateWithFlags`, `cudaStreamDestroy`, `cudaStreamSynchronize`, `cudaStreamQuery`, `cudaStreamWaitEvent`, `cudaEventCreate`, `cudaEventCreateWithFlags`, `cudaEventDestroy`, `cudaEventRecord`, `cudaEventSynchronize`, `cudaEventQuery`, `cudaEventElapsedTime` | `VULKAN_HARDWARE_PASS` | 25 MHz GPU hardware timestamp events |
+| Fatbin Registration & Launch | `__cudaRegisterFatBinary`, `__cudaRegisterFatBinaryEnd`, `__cudaUnregisterFatBinary`, `__cudaRegisterFunction`, `cudaLaunchKernel`, `cudaOccupancyMaxActiveBlocksPerMultiprocessor` | `DIFFERENTIAL_PASS` | Supports uncompressed + LZ4 fatbinaries via `amdrive-ptx::fatbin` |
+| Sticky Error State | `cudaGetLastError`, `cudaPeekAtLastError`, `cudaGetErrorName`, `cudaGetErrorString` | `VULKAN_HARDWARE_PASS` | Full status mapping without fake success |
 
-### Memory Management
+---
 
-| CUDA Driver API | ABI Symbol | Status | Notes |
+## 3. cuBLAS API (`dist/lib/libcublas.so.11` — 17 Exported Symbols)
+
+| Group | Exported Symbols | Status | Notes |
 |---|---|---|---|
-| `cuMemAlloc` | `cuMemAlloc_v2` | `HARDWARE_VALIDATED` | Allocates real RX 590 GME VRAM/GTT buffer with hardware 64-bit `vkGetBufferDeviceAddress` + isolated `amdrive-memory` VA |
-| `cuMemFree` | `cuMemFree_v2` | `HARDWARE_VALIDATED` | Syncs, unmaps, destroys Vulkan buffer/memory; rejects double-free and cross-context pointers |
-| `cuMemGetInfo` | `cuMemGetInfo_v2` | `OFFLINE_TESTED` | Reports tracked free & total VRAM bytes |
-| `cuMemcpyHtoD` | `cuMemcpyHtoD_v2` | `DIFFERENTIAL_PASS` | Host-coherent mapped VRAM/GTT write after GPU sync; STRICT PASS across all 9 workloads |
-| `cuMemcpyDtoH` | `cuMemcpyDtoH_v2` | `DIFFERENTIAL_PASS` | Host-coherent mapped VRAM/GTT read after GPU sync; STRICT PASS across all 9 workloads |
-| `cuMemcpyDtoD` | `cuMemcpyDtoD_v2` | `DIFFERENTIAL_PASS` | **Real GPU DMA (`vkCmdCopyBuffer`)**; STRICT PASS (0/262,144 diff bytes) vs golden `memcpy_d2d` |
-| `cuMemsetD8` | `cuMemsetD8_v2` | `HARDWARE_VALIDATED` | Synchronized host-coherent mapped byte fill |
-| `cuMemsetD16` | `cuMemsetD16_v2` | `OFFLINE_TESTED` | Synchronized alignment-checked 16-bit pattern write |
-| `cuMemsetD32` | `cuMemsetD32_v2` | `DIFFERENTIAL_PASS` | **Real GPU DMA (`vkCmdFillBuffer`)**; STRICT PASS (0/262,144 diff bytes) vs golden `memset_d32` |
-
-### Module & Kernel Execution
-
-| CUDA Driver API | ABI Symbol | Status | Notes |
-|---|---|---|---|
-| `cuModuleLoad` | `cuModuleLoad` | `HARDWARE_VALIDATED` | Loads PTX files from disk; verified via standalone `gcc` C-ABI test (`vector_add_i32.ptx`, STRICT PASS) |
-| `cuModuleLoadData` | `cuModuleLoadData` | `HARDWARE_VALIDATED` | Compiles PTX -> LLVM 21 `-O2` `gfx803` ELF64 + offline PM4 IB validator + SPIR-V 1.5 validation; rejects CUBIN (`CUDA_ERROR_NO_BINARY_FOR_GPU`) & warp-32 (`CUDA_ERROR_INVALID_PTX`) |
-| `cuModuleLoadDataEx` | `cuModuleLoadDataEx` | `HARDWARE_VALIDATED` | Delegates to `cuModuleLoadData` |
-| `cuModuleGetFunction` | `cuModuleGetFunction` | `HARDWARE_VALIDATED` | Context-checked symbol lookup |
-| `cuModuleGetGlobal` | `cuModuleGetGlobal_v2` | `NOT_IMPLEMENTED` | Pending module-scope `.global` lowering |
-| `cuModuleUnload` | `cuModuleUnload` | `HARDWARE_VALIDATED` | Destroys cached Vulkan compute pipelines and child function handles |
-| `cuLaunchKernel` | `cuLaunchKernel` | `DIFFERENTIAL_PASS` | Executes compiled PTX shaders live on RX 590 GME (Milestone A); **7/7 compute kernels STRICT PASS (0 diff bytes)** — see `reports/differential-milestone-a.md` |
-
-### Streams, Events & Errors
-
-| CUDA Driver API | ABI Symbol | Status | Notes |
-|---|---|---|---|
-| `cuStreamCreate` / `cuStreamDestroy` / `cuStreamSynchronize` / `cuStreamQuery` | `cuStreamCreate`, `cuStreamDestroy_v2`, `cuStreamSynchronize`, `cuStreamQuery` | `HARDWARE_VALIDATED` | Context-isolated stream handles bound to real GPU queue sync |
-| `cuEventCreate` / `cuEventRecord` / `cuEventSynchronize` / `cuEventElapsedTime` / `cuEventDestroy` | `cuEventCreate`, `cuEventRecord`, `cuEventSynchronize`, `cuEventElapsedTime`, `cuEventDestroy_v2` | `HARDWARE_VALIDATED` | Records real RX 590 GME hardware timestamps (`VK_QUERY_TYPE_TIMESTAMP`, 25 MHz clock) |
-| `cuGetErrorName` / `cuGetErrorString` | `cuGetErrorName`, `cuGetErrorString` | `HARDWARE_VALIDATED` | Static NUL-terminated error names & messages including `CUDA_ERROR_LAUNCH_FAILED` (`719`) |
-
-## 2. CUDA Runtime API (`libamdrive_cudart.so` — 37 Exported C-ABI Symbols)
-
-| CUDA Runtime API | Status | Notes |
-|---|---|---|
-| `cudaRuntimeGetVersion` / `cudaDriverGetVersion` | `OFFLINE_TESTED` | Reports `11000` |
-| `cudaGetDeviceCount` / `cudaGetDevice` / `cudaSetDevice` | `HARDWARE_VALIDATED` | Auto-retains/releases primary context |
-| `cudaGetDeviceProperties` | `HARDWARE_VALIDATED` | Reports authentic RX 590 GME `warpSize=64`, `multiProcessorCount=36`, `sharedMemPerBlock=65536`, live VRAM & clocks |
-| `cudaDeviceSynchronize` / `cudaDeviceReset` | `HARDWARE_VALIDATED` | Syncs/tears down primary context cleanly |
-| `cudaMalloc` / `cudaFree` / `cudaMemGetInfo` | `HARDWARE_VALIDATED` | Backed by `cuMemAlloc_v2` / `cuMemFree_v2` |
-| `cudaMemcpy` / `cudaMemcpyAsync` (H2H, H2D, D2H, D2D) / `cudaMemset` / `cudaMemsetAsync` | `DIFFERENTIAL_PASS` | Verified live on RX 590 GME (`cudaMemcpyDefault` returns `cudaErrorInvalidMemcpyDirection`) |
-| `cudaStreamCreate` / `cudaStreamCreateWithFlags` / `cudaStreamDestroy` / `cudaStreamSynchronize` / `cudaStreamQuery` / `cudaStreamWaitEvent` | `HARDWARE_VALIDATED` | Forwarded to Driver API |
-| `cudaEventCreate` / `cudaEventDestroy` / `cudaEventRecord` / `cudaEventSynchronize` / `cudaEventQuery` / `cudaEventElapsedTime` | `HARDWARE_VALIDATED` | Hardware 25 MHz GPU timestamps |
-| `__cudaRegisterFatBinary` / `__cudaRegisterFatBinaryEnd` / `__cudaUnregisterFatBinary` / `__cudaRegisterFunction` | `DIFFERENTIAL_PASS` | Parses authentic `__fatBinC_Wrapper_t` (`0x466243b1`) -> `0xba55ed50` -> uncompressed `FATBIN_KIND_PTX`; verified via standalone `gcc` C-ABI (`vector_mul_i32`, STRICT PASS) |
-| `cudaOccupancyMaxActiveBlocksPerMultiprocessor` | `OFFLINE_TESTED` | Authentic Polaris 10 `gfx803` wave64 (40 waves/CU, 64 KiB LDS/CU) calculation |
-| `cudaLaunchKernel` | `DIFFERENTIAL_PASS` | Resolves registered host function stubs OR direct `CUfunction`; verified live on RX 590 GME (**STRICT PASS 0 diff bytes**) |
-| `cudaGetLastError` / `cudaPeekAtLastError` / `cudaGetErrorName` / `cudaGetErrorString` | `HARDWARE_VALIDATED` | Sticky per-runtime error state verified |
-
-## 3. cuBLAS API (`libamdrive_cublas.so` — 9 Exported C-ABI Symbols)
-
-| cuBLAS v2 API | Status | Notes |
-|---|---|---|
-| `cublasCreate_v2` / `cublasDestroy_v2` | `HARDWARE_VALIDATED` | Compiles and caches PTX BLAS kernels into active Polaris context |
-| `cublasGetVersion_v2` / `cublasSetStream_v2` / `cublasGetStream_v2` | `HARDWARE_VALIDATED` | Reports `11000`, binds CUDA stream |
-| `cublasSscal_v2` / `cublasSaxpy_v2` | `DIFFERENTIAL_PASS` | Live RX 590 GME `bit_exact=true`, `max_ulp=0` (16,384 `f32`) |
-| `cublasSdot_v2` | `DIFFERENTIAL_PASS` | Live RX 590 GME `.shared` LDS tree reduction (`rel_err=0.00e0`) |
-| `cublasSgemm_v2` (`NN`/`NT`/`TN`/`TT`) | `DIFFERENTIAL_PASS` | Live RX 590 GME column-major `fma.rn.f32` (`bit_exact=true`, `max_ulp=0` across all 4 transpose modes; 256³ baseline 25.40 GFLOP/s) |
+| Lifecycle & Config | `cublasCreate_v2`, `cublasDestroy_v2`, `cublasGetVersion_v2`, `cublasSetStream_v2`, `cublasGetStream_v2`, `cublasSetMathMode`, `cublasGetStatusString` | `VULKAN_HARDWARE_PASS` | Delegates dynamically to shared `libcuda.so.1` runtime |
+| BLAS Level 1 | `cublasSscal_v2`, `cublasScopy_v2`, `cublasSaxpy_v2`, `cublasSdot_v2`, `cublasSnrm2_v2` | `DIFFERENTIAL_PASS` | Live RX 590 GME verified (LDS reduction for `Sdot`/`Snrm2`) |
+| BLAS Level 2 | `cublasSgemv_v2` (`N`/`T`) | `DIFFERENTIAL_PASS` | Bit-exact on live RX 590 GME |
+| BLAS Level 3 | `cublasSgemm_v2` (`NN`/`NT`/`TN`/`TT`), `cublasSgemmBatched`, `cublasSgemmStridedBatched`, `cublasGemmEx` (`FP32->FP32`, `FP16->FP32`, `FP16->FP16`) | `DIFFERENTIAL_PASS` / `VULKAN_HARDWARE_PASS` | 16×16 `.shared` LDS-tiled SGEMM (**1,102.70 GFLOP/s @ `2048³`**, odd-dim `STRICT PASS`); `INT8`/`BF16` honestly return `CUBLAS_STATUS_NOT_SUPPORTED` |

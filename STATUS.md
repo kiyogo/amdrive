@@ -2,34 +2,45 @@
 
 Last updated: `2026-12-03`
 Target GPU on host: `AMD Radeon RX 590 GME` (`1002:6fdf` rev `0xe7`, `gfx803`, 36 active CUs / 2304 SPs, 8 GiB VRAM, active Linux `amdgpu 3.64.0` + KFD `1.22` + Mesa RADV Vulkan `1.4.335`).
-Active Development Policy: **SAFE DEVELOPMENT MODE** (Rule #24 — ZERO raw PM4 submitted to host primary display GPU; Milestone A runs via safe Mesa RADV Vulkan 1.2 Compute; native Polaris PM4 verified offline).
+Active Development Policy: **SAFE DEVELOPMENT MODE** (Rule #24 — ZERO raw PM4 submitted to host primary display GPU; Track A runs on real RX 590 GME via Mesa RADV Vulkan 1.2 Compute; Track B native Rust Polaris driver is verified offline and never loaded on host).
 
-Allowed states: `NOT_STARTED`, `RESEARCHING`, `SPECIFIED`, `IMPLEMENTED`, `BUILD_PASS`, `UNIT_PASS`, `ORACLE_PASS`, `DIFFERENTIAL_PASS`, `HARDWARE_PASS`, `BLOCKED`, `FAILED`.
+Phase II Status Taxonomy: `IMPLEMENTED`, `OFFLINE_PASS`, `DIFFERENTIAL_PASS`, `VULKAN_HARDWARE_PASS`, `NATIVE_HARDWARE_PASS`, `BLOCKED`.
+*(Track A `VULKAN_HARDWARE_PASS` is NEVER equated with Track B `NATIVE_HARDWARE_PASS`.)*
 
-## Subsystem Status Matrix
+## Parallel Track Summary
 
-| Subsystem | Implementation | Build | Unit Tests | Differential Tests | Hardware Validation | Overall Status | Notes |
-|---|---|---|---|---|---|---|---|
-| Environment & Hardware Survey | SPECIFIED | N/A | N/A | N/A | READ-ONLY VERIFIED | **HARDWARE_PASS** | `reports/environment.json`, `reports/hardware.md`, `reports/dependency-status.md` |
-| Reference Manifest & License Audit | SPECIFIED | N/A | N/A | N/A | N/A | **SPECIFIED** | 15 OSS repos pinned with SHAs & licenses in `reference/manifest.toml` |
-| `amdrive-core` (`no_std`, `forbid(unsafe)`) | IMPLEMENTED | BUILD_PASS | UNIT_PASS (4/4) | N/A | N/A | **UNIT_PASS** | Strongly typed address domains (`HostAddr`, `GpuVa`, `PhysAddr`, `CuDevicePtr`, `BufferHandle`) & `GpuHal` |
-| `amdrive-polaris` (`no_std`, `forbid(unsafe)`) | IMPLEMENTED | BUILD_PASS | UNIT_PASS (17/17) | N/A | OFFLINE CONFORMANCE PASS (live raw PM4 BLOCKED) | **UNIT_PASS** | Verified Polaris10 PCI table, 40-bit GMC v8 PTEs, PM4 Type-3 compute IB builder & offline `pm4_validator` |
-| `amdrive-kmod` + `kernel/linux/amdrive.ko` (`no_std`) | IMPLEMENTED | **BUILD_PASS (Linux 7.0.0-44)** | UNIT_PASS (1/1) | N/A | **BLOCKED (host display GPU)** | **BUILD_PASS** | Offline Linux 7.0 `.ko` linking 5 Rust Polaris10 HAL/PM4 symbols (`allow_unsafe_bind=0` safety gate; NEVER loaded on host) |
-| `amdrive-memory` (`no_std+alloc`, `forbid(unsafe)`) | IMPLEMENTED | BUILD_PASS | UNIT_PASS (4/4) | N/A | N/A | **UNIT_PASS** | Context-isolated VA/BO allocator with bounds, OOM, double-free, and coalescing verification |
-| `amdrive-validation` (Golden & Diff Engine) | IMPLEMENTED | BUILD_PASS | UNIT_PASS (6/6) | STRICT + NUMERICAL VERIFIED | N/A | **UNIT_PASS** | Pure-Rust FIPS 180-4 SHA-256, STRICT byte-exact diff, NUMERICAL f32 ULP/NaN/Inf/signed-zero, immutable `GoldenStore` |
-| `amdrive-cli` (`amdrive`) | IMPLEMENTED | BUILD_PASS | BUILD_PASS | VERIFIED (10/10 CLI compares PASS) | READ-ONLY VERIFIED | **BUILD_PASS** | `doctor`, `info`, `compare --strict/--numerical`, `test --offline/--hardware` (safe refusal guard), `status`, `report` |
-| AMD Reference Capture (`tools/capture/`) | IMPLEMENTED | N/A | N/A | DIFFERENTIAL_PASS (9/9 vs CPU oracle) | HARDWARE_PASS (RADV/amdgpu) | **HARDWARE_PASS** | 9 immutable golden artifacts captured on live RX 590 GME (`vector_add/sub/mul_i32`, `vector_add_f32`, `matmul_i32`, `shared_reverse_i32`, `reduce_sum_i32`, `memcpy_d2d`, `memset_d32`, 0 oracle diff bytes) |
-| `amdrive-ptx` (PTX -> LLVM 21 IR + SPIR-V 1.5) | IMPLEMENTED | BUILD_PASS | UNIT_PASS (3/3) | VERIFIED (10/10 kernels) | HARDWARE_PASS (Milestone A) | **HARDWARE_PASS** | `.shared` LDS, `fma`/`div`/`rem`/`neg`/`abs`/`min`/`max`/`sqrt`/`rsqrt`/`ex2`/`selp`/`cvt`/`atom` lowering to BOTH LLVM 21 IR and SPIR-V 1.5 (`GLSL.std.450` + `PhysicalStorageBuffer64`); rejects CUBIN & warp-32 |
-| `amdrive-codeobject` (`forbid(unsafe)`) | IMPLEMENTED | BUILD_PASS | UNIT_PASS (2/2) | N/A | N/A | **UNIT_PASS** | Zero-unsafe AMDGPU `gfx803` ELF64 parser, 64B `amdhsa::kernel_descriptor_t` decoder, User SGPR packer, COv5/v6 kernarg ABI builder |
-| `amdrive-llvm` (`libLLVM.so.21.1` `gfx803` codegen) | IMPLEMENTED | BUILD_PASS | UNIT_PASS (5/5 incl. 10-kernel offline conformance) | N/A | N/A | **UNIT_PASS** | LLVM 21 `-O2` -> zero-scratch `gfx803` ELF64 (`v_fma_f32`, `flat_atomic_add`, `ds_write_b32`/`ds_read_b32`/`s_barrier`) + offline PM4 validator pass across all 10 PTX fixtures |
-| `amdrive-cuda` (Driver API `libamdrive_cuda.so`) | IMPLEMENTED | BUILD_PASS | UNIT_PASS (4/4 incl. live suites) | **DIFFERENTIAL_PASS (9/9 STRICT + gemm/atomic/rmsnorm)** | **HARDWARE_PASS (Milestone A RX 590 GME)** | **HARDWARE_PASS** | 41 C-ABI symbols (`nm -D`), real RX 590 GPU dispatches, `cuModuleLoad`, GPU DMA, streams, hardware timestamp events, context isolation, standalone `gcc` C-ABI PASS |
-| `amdrive-cudart` (Runtime API `libamdrive_cudart.so`) | IMPLEMENTED | BUILD_PASS | UNIT_PASS (1/1 live RX 590) | **DIFFERENTIAL_PASS (Rust + gcc C-ABI Fatbin STRICT PASS)** | **HARDWARE_PASS (Milestone A RX 590 GME)** | **HARDWARE_PASS** | 37 C-ABI symbols (`nm -D`) incl. `__cudaRegisterFatBinary` / `__cudaRegisterFunction`, async APIs, occupancy, sticky error state |
-| `amdrive-cublas` (cuBLAS `libamdrive_cublas.so`) | IMPLEMENTED | BUILD_PASS | UNIT_PASS (1/1 live RX 590) | **DIFFERENTIAL_PASS (SSCAL/SAXPY/SDOT + SGEMM NN/NT/TN/TT)** | **HARDWARE_PASS (Milestone A RX 590 GME)** | **HARDWARE_PASS** | 9 C-ABI symbols (`nm -D`), bit-exact `SSCAL`/`SAXPY`/`SGEMM` (48×64×32 all 4 transposes), `SDOT` `rel_err=0`, 256³ baseline 25.40 GFLOP/s |
-| Milestone B: Native Polaris Raw PM4 & Live `amdrive.ko` Bind (Phases 4B–5B) | SPECIFIED / OFFLINE BUILT | **BUILD_PASS** | OFFLINE PASS | N/A | **BLOCKED (host display GPU)** | **BLOCKED** | Raw PM4 submission permanently disabled on primary display GPU after `reports/incident-pm4-001.md`; requires isolated secondary GPU or VFIO VM |
+| Track / Milestone | Scope | Current Status | Evidence |
+|---|---|---|---|
+| **Track A — Milestone A** | Live RX 590 GME CUDA execution via Mesa RADV Vulkan 1.2 (9/9 golden + ML + multi-seed) | **`VULKAN_HARDWARE_PASS` / `DIFFERENTIAL_PASS`** | `reports/differential-milestone-a.md`, `reports/benchmarks-rx590.md` |
+| **Track A — Standard CUDA ABI** | Isolated `dist/lib/{libcuda.so.1, libcudart.so.11.0, libcublas.so.11}` sharing ONE Driver runtime (`90 + 45 + 17 = 152` exports) | **`VULKAN_HARDWARE_PASS`** | `tools/build_cuda_abi_libs.sh`, `tests/c-abi/multi_lib_single_runtime.c` |
+| **Track A — Milestone C** | 100% unmodified upstream `NVIDIA/cuda-samples@0ec046d5` (`vectorAddDrv` + `matrixMulDrv`) + LZ4 fatbinaries | **`VULKAN_HARDWARE_PASS` / `DIFFERENTIAL_PASS`** | `reports/milestone-c-third-party-app.md`, `live_rx590_fatbin_lz4.rs` |
+| **Track A — Milestone D** | `ggml-org/llama.cpp@ee467158` 312-file audit + end-to-end 10-stage LLaMA Transformer Decoder Layer (`2.817 ms`, `max_abs_err=5.343e-07`) | **`VULKAN_HARDWARE_PASS` / `DIFFERENTIAL_PASS`** | `reports/llama-cpp-compatibility-gap.md`, `tests/c-abi/llama_transformer_block.c` |
+| **Track A — Milestone E** | Unmodified upstream `llama-cli` (`GGML_CUDA=ON` vs `GGML_VULKAN=ON`) | **`BLOCKED`** | Host lacks `nvcc`/`clang++`/`glslc`/`vulkan-headers`; `amdrive-ptx` lacks Warp-32 (`shfl`/`vote`) & `dp4a` |
+| **Track A — Milestones G & H** | Upstream `pytorch/pytorch@c9eda4ee` & `Comfy-Org/ComfyUI@82994d9c` CUDA compatibility audits | **`BLOCKED`** *(Researched)* | `reports/pytorch-compatibility-gap.md`, `reports/comfyui-compatibility-gap.md` |
+| **Track B — Milestone F** | `#![no_std]` native Polaris 10 driver subsystems (`ring`, `fence`, `ih`, `ucode`, `scheduler`, `recovery`) + Linux 7.0 offline `amdrive.ko` build | **`OFFLINE_PASS`** | `reports/milestone-f-native-driver-offline.md` (30 tests incl. 6/6 read-only system firmware CRC-32) |
+| **Track B — Milestone B** | Live native `amdrive.ko` hardware bind & direct raw Polaris PM4 ring submission | **`BLOCKED`** | Single display-driving host GPU `0000:03:00.0` (`AGENTS.md` §6, `reports/incident-pm4-001.md`) |
 
-## Active Blockers
+## Crate & Subsystem Status Matrix (68/68 Workspace Tests PASS)
 
-1. **Milestone B single-GPU desktop host boundary**: `0000:03:00.0` drives the active desktop display via `amdgpu`. Native `amdrive.ko` bind and direct raw PM4 ring submission remain `BLOCKED` until an isolated secondary Polaris GPU or VFIO VM is available.
-2. **OpenCL ICD not installed**: `libOpenCL.so.1` returns `-1001` (`CL_PLATFORM_NOT_FOUND_KHR`). Mesa RADV Vulkan Compute over official `amdgpu 3.64.0` serves as the verified reference & Milestone A development backend; `tools/capture/kernels.cl` is ready if `mesa-opencl-icd` is installed later.
-3. **Ghidra/JDK not installed**: `GHIDRA_INSTALL_DIR` is unset and JDK is absent, so REA Ghidra decompilation remains `BLOCKED`.
-4. **External NTFS `/dev/sdc1` (`New Volume`) unmounted**: Left untouched after `incident-pm4-001` NTFS `$Bitmap` inconsistency (requires Windows `chkdsk /f`); active clean workspace lives on native `ext4` at `/home/ngson/source/amdrive`.
+| Subsystem | Tests | Build / Offline | Differential | Hardware Validation | Overall Status | Notes |
+|---|---|---|---|---|---|---|
+| Environment & Reference Manifest | N/A | `OFFLINE_PASS` | N/A | Read-Only Verified | **`OFFLINE_PASS`** | 16 OSS repos pinned with SHAs & licenses in `reference/manifest.toml` |
+| `amdrive-core` (`no_std`, `forbid(unsafe)`) | 4/4 | `OFFLINE_PASS` | N/A | N/A | **`OFFLINE_PASS`** | Address newtypes (`HostAddr`, `GpuVa`, `PhysAddr`, `CuDevicePtr`, `BufferHandle`) & `GpuHal` |
+| `amdrive-polaris` (`no_std`, `forbid(unsafe)`) | 30/30 | `OFFLINE_PASS` | N/A | Read-only 6/6 host ucode CRC-32; live PM4 `BLOCKED` | **`OFFLINE_PASS`** | `pci`, `vm`, `pm4`, `pm4_validator`, `ring`, `fence`, `ih` (v3.0), `ucode` (IEEE CRC-32), `scheduler`, `recovery` |
+| `amdrive-kmod` + `kernel/linux/amdrive.ko` (`no_std`) | 1/1 | `OFFLINE_PASS` (Linux 7.0.0-44) | N/A | **`BLOCKED`** (never loaded on host) | **`OFFLINE_PASS`** | 8 Rust C-ABI symbols, 0 SIMD instructions, `allow_unsafe_bind=false` safety gate |
+| `amdrive-memory` (`no_std+alloc`, `forbid(unsafe)`) | 4/4 | `OFFLINE_PASS` | N/A | N/A | **`OFFLINE_PASS`** | Context-isolated VA/BO allocator with OOM, bounds, double-free & coalescing checks |
+| `amdrive-validation` | 6/6 | `OFFLINE_PASS` | STRICT + NUMERICAL | N/A | **`OFFLINE_PASS`** | Pure-Rust SHA-256, STRICT 0-byte diff, NUMERICAL f32 ULP/NaN/Inf/signed-zero |
+| `amdrive-cli` | CLI checks | `OFFLINE_PASS` | 10/10 compares PASS | Read-Only Verified | **`OFFLINE_PASS`** | `doctor`, `info`, `compare --strict/--numerical`, `test --offline/--hardware`, `status`, `report` |
+| `amdrive-codeobject` (`forbid(unsafe)`) | 2/2 | `OFFLINE_PASS` | N/A | N/A | **`OFFLINE_PASS`** | AMDGPU `gfx803` ELF64 parser, 64B `amdhsa::kernel_descriptor_t` decoder, COv5/v6 kernarg ABI |
+| `amdrive-ptx` (`forbid(unsafe)` fatbin + dual backend) | 5/5 | `OFFLINE_PASS` | Verified live | `VULKAN_HARDWARE_PASS` | **`VULKAN_HARDWARE_PASS`** | Predication, `.v2`/`.v4`, native 8/16-bit, FP16 (`UnpackHalf2x16`/`PackHalf2x16`), `.local`, `.func`/`call` inlining, `GLSL_EXP2=29` fix, pure-Rust LZ4 fatbin parser; rejects CUBIN/ZSTD/Warp-32 |
+| `amdrive-llvm` (`libLLVM.so.21.1` `gfx803`) | 5/5 | `OFFLINE_PASS` | N/A | N/A | **`OFFLINE_PASS`** | LLVM 21 `-O2` zero-scratch `gfx803` ELF64 (`addrspace(5)` `.local` promotion, `ds_*` LDS) + PM4 conformance |
+| `amdrive-cuda` (`dist/lib/libcuda.so.1`) | 8/8 | `OFFLINE_PASS` | `DIFFERENTIAL_PASS` | **`VULKAN_HARDWARE_PASS`** | **`VULKAN_HARDWARE_PASS`** | 90 `cu*` exports: per-thread ctx stack, `cuGetProcAddress`, pinned GTT zero-copy, async copies, `cuOccupancyMaxPotentialBlockSize`, LZ4 fatbin, multi-seed/edge-value suite |
+| `amdrive-cudart` (`dist/lib/libcudart.so.11.0`) | 1/1 | `OFFLINE_PASS` | `DIFFERENTIAL_PASS` | **`VULKAN_HARDWARE_PASS`** | **`VULKAN_HARDWARE_PASS`** | 45 `cuda*` exports (`DT_NEEDED=libcuda.so.1`, `dynamic-driver` single runtime), pinned host, `cudaDeviceGetAttribute`/`PCIBusId`, fatbin registration |
+| `amdrive-cublas` (`dist/lib/libcublas.so.11`) | 2/2 | `OFFLINE_PASS` | `DIFFERENTIAL_PASS` | **`VULKAN_HARDWARE_PASS`** | **`VULKAN_HARDWARE_PASS`** | 17 `cublas*` exports (`DT_NEEDED=libcuda.so.1`): 16×16 LDS-tiled SGEMM (**1.10 TFLOP/s @ 2048³**), `Scopy`/`Snrm2`/`Sgemv`/`Batched`/`StridedBatched`/`GemmEx` FP32/FP16 |
+
+## Active Blockers (Honest)
+
+1. **Milestone B (`NATIVE_HARDWARE_PASS`)**: `0000:03:00.0` drives the active host display via `amdgpu`. Native `amdrive.ko` bind & raw PM4 ring submission stay `BLOCKED` until an isolated secondary Polaris GPU or VFIO pass-through VM is available.
+2. **Milestone E (`llama.cpp` unmodified `GGML_CUDA=ON`)**: Host lacks `nvcc`/`clang++`/`glslc`/`vulkan-headers` AND `amdrive-ptx` requires Wave64-emulated Warp-32 (`shfl.sync`/`vote.sync`) + `dp4a.s32.s32` lowering.
+3. **Milestones G & H (PyTorch & ComfyUI)**: Host lacks Python `torch`/`comfyui` AND requires Warp-32 PTX, ZSTD fatbinary decompression, CUDA 12 SONAMEs, `libcublasLt`/`libcudnn`/ATen `Conv2d`, and VMM/`cudaMallocAsync`.
+4. **Optional Host Tools**: OpenCL ICD (`mesa-opencl-icd`) and Ghidra/JDK remain absent on host; external NTFS `/dev/sdc1` (`New Volume`) remains untouched.
