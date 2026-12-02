@@ -1,0 +1,20 @@
+[package]
+name = "amdrive-cublas"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Rust cuBLAS C-ABI linear algebra library for amdrive executing PTX kernels on AMD Polaris (gfx803)"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+amdrive-cuda = { path = "../amdrive-cuda" }
+
+[dev-dependencies]
+amdrive-validation = { path = "../amdrive-validation" }
+
+[lints]
+workspace = true

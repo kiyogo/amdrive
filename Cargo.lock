@@ -24,6 +24,14 @@ name = "amdrive-core"
 version = "0.1.0"
 
 [[package]]
+name = "amdrive-cublas"
+version = "0.1.0"
+dependencies = [
+ "amdrive-cuda",
+ "amdrive-validation",
+]
+
+[[package]]
 name = "amdrive-cuda"
 version = "0.1.0"
 dependencies = [
