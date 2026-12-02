@@ -314,3 +314,240 @@ fn extended_isa_gemm_atomic_rmsnorm_compile_to_zero_scratch_gfx803_elf_and_pm4()
         validate_polaris_compute_ib(pm4.as_dwords()).expect("validate PM4 IB");
     }
 }
+
+#[test]
+fn warp32_and_dp4a_ptx_compile_to_zero_scratch_gfx803_elf_and_pm4() {
+    let warp32_ptx = r#"
+.version 7.0
+.target sm_61
+.address_size 64
+
+.visible .entry warp32_all_ops(
+    .param .u64 p_in,
+    .param .u64 p_out,
+    .param .u32 p_n
+) {
+    .reg .pred %p<6>;
+    .reg .u32 %r<20>;
+    .reg .u64 %rd<6>;
+
+    ld.param.u64 %rd1, [p_in];
+    ld.param.u64 %rd2, [p_out];
+    ld.param.u32 %r1, [p_n];
+
+    mov.u32 %r2, %tid.x;
+    setp.ge.u32 %p0, %r2, %r1;
+    @%p0 bra L_END;
+
+    mad.wide.u32 %rd3, %r2, 4, %rd1;
+    mad.wide.u32 %rd4, %r2, 4, %rd2;
+    ld.global.u32 %r3, [%rd3];
+
+    mov.u32 %r4, %laneid;
+    mov.u32 %r5, %lanemask_eq;
+    mov.u32 %r6, %lanemask_lt;
+    mov.u32 %r7, %lanemask_le;
+    mov.u32 %r8, %lanemask_gt;
+    mov.u32 %r9, %lanemask_ge;
+    activemask.b32 %r10;
+
+    shfl.sync.down.b32 %r11|%p1, %r3, 1, 31, 0xffffffff;
+    shfl.sync.up.b32 %r12|%p2, %r11, 1, 0, 0xffffffff;
+    shfl.sync.bfly.b32 %r13, %r12, 16, 31, 0xffffffff;
+    shfl.sync.idx.b32 %r14, %r13, 0, 31, 0xffffffff;
+
+    vote.sync.ballot.b32 %r15, %p1, 0xffffffff;
+    vote.ballot.sync.b32 %r16, !%p2, 0xffffffff;
+    vote.sync.any.pred %p3, %p1, 0xffffffff;
+    vote.all.sync %p4, %p2, 0xffffffff;
+    vote.sync.uni.pred %p5, %p3, 0xffffffff;
+
+    bar.warp.sync 0xffffffff;
+
+    add.u32 %r17, %r4, %r5;
+    add.u32 %r17, %r17, %r6;
+    add.u32 %r17, %r17, %r7;
+    add.u32 %r17, %r17, %r8;
+    add.u32 %r17, %r17, %r9;
+    add.u32 %r17, %r17, %r10;
+    add.u32 %r17, %r17, %r14;
+    add.u32 %r17, %r17, %r15;
+    add.u32 %r17, %r17, %r16;
+    selp.u32 %r18, 1, 0, %p4;
+    selp.u32 %r19, 2, 0, %p5;
+    add.u32 %r17, %r17, %r18;
+    add.u32 %r17, %r17, %r19;
+    st.global.u32 [%rd4], %r17;
+
+L_END:
+    ret;
+}
+"#;
+
+    let dp4a_ptx = r#"
+.version 7.0
+.target sm_61
+.address_size 64
+
+.visible .entry dp4a_all_variants(
+    .param .u64 p_a,
+    .param .u64 p_b,
+    .param .u64 p_c,
+    .param .u64 p_out,
+    .param .u32 p_n
+) {
+    .reg .pred %p<2>;
+    .reg .u32 %r<10>;
+    .reg .u64 %rd<9>;
+
+    ld.param.u64 %rd1, [p_a];
+    ld.param.u64 %rd2, [p_b];
+    ld.param.u64 %rd3, [p_c];
+    ld.param.u64 %rd4, [p_out];
+    ld.param.u32 %r1, [p_n];
+
+    mov.u32 %r2, %tid.x;
+    setp.ge.u32 %p1, %r2, %r1;
+    @%p1 bra L_END;
+
+    mad.wide.u32 %rd5, %r2, 4, %rd1;
+    mad.wide.u32 %rd6, %r2, 4, %rd2;
+    mad.wide.u32 %rd7, %r2, 4, %rd3;
+    mad.wide.u32 %rd8, %r2, 4, %rd4;
+    ld.global.u32 %r3, [%rd5];
+    ld.global.u32 %r4, [%rd6];
+    ld.global.u32 %r5, [%rd7];
+
+    dp4a.s32.s32 %r6, %r3, %r4, %r5;
+    dp4a.u32.u32 %r7, %r3, %r4, %r6;
+    dp4a.s32.u32 %r8, %r3, %r4, %r7;
+    dp4a.u32.s32 %r9, %r3, %r4, %r8;
+    st.global.u32 [%rd8], %r9;
+
+L_END:
+    ret;
+}
+"#;
+
+    let compiled_warp =
+        compile_ptx_to_gfx803(warp32_ptx).expect("warp32_all_ops must compile to gfx803 ELF64");
+    assert!(
+        compiled_warp.gcn_asm.contains("v_mbcnt_lo_u32_b32"),
+        "missing v_mbcnt_lo_u32_b32:\n{}",
+        compiled_warp.gcn_asm
+    );
+    assert!(
+        compiled_warp.gcn_asm.contains("v_mbcnt_hi_u32_b32"),
+        "missing v_mbcnt_hi_u32_b32:\n{}",
+        compiled_warp.gcn_asm
+    );
+    assert!(
+        compiled_warp.gcn_asm.contains("ds_bpermute_b32"),
+        "missing ds_bpermute_b32:\n{}",
+        compiled_warp.gcn_asm
+    );
+    assert!(
+        !compiled_warp.gcn_asm.contains("s_barrier"),
+        "bar.warp.sync must NOT emit workgroup s_barrier:\n{}",
+        compiled_warp.gcn_asm
+    );
+    let loaded_warp = compiled_warp
+        .code_object
+        .kernels
+        .get("warp32_all_ops")
+        .expect("warp32_all_ops descriptor");
+    assert_eq!(loaded_warp.descriptor.private_segment_fixed_size, 0);
+    assert_eq!(loaded_warp.descriptor.compute_pgm_rsrc2 & 1, 0);
+
+    let compiled_dp4a =
+        compile_ptx_to_gfx803(dp4a_ptx).expect("dp4a_all_variants must compile to gfx803 ELF64");
+    assert!(
+        !compiled_dp4a.gcn_asm.contains("v_dot4"),
+        "Polaris gfx803 must NEVER emit gfx906 v_dot4:\n{}",
+        compiled_dp4a.gcn_asm
+    );
+    let loaded_dp4a = compiled_dp4a
+        .code_object
+        .kernels
+        .get("dp4a_all_variants")
+        .expect("dp4a_all_variants descriptor");
+    assert_eq!(loaded_dp4a.descriptor.private_segment_fixed_size, 0);
+    assert_eq!(loaded_dp4a.descriptor.compute_pgm_rsrc2 & 1, 0);
+
+    for (name, loaded) in [
+        ("warp32_all_ops", loaded_warp),
+        ("dp4a_all_variants", loaded_dp4a),
+    ] {
+        let user_sgprs = loaded.descriptor.pack_user_sgprs(UserSgprInputs {
+            dispatch_ptr: GpuVa::new(0x0001_0001_0000),
+            queue_ptr: GpuVa::NULL,
+            kernarg_ptr: GpuVa::new(0x0001_0002_0000),
+            dispatch_id: 4,
+        });
+        let mut ib = [0u32; 128];
+        let mut pm4 = Pm4Builder::new(&mut ib);
+        pm4.emit_compute_dispatch_ib(&ComputeDispatchDesc {
+            code_va: GpuVa::new(0x0001_0000_0100),
+            pgm_rsrc1: loaded.descriptor.compute_pgm_rsrc1,
+            pgm_rsrc2: loaded.descriptor.compute_pgm_rsrc2,
+            total_lds_bytes: loaded.descriptor.group_segment_fixed_size,
+            user_sgprs: &user_sgprs,
+            grid_dim: [2, 1, 1],
+            block_dim: [64, 1, 1],
+        })
+        .unwrap_or_else(|e| panic!("emit IB for {name}: {e:?}"));
+        validate_polaris_compute_ib(pm4.as_dwords())
+            .unwrap_or_else(|e| panic!("validate PM4 IB for {name}: {e:?}"));
+    }
+
+    let bitops_ptx = r#"
+.version 7.0
+.target sm_61
+.address_size 64
+.visible .entry bitops_all_kernel(
+    .param .u64 p_in,
+    .param .u64 p_out,
+    .param .u32 p_n
+) {
+    .reg .pred %p<2>;
+    .reg .u32 %r<12>;
+    .reg .u64 %rd<8>;
+    ld.param.u64 %rd1, [p_in];
+    ld.param.u64 %rd2, [p_out];
+    ld.param.u32 %r1, [p_n];
+    mov.u32 %r2, %tid.x;
+    setp.ge.u32 %p1, %r2, %r1;
+    @%p1 bra L_EXIT;
+    mad.wide.u32 %rd3, %r2, 8, %rd1;
+    mad.wide.u32 %rd4, %r2, 8, %rd2;
+    ld.global.u64 %rd5, [%rd3];
+    cvt.u32.u64 %r3, %rd5;
+    popc.b32 %r4, %r3;
+    popc.b64 %r5, %rd5;
+    clz.b32 %r6, %r3;
+    clz.b64 %r7, %rd5;
+    brev.b32 %r8, %r3;
+    brev.b64 %rd6, %rd5;
+    bfe.s32 %r9, %r8, 5, 11;
+    bfe.s64 %rd7, %rd6, 13, 19;
+    bfi.b32 %r10, %r9, %r4, 4, 8;
+    bfi.b64 %rd6, %rd7, %rd6, 7, 17;
+    prmt.b32 %r11, %r10, %r6, 0x9810;
+    add.u32 %r11, %r11, %r5;
+    add.u32 %r11, %r11, %r7;
+    cvt.u64.u32 %rd7, %r11;
+    add.u64 %rd6, %rd6, %rd7;
+    st.global.u64 [%rd4], %rd6;
+L_EXIT:
+    exit;
+}
+"#;
+    let compiled_bit = compile_ptx_to_gfx803(bitops_ptx).expect("bitops_all_kernel gfx803");
+    let loaded_bit = compiled_bit
+        .code_object
+        .kernels
+        .get("bitops_all_kernel")
+        .expect("bitops_all_kernel descriptor");
+    assert_eq!(loaded_bit.descriptor.private_segment_fixed_size, 0);
+    assert_eq!(loaded_bit.descriptor.compute_pgm_rsrc2 & 1, 0);
+}

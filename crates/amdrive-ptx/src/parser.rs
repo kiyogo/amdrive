@@ -25,6 +25,9 @@ const SPECIAL_REGS: &[&str] = &[
     "%warpid",
     "%lanemask_eq",
     "%lanemask_lt",
+    "%lanemask_le",
+    "%lanemask_gt",
+    "%lanemask_ge",
 ];
 
 struct Parser {
@@ -783,7 +786,34 @@ impl Parser {
                 self.expect(&TokenKind::RBracket)?;
                 Ok(Operand::Address { base, offset })
             }
+            TokenKind::Bang => {
+                // Negated predicate source operand (e.g. `vote.sync.ballot.b32 %r1, !%p1, %r2`)
+                let inner = self.parse_operand()?;
+                Ok(Operand::NegPred(Box::new(inner)))
+            }
             TokenKind::Ident(s) => {
+                // Paired destination operand `d|p` (e.g. `shfl.sync.down.b32 %r1|%p1, ...`)
+                if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Pipe)) {
+                    self.next();
+                    let (pred, pred_line) = self.expect_ident()?;
+                    if !(s.starts_with('%') || s == "_") {
+                        return Err(PtxError::ParseError {
+                            line: tok.line,
+                            msg: format!(
+                                "paired destination value must be register or `_`, found `{s}`"
+                            ),
+                        });
+                    }
+                    if !(pred.starts_with('%') || pred == "_") {
+                        return Err(PtxError::ParseError {
+                            line: pred_line,
+                            msg: format!(
+                                "paired destination predicate must be register or `_`, found `{pred}`"
+                            ),
+                        });
+                    }
+                    return Ok(Operand::PairedDst { val: s, pred });
+                }
                 if SPECIAL_REGS.contains(&s.as_str()) {
                     Ok(Operand::SpecialReg(s))
                 } else if s.starts_with('%') {
@@ -864,6 +894,21 @@ fn rename_operand(
                 .map(|e| rename_operand(e, prefix, label_set, local_set))
                 .collect(),
         ),
+        Operand::PairedDst { val, pred } => Operand::PairedDst {
+            val: if val.starts_with('%') {
+                rename_reg(prefix, val)
+            } else {
+                val.clone()
+            },
+            pred: if pred.starts_with('%') {
+                rename_reg(prefix, pred)
+            } else {
+                pred.clone()
+            },
+        },
+        Operand::NegPred(inner) => Operand::NegPred(Box::new(rename_operand(
+            inner, prefix, label_set, local_set,
+        ))),
         _ => op.clone(),
     }
 }

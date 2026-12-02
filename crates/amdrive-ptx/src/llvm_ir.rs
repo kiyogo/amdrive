@@ -10,7 +10,7 @@ use crate::ast::{Instruction, KernelEntry, Operand, PtxModule, PtxType, Statemen
 use crate::error::{PtxError, PtxResult};
 use std::collections::{BTreeMap, BTreeSet};
 
-const WARP32_OPCODES: &[&str] = &["shfl", "vote", "match", "redux", "activemask", "bar.warp"];
+const WARP32_OPCODES: &[&str] = &["match", "redux"];
 
 /// Lowers an entire `PtxModule` to LLVM 21 IR targeting `amdgcn-amd-amdhsa` (`gfx803`).
 pub fn lower_module_to_amdgpu_llvm_ir(module: &PtxModule) -> PtxResult<String> {
@@ -224,6 +224,19 @@ impl<'a> KernelLowerer<'a> {
                     })
                 }
             }
+            Operand::NegPred(inner) => {
+                if expected_ty != PtxType::Pred {
+                    return Err(PtxError::SemanticError {
+                        msg: format!(
+                            "negated predicate operand requires .pred context, got {expected_ty:?} at line {line}"
+                        ),
+                    });
+                }
+                let raw = self.load_operand(inner, PtxType::Pred, line)?;
+                let inv = self.next_tmp();
+                self.ir.push_str(&format!("  {inv} = xor i1 {raw}, true\n"));
+                Ok(inv)
+            }
             other => Err(PtxError::SemanticError {
                 msg: format!("unexpected value operand {other:?} at line {line}"),
             }),
@@ -329,17 +342,120 @@ impl<'a> KernelLowerer<'a> {
                 ));
                 Ok(tmp)
             }
-            "%laneid" | "%warpid" | "%lanemask_eq" | "%lanemask_lt" => {
-                Err(PtxError::UnsupportedWarpOperation {
-                    line,
-                    opcode: sr.to_string(),
-                })
+            "%laneid" => Ok(self.emit_lane32()),
+            "%lanemask_eq" => {
+                let lane32 = self.emit_lane32();
+                self.ir
+                    .push_str(&format!("  {tmp} = shl i32 1, {lane32}\n"));
+                Ok(tmp)
             }
+            "%lanemask_lt" => {
+                let lane32 = self.emit_lane32();
+                let eq = self.next_tmp();
+                self.ir.push_str(&format!(
+                    "  {eq} = shl i32 1, {lane32}\n  {tmp} = sub i32 {eq}, 1\n"
+                ));
+                Ok(tmp)
+            }
+            "%lanemask_le" => {
+                let lane32 = self.emit_lane32();
+                let eq = self.next_tmp();
+                let lt = self.next_tmp();
+                self.ir.push_str(&format!(
+                    "  {eq} = shl i32 1, {lane32}\n  {lt} = sub i32 {eq}, 1\n  {tmp} = or i32 {eq}, {lt}\n"
+                ));
+                Ok(tmp)
+            }
+            "%lanemask_gt" => {
+                let lane32 = self.emit_lane32();
+                let eq = self.next_tmp();
+                let lt = self.next_tmp();
+                let le = self.next_tmp();
+                self.ir.push_str(&format!(
+                    "  {eq} = shl i32 1, {lane32}\n  {lt} = sub i32 {eq}, 1\n  {le} = or i32 {eq}, {lt}\n  {tmp} = xor i32 {le}, -1\n"
+                ));
+                Ok(tmp)
+            }
+            "%lanemask_ge" => {
+                let lane32 = self.emit_lane32();
+                let eq = self.next_tmp();
+                let lt = self.next_tmp();
+                self.ir.push_str(&format!(
+                    "  {eq} = shl i32 1, {lane32}\n  {lt} = sub i32 {eq}, 1\n  {tmp} = xor i32 {lt}, -1\n"
+                ));
+                Ok(tmp)
+            }
+            "%warpid" => Err(PtxError::UnsupportedWarpOperation {
+                line,
+                opcode: sr.to_string(),
+            }),
             other => Err(PtxError::UnsupportedInstruction {
                 line,
                 opcode: other.to_string(),
             }),
         }
+    }
+
+    fn emit_hw_lane(&mut self) -> String {
+        self.used_intrinsics
+            .insert("declare i32 @llvm.amdgcn.mbcnt.lo(i32, i32) nounwind readnone");
+        self.used_intrinsics
+            .insert("declare i32 @llvm.amdgcn.mbcnt.hi(i32, i32) nounwind readnone");
+        let lo = self.next_tmp();
+        let hw = self.next_tmp();
+        self.ir.push_str(&format!(
+            "  {lo} = call i32 @llvm.amdgcn.mbcnt.lo(i32 -1, i32 0)\n\
+             \x20 {hw} = call i32 @llvm.amdgcn.mbcnt.hi(i32 -1, i32 {lo})\n"
+        ));
+        hw
+    }
+
+    fn emit_lane32(&mut self) -> String {
+        let hw = self.emit_hw_lane();
+        let lane32 = self.next_tmp();
+        self.ir
+            .push_str(&format!("  {lane32} = and i32 {hw}, 31\n"));
+        lane32
+    }
+
+    fn emit_warp32_ballot(&mut self, pred_val: &str) -> String {
+        self.used_intrinsics
+            .insert("declare i64 @llvm.amdgcn.ballot.i64(i1) nounwind convergent");
+        let hw = self.emit_hw_lane();
+        let b64 = self.next_tmp();
+        let lo = self.next_tmp();
+        let hi64 = self.next_tmp();
+        let hi = self.next_tmp();
+        let is_hi = self.next_tmp();
+        let res = self.next_tmp();
+        self.ir.push_str(&format!(
+            "  {b64} = call i64 @llvm.amdgcn.ballot.i64(i1 {pred_val})\n\
+             \x20 {lo} = trunc i64 {b64} to i32\n\
+             \x20 {hi64} = lshr i64 {b64}, 32\n\
+             \x20 {hi} = trunc i64 {hi64} to i32\n\
+             \x20 {is_hi} = icmp uge i32 {hw}, 32\n\
+             \x20 {res} = select i1 {is_hi}, i32 {hi}, i32 {lo}\n"
+        ));
+        res
+    }
+
+    fn extract_byte_i32(&mut self, val: &str, byte_idx: u32, signed: bool) -> String {
+        let shifted = if byte_idx == 0 {
+            val.to_string()
+        } else {
+            let s = self.next_tmp();
+            self.ir
+                .push_str(&format!("  {s} = lshr i32 {val}, {}\n", byte_idx * 8));
+            s
+        };
+        let b8 = self.next_tmp();
+        let ext = self.next_tmp();
+        let ext_op = if signed { "sext" } else { "zext" };
+        self.ir.push_str(&format!(
+            "  {b8} = trunc i32 {shifted} to i8\n\
+             \x20 {ext} = {ext_op} i8 {b8} to i32\n"
+        ));
+        ext
     }
 
     fn store_reg(&mut self, reg: &str, val: &str, val_ty: PtxType, line: usize) -> PtxResult<()> {
@@ -1497,7 +1613,25 @@ impl<'a> KernelLowerer<'a> {
                 }
             }
             "bar" => {
-                if inst.modifiers.iter().any(|m| m == ".sync") {
+                if inst.modifiers.iter().any(|m| m == ".warp")
+                    && inst.modifiers.iter().any(|m| m == ".sync")
+                {
+                    let mask_op = inst
+                        .operands
+                        .first()
+                        .ok_or_else(|| PtxError::SemanticError {
+                            msg: format!(
+                                "bar.warp.sync missing membermask operand at line {}",
+                                inst.line
+                            ),
+                        })?;
+                    let _ = self.load_operand(mask_op, PtxType::B32, inst.line)?;
+                    self.used_intrinsics
+                        .insert("declare void @llvm.amdgcn.wave.barrier() nounwind convergent");
+                    self.ir.push_str(
+                        "  fence syncscope(\"wavefront\") acq_rel\n  call void @llvm.amdgcn.wave.barrier()\n",
+                    );
+                } else if inst.modifiers.iter().any(|m| m == ".sync") {
                     self.used_intrinsics
                         .insert("declare void @llvm.amdgcn.s.barrier() nounwind convergent");
                     self.ir.push_str("  call void @llvm.amdgcn.s.barrier()\n");
@@ -1508,9 +1642,702 @@ impl<'a> KernelLowerer<'a> {
                     });
                 }
             }
-            "ret" => {
+            "activemask" => {
+                let dst = Self::expect_dst_reg(inst)?.to_string();
+                let active = self.emit_warp32_ballot("true");
+                self.store_reg(&dst, &active, PtxType::B32, inst.line)?;
+            }
+            "vote" => {
+                if !inst.modifiers.iter().any(|m| m == ".sync") {
+                    return Err(PtxError::UnsupportedWarpOperation {
+                        line: inst.line,
+                        opcode: format!("vote{}", inst.modifiers.concat()),
+                    });
+                }
+                let dst = Self::expect_dst_reg(inst)?.to_string();
+                let pred_op = inst
+                    .operands
+                    .get(1)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("vote.sync missing predicate operand at line {}", inst.line),
+                    })?;
+                let mask_op = inst
+                    .operands
+                    .get(2)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("vote.sync missing membermask operand at line {}", inst.line),
+                    })?;
+                let vp = self.load_operand(pred_op, PtxType::Pred, inst.line)?;
+                let vmask = self.load_operand(mask_op, PtxType::B32, inst.line)?;
+                let ballot_p = self.emit_warp32_ballot(&vp);
+                let masked = self.next_tmp();
+                self.ir
+                    .push_str(&format!("  {masked} = and i32 {ballot_p}, {vmask}\n"));
+
+                if inst.modifiers.iter().any(|m| m == ".ballot") {
+                    self.store_reg(&dst, &masked, PtxType::B32, inst.line)?;
+                } else if inst.modifiers.iter().any(|m| m == ".any") {
+                    let res = self.next_tmp();
+                    self.ir
+                        .push_str(&format!("  {res} = icmp ne i32 {masked}, 0\n"));
+                    self.store_reg(&dst, &res, PtxType::Pred, inst.line)?;
+                } else if inst.modifiers.iter().any(|m| m == ".all") {
+                    let active = self.emit_warp32_ballot("true");
+                    let part = self.next_tmp();
+                    let res = self.next_tmp();
+                    self.ir.push_str(&format!(
+                        "  {part} = and i32 {active}, {vmask}\n  {res} = icmp eq i32 {masked}, {part}\n"
+                    ));
+                    self.store_reg(&dst, &res, PtxType::Pred, inst.line)?;
+                } else if inst.modifiers.iter().any(|m| m == ".uni") {
+                    let active = self.emit_warp32_ballot("true");
+                    let part = self.next_tmp();
+                    let is_zero = self.next_tmp();
+                    let is_all = self.next_tmp();
+                    let res = self.next_tmp();
+                    self.ir.push_str(&format!(
+                        "  {part} = and i32 {active}, {vmask}\n\
+                         \x20 {is_zero} = icmp eq i32 {masked}, 0\n\
+                         \x20 {is_all} = icmp eq i32 {masked}, {part}\n\
+                         \x20 {res} = or i1 {is_zero}, {is_all}\n"
+                    ));
+                    self.store_reg(&dst, &res, PtxType::Pred, inst.line)?;
+                } else {
+                    return Err(PtxError::UnsupportedWarpOperation {
+                        line: inst.line,
+                        opcode: format!("vote{}", inst.modifiers.concat()),
+                    });
+                }
+            }
+            "shfl" => {
+                if !inst.modifiers.iter().any(|m| m == ".sync") {
+                    return Err(PtxError::UnsupportedWarpOperation {
+                        line: inst.line,
+                        opcode: format!("shfl{}", inst.modifiers.concat()),
+                    });
+                }
+                let mode = if inst.modifiers.iter().any(|m| m == ".idx") {
+                    "idx"
+                } else if inst.modifiers.iter().any(|m| m == ".up") {
+                    "up"
+                } else if inst.modifiers.iter().any(|m| m == ".down") {
+                    "down"
+                } else if inst.modifiers.iter().any(|m| m == ".bfly") {
+                    "bfly"
+                } else {
+                    return Err(PtxError::UnsupportedWarpOperation {
+                        line: inst.line,
+                        opcode: format!("shfl{}", inst.modifiers.concat()),
+                    });
+                };
+                let (dst_val, dst_pred) = match inst.operands.first() {
+                    Some(Operand::Reg(r)) => (Some(r.clone()), None),
+                    Some(Operand::PairedDst { val, pred }) => (
+                        if val == "_" { None } else { Some(val.clone()) },
+                        if pred == "_" {
+                            None
+                        } else {
+                            Some(pred.clone())
+                        },
+                    ),
+                    Some(Operand::Symbol(s)) if s == "_" => (None, None),
+                    _ => {
+                        return Err(PtxError::SemanticError {
+                            msg: format!(
+                                "shfl.sync requires destination register d[|p] at line {}",
+                                inst.line
+                            ),
+                        });
+                    }
+                };
+                let op_a = inst
+                    .operands
+                    .get(1)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("shfl.sync missing source operand a at line {}", inst.line),
+                    })?;
+                let op_b = inst
+                    .operands
+                    .get(2)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!(
+                            "shfl.sync missing offset/idx operand b at line {}",
+                            inst.line
+                        ),
+                    })?;
+                let op_c = inst
+                    .operands
+                    .get(3)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!(
+                            "shfl.sync missing clamp/segmask operand c at line {}",
+                            inst.line
+                        ),
+                    })?;
+                let op_mask = inst
+                    .operands
+                    .get(4)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("shfl.sync missing membermask operand at line {}", inst.line),
+                    })?;
+
+                let va = self.load_operand(op_a, PtxType::B32, inst.line)?;
+                let vb = self.load_operand(op_b, PtxType::B32, inst.line)?;
+                let vc = self.load_operand(op_c, PtxType::B32, inst.line)?;
+                let _vmask = self.load_operand(op_mask, PtxType::B32, inst.line)?;
+
+                let hw = self.emit_hw_lane();
+                let lane = self.next_tmp();
+                let half_base = self.next_tmp();
+                let bval = self.next_tmp();
+                let cval = self.next_tmp();
+                let c_shr = self.next_tmp();
+                let segmask = self.next_tmp();
+                let inv_seg = self.next_tmp();
+                let min_lane = self.next_tmp();
+                let c_masked = self.next_tmp();
+                let max_lane = self.next_tmp();
+                self.ir.push_str(&format!(
+                    "  {lane} = and i32 {hw}, 31\n\
+                     \x20 {half_base} = and i32 {hw}, 32\n\
+                     \x20 {bval} = and i32 {vb}, 31\n\
+                     \x20 {cval} = and i32 {vc}, 31\n\
+                     \x20 {c_shr} = lshr i32 {vc}, 8\n\
+                     \x20 {segmask} = and i32 {c_shr}, 31\n\
+                     \x20 {inv_seg} = xor i32 {segmask}, 31\n\
+                     \x20 {min_lane} = and i32 {lane}, {segmask}\n\
+                     \x20 {c_masked} = and i32 {cval}, {inv_seg}\n\
+                     \x20 {max_lane} = or i32 {min_lane}, {c_masked}\n"
+                ));
+
+                let j = self.next_tmp();
+                let pval = self.next_tmp();
+                match mode {
+                    "up" => {
+                        self.ir.push_str(&format!(
+                            "  {j} = sub i32 {lane}, {bval}\n\
+                             \x20 {pval} = icmp sge i32 {j}, {max_lane}\n"
+                        ));
+                    }
+                    "down" => {
+                        self.ir.push_str(&format!(
+                            "  {j} = add i32 {lane}, {bval}\n\
+                             \x20 {pval} = icmp ule i32 {j}, {max_lane}\n"
+                        ));
+                    }
+                    "bfly" => {
+                        self.ir.push_str(&format!(
+                            "  {j} = xor i32 {lane}, {bval}\n\
+                             \x20 {pval} = icmp ule i32 {j}, {max_lane}\n"
+                        ));
+                    }
+                    _ => {
+                        let b_masked = self.next_tmp();
+                        self.ir.push_str(&format!(
+                            "  {b_masked} = and i32 {bval}, {inv_seg}\n\
+                             \x20 {j} = or i32 {min_lane}, {b_masked}\n\
+                             \x20 {pval} = icmp ule i32 {j}, {max_lane}\n"
+                        ));
+                    }
+                }
+
+                let src_lane32 = self.next_tmp();
+                let src_hw = self.next_tmp();
+                let byte_addr = self.next_tmp();
+                let res = self.next_tmp();
+                self.used_intrinsics.insert(
+                    "declare i32 @llvm.amdgcn.ds.bpermute(i32, i32) nounwind readnone convergent",
+                );
+                self.ir.push_str(&format!(
+                    "  {src_lane32} = select i1 {pval}, i32 {j}, i32 {lane}\n\
+                     \x20 {src_hw} = or i32 {half_base}, {src_lane32}\n\
+                     \x20 {byte_addr} = shl i32 {src_hw}, 2\n\
+                     \x20 {res} = call i32 @llvm.amdgcn.ds.bpermute(i32 {byte_addr}, i32 {va})\n"
+                ));
+
+                if let Some(d) = dst_val {
+                    self.store_reg(&d, &res, PtxType::B32, inst.line)?;
+                }
+                if let Some(p) = dst_pred {
+                    self.store_reg(&p, &pval, PtxType::Pred, inst.line)?;
+                }
+            }
+            "dp4a" => {
+                let tys: Vec<PtxType> = inst
+                    .modifiers
+                    .iter()
+                    .filter_map(|m| PtxType::from_directive(m))
+                    .collect();
+                if tys.len() != 2
+                    || !matches!(tys[0], PtxType::S32 | PtxType::U32)
+                    || !matches!(tys[1], PtxType::S32 | PtxType::U32)
+                {
+                    return Err(PtxError::UnsupportedInstruction {
+                        line: inst.line,
+                        opcode: format!("dp4a{}", inst.modifiers.concat()),
+                    });
+                }
+                let a_signed = tys[0].is_signed_int();
+                let b_signed = tys[1].is_signed_int();
+                let dst = Self::expect_dst_reg(inst)?.to_string();
+                let op_a = inst
+                    .operands
+                    .get(1)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("dp4a missing operand a at line {}", inst.line),
+                    })?;
+                let op_b = inst
+                    .operands
+                    .get(2)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("dp4a missing operand b at line {}", inst.line),
+                    })?;
+                let op_c = inst
+                    .operands
+                    .get(3)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("dp4a missing accumulator c at line {}", inst.line),
+                    })?;
+                let va = self.load_operand(op_a, PtxType::B32, inst.line)?;
+                let vb = self.load_operand(op_b, PtxType::B32, inst.line)?;
+                let mut acc = self.load_operand(op_c, PtxType::B32, inst.line)?;
+                for byte_idx in 0..4u32 {
+                    let ea = self.extract_byte_i32(&va, byte_idx, a_signed);
+                    let eb = self.extract_byte_i32(&vb, byte_idx, b_signed);
+                    let prod = self.next_tmp();
+                    let next_acc = self.next_tmp();
+                    self.ir.push_str(&format!(
+                        "  {prod} = mul i32 {ea}, {eb}\n  {next_acc} = add i32 {acc}, {prod}\n"
+                    ));
+                    acc = next_acc;
+                }
+                self.store_reg(&dst, &acc, PtxType::B32, inst.line)?;
+            }
+            "ret" | "exit" => {
                 self.ir.push_str("  ret void\n");
                 self.terminated = true;
+            }
+            "popc" => {
+                let ty = Self::inst_type(inst)?;
+                if !matches!(
+                    ty,
+                    PtxType::B32
+                        | PtxType::U32
+                        | PtxType::S32
+                        | PtxType::B64
+                        | PtxType::U64
+                        | PtxType::S64
+                ) {
+                    return Err(PtxError::UnsupportedInstruction {
+                        line: inst.line,
+                        opcode: format!("popc{}", inst.modifiers.concat()),
+                    });
+                }
+                let dst = Self::expect_dst_reg(inst)?.to_string();
+                let a = inst
+                    .operands
+                    .get(1)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("popc missing operand at line {}", inst.line),
+                    })?;
+                let va = self.load_operand(a, ty, inst.line)?;
+                let res = self.next_tmp();
+                if ty.bit_width() == 64 {
+                    self.used_intrinsics
+                        .insert("declare i64 @llvm.ctpop.i64(i64) nounwind readnone");
+                    let c64 = self.next_tmp();
+                    self.ir.push_str(&format!(
+                        "  {c64} = call i64 @llvm.ctpop.i64(i64 {va})\n  {res} = trunc i64 {c64} to i32\n"
+                    ));
+                } else {
+                    self.used_intrinsics
+                        .insert("declare i32 @llvm.ctpop.i32(i32) nounwind readnone");
+                    self.ir
+                        .push_str(&format!("  {res} = call i32 @llvm.ctpop.i32(i32 {va})\n"));
+                }
+                self.store_reg(&dst, &res, PtxType::U32, inst.line)?;
+            }
+            "clz" => {
+                let ty = Self::inst_type(inst)?;
+                if !matches!(
+                    ty,
+                    PtxType::B32
+                        | PtxType::U32
+                        | PtxType::S32
+                        | PtxType::B64
+                        | PtxType::U64
+                        | PtxType::S64
+                ) {
+                    return Err(PtxError::UnsupportedInstruction {
+                        line: inst.line,
+                        opcode: format!("clz{}", inst.modifiers.concat()),
+                    });
+                }
+                let dst = Self::expect_dst_reg(inst)?.to_string();
+                let a = inst
+                    .operands
+                    .get(1)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("clz missing operand at line {}", inst.line),
+                    })?;
+                let va = self.load_operand(a, ty, inst.line)?;
+                let res = self.next_tmp();
+                if ty.bit_width() == 64 {
+                    self.used_intrinsics
+                        .insert("declare i64 @llvm.ctlz.i64(i64, i1 immarg) nounwind readnone");
+                    let c64 = self.next_tmp();
+                    self.ir.push_str(&format!(
+                        "  {c64} = call i64 @llvm.ctlz.i64(i64 {va}, i1 false)\n  {res} = trunc i64 {c64} to i32\n"
+                    ));
+                } else {
+                    self.used_intrinsics
+                        .insert("declare i32 @llvm.ctlz.i32(i32, i1 immarg) nounwind readnone");
+                    self.ir.push_str(&format!(
+                        "  {res} = call i32 @llvm.ctlz.i32(i32 {va}, i1 false)\n"
+                    ));
+                }
+                self.store_reg(&dst, &res, PtxType::U32, inst.line)?;
+            }
+            "brev" => {
+                let ty = Self::inst_type(inst)?;
+                if !matches!(
+                    ty,
+                    PtxType::B32
+                        | PtxType::U32
+                        | PtxType::S32
+                        | PtxType::B64
+                        | PtxType::U64
+                        | PtxType::S64
+                ) {
+                    return Err(PtxError::UnsupportedInstruction {
+                        line: inst.line,
+                        opcode: format!("brev{}", inst.modifiers.concat()),
+                    });
+                }
+                let dst = Self::expect_dst_reg(inst)?.to_string();
+                let a = inst
+                    .operands
+                    .get(1)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("brev missing operand at line {}", inst.line),
+                    })?;
+                let va = self.load_operand(a, ty, inst.line)?;
+                let res = self.next_tmp();
+                if ty.bit_width() == 64 {
+                    self.used_intrinsics
+                        .insert("declare i64 @llvm.bitreverse.i64(i64) nounwind readnone");
+                    self.ir.push_str(&format!(
+                        "  {res} = call i64 @llvm.bitreverse.i64(i64 {va})\n"
+                    ));
+                } else {
+                    self.used_intrinsics
+                        .insert("declare i32 @llvm.bitreverse.i32(i32) nounwind readnone");
+                    self.ir.push_str(&format!(
+                        "  {res} = call i32 @llvm.bitreverse.i32(i32 {va})\n"
+                    ));
+                }
+                self.store_reg(&dst, &res, ty, inst.line)?;
+            }
+            "bfe" => {
+                let ty = Self::inst_type(inst)?;
+                if !matches!(
+                    ty,
+                    PtxType::U32 | PtxType::S32 | PtxType::U64 | PtxType::S64
+                ) {
+                    return Err(PtxError::UnsupportedInstruction {
+                        line: inst.line,
+                        opcode: format!("bfe{}", inst.modifiers.concat()),
+                    });
+                }
+                let dst = Self::expect_dst_reg(inst)?.to_string();
+                let op_a = inst
+                    .operands
+                    .get(1)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("bfe missing src operand at line {}", inst.line),
+                    })?;
+                let op_b = inst
+                    .operands
+                    .get(2)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("bfe missing pos operand at line {}", inst.line),
+                    })?;
+                let op_c = inst
+                    .operands
+                    .get(3)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("bfe missing len operand at line {}", inst.line),
+                    })?;
+                let va = self.load_operand(op_a, ty, inst.line)?;
+                let vb = self.load_operand(op_b, PtxType::U32, inst.line)?;
+                let vc = self.load_operand(op_c, PtxType::U32, inst.line)?;
+                let w = ty.bit_width();
+                let msb = w - 1;
+                let lt = ty.llvm_type();
+                let shr_op = if ty.is_signed_int() { "ashr" } else { "lshr" };
+
+                let pos32 = self.next_tmp();
+                let len32 = self.next_tmp();
+                let c_zero = self.next_tmp();
+                let c_oob = self.next_tmp();
+                let sum32 = self.next_tmp();
+                let c_tail = self.next_tmp();
+                let c_no_mid = self.next_tmp();
+                let safe_pos32 = self.next_tmp();
+                let raw_left32 = self.next_tmp();
+                let safe_left32 = self.next_tmp();
+                let len_ge_w = self.next_tmp();
+                let c_no_rshift = self.next_tmp();
+                let raw_rshift32 = self.next_tmp();
+                let safe_rshift32 = self.next_tmp();
+                self.ir.push_str(&format!(
+                    "  {pos32} = and i32 {vb}, 255\n\
+                     \x20 {len32} = and i32 {vc}, 255\n\
+                     \x20 {c_zero} = icmp eq i32 {len32}, 0\n\
+                     \x20 {c_oob} = icmp uge i32 {pos32}, {w}\n\
+                     \x20 {sum32} = add i32 {pos32}, {len32}\n\
+                     \x20 {c_tail} = icmp uge i32 {sum32}, {w}\n\
+                     \x20 {c_no_mid} = or i1 {c_zero}, {c_tail}\n\
+                     \x20 {safe_pos32} = select i1 {c_oob}, i32 {msb}, i32 {pos32}\n\
+                     \x20 {raw_left32} = sub i32 {w}, {sum32}\n\
+                     \x20 {safe_left32} = select i1 {c_no_mid}, i32 0, i32 {raw_left32}\n\
+                     \x20 {len_ge_w} = icmp uge i32 {len32}, {w}\n\
+                     \x20 {c_no_rshift} = or i1 {c_zero}, {len_ge_w}\n\
+                     \x20 {raw_rshift32} = sub i32 {w}, {len32}\n\
+                     \x20 {safe_rshift32} = select i1 {c_no_rshift}, i32 0, i32 {raw_rshift32}\n"
+                ));
+
+                let (sp, sl, sr) = if w == 64 {
+                    let sp64 = self.next_tmp();
+                    let sl64 = self.next_tmp();
+                    let sr64 = self.next_tmp();
+                    self.ir.push_str(&format!(
+                        "  {sp64} = zext i32 {safe_pos32} to i64\n\
+                         \x20 {sl64} = zext i32 {safe_left32} to i64\n\
+                         \x20 {sr64} = zext i32 {safe_rshift32} to i64\n"
+                    ));
+                    (sp64, sl64, sr64)
+                } else {
+                    (safe_pos32, safe_left32, safe_rshift32)
+                };
+
+                let arm_oob = if ty.is_signed_int() {
+                    let t = self.next_tmp();
+                    self.ir
+                        .push_str(&format!("  {t} = ashr {lt} {va}, {msb}\n"));
+                    t
+                } else {
+                    "0".to_string()
+                };
+                let arm_tail = self.next_tmp();
+                let mid_shl = self.next_tmp();
+                let arm_mid = self.next_tmp();
+                let s1 = self.next_tmp();
+                let s2 = self.next_tmp();
+                let res = self.next_tmp();
+                self.ir.push_str(&format!(
+                    "  {arm_tail} = {shr_op} {lt} {va}, {sp}\n\
+                     \x20 {mid_shl} = shl {lt} {va}, {sl}\n\
+                     \x20 {arm_mid} = {shr_op} {lt} {mid_shl}, {sr}\n\
+                     \x20 {s1} = select i1 {c_tail}, {lt} {arm_tail}, {lt} {arm_mid}\n\
+                     \x20 {s2} = select i1 {c_oob}, {lt} {arm_oob}, {lt} {s1}\n\
+                     \x20 {res} = select i1 {c_zero}, {lt} 0, {lt} {s2}\n"
+                ));
+                self.store_reg(&dst, &res, ty, inst.line)?;
+            }
+            "bfi" => {
+                let ty = Self::inst_type(inst)?;
+                if !matches!(
+                    ty,
+                    PtxType::B32
+                        | PtxType::U32
+                        | PtxType::S32
+                        | PtxType::B64
+                        | PtxType::U64
+                        | PtxType::S64
+                ) {
+                    return Err(PtxError::UnsupportedInstruction {
+                        line: inst.line,
+                        opcode: format!("bfi{}", inst.modifiers.concat()),
+                    });
+                }
+                let dst = Self::expect_dst_reg(inst)?.to_string();
+                let op_a = inst
+                    .operands
+                    .get(1)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("bfi missing insert operand a at line {}", inst.line),
+                    })?;
+                let op_b = inst
+                    .operands
+                    .get(2)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("bfi missing base operand b at line {}", inst.line),
+                    })?;
+                let op_c = inst
+                    .operands
+                    .get(3)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("bfi missing pos operand c at line {}", inst.line),
+                    })?;
+                let op_d = inst
+                    .operands
+                    .get(4)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("bfi missing len operand d at line {}", inst.line),
+                    })?;
+                let va = self.load_operand(op_a, ty, inst.line)?;
+                let vb = self.load_operand(op_b, ty, inst.line)?;
+                let vc = self.load_operand(op_c, PtxType::U32, inst.line)?;
+                let vd = self.load_operand(op_d, PtxType::U32, inst.line)?;
+                let w = ty.bit_width();
+                let lt = ty.llvm_type();
+
+                let pos32 = self.next_tmp();
+                let len32 = self.next_tmp();
+                let is_oob = self.next_tmp();
+                let is_len0 = self.next_tmp();
+                let is_noop = self.next_tmp();
+                let safe_pos32 = self.next_tmp();
+                let rem32 = self.next_tmp();
+                let len_ge1 = self.next_tmp();
+                let cmp_cl = self.next_tmp();
+                let clamped32 = self.next_tmp();
+                let w_minus_cl32 = self.next_tmp();
+                self.ir.push_str(&format!(
+                    "  {pos32} = and i32 {vc}, 255\n\
+                     \x20 {len32} = and i32 {vd}, 255\n\
+                     \x20 {is_oob} = icmp uge i32 {pos32}, {w}\n\
+                     \x20 {is_len0} = icmp eq i32 {len32}, 0\n\
+                     \x20 {is_noop} = or i1 {is_oob}, {is_len0}\n\
+                     \x20 {safe_pos32} = select i1 {is_oob}, i32 0, i32 {pos32}\n\
+                     \x20 {rem32} = sub i32 {w}, {safe_pos32}\n\
+                     \x20 {len_ge1} = select i1 {is_len0}, i32 1, i32 {len32}\n\
+                     \x20 {cmp_cl} = icmp ult i32 {len_ge1}, {rem32}\n\
+                     \x20 {clamped32} = select i1 {cmp_cl}, i32 {len_ge1}, i32 {rem32}\n\
+                     \x20 {w_minus_cl32} = sub i32 {w}, {clamped32}\n"
+                ));
+
+                let (sp, wmc) = if w == 64 {
+                    let sp64 = self.next_tmp();
+                    let wmc64 = self.next_tmp();
+                    self.ir.push_str(&format!(
+                        "  {sp64} = zext i32 {safe_pos32} to i64\n\
+                         \x20 {wmc64} = zext i32 {w_minus_cl32} to i64\n"
+                    ));
+                    (sp64, wmc64)
+                } else {
+                    (safe_pos32, w_minus_cl32)
+                };
+
+                let mask_low = self.next_tmp();
+                let field_mask = self.next_tmp();
+                let a_masked = self.next_tmp();
+                let inserted = self.next_tmp();
+                let inv_mask = self.next_tmp();
+                let b_cleared = self.next_tmp();
+                let modified = self.next_tmp();
+                let res = self.next_tmp();
+                self.ir.push_str(&format!(
+                    "  {mask_low} = lshr {lt} -1, {wmc}\n\
+                     \x20 {field_mask} = shl {lt} {mask_low}, {sp}\n\
+                     \x20 {a_masked} = and {lt} {va}, {mask_low}\n\
+                     \x20 {inserted} = shl {lt} {a_masked}, {sp}\n\
+                     \x20 {inv_mask} = xor {lt} {field_mask}, -1\n\
+                     \x20 {b_cleared} = and {lt} {vb}, {inv_mask}\n\
+                     \x20 {modified} = or {lt} {b_cleared}, {inserted}\n\
+                     \x20 {res} = select i1 {is_noop}, {lt} {vb}, {lt} {modified}\n"
+                ));
+                self.store_reg(&dst, &res, ty, inst.line)?;
+            }
+            "prmt" => {
+                if inst
+                    .modifiers
+                    .iter()
+                    .any(|m| !matches!(m.as_str(), ".b32" | ".u32" | ".s32"))
+                {
+                    return Err(PtxError::UnsupportedInstruction {
+                        line: inst.line,
+                        opcode: format!("prmt{}", inst.modifiers.concat()),
+                    });
+                }
+                let dst = Self::expect_dst_reg(inst)?.to_string();
+                let op_a = inst
+                    .operands
+                    .get(1)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("prmt missing operand a at line {}", inst.line),
+                    })?;
+                let op_b = inst
+                    .operands
+                    .get(2)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("prmt missing operand b at line {}", inst.line),
+                    })?;
+                let op_c = inst
+                    .operands
+                    .get(3)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("prmt missing selector c at line {}", inst.line),
+                    })?;
+                let va = self.load_operand(op_a, PtxType::B32, inst.line)?;
+                let vb = self.load_operand(op_b, PtxType::B32, inst.line)?;
+                let vc = self.load_operand(op_c, PtxType::B32, inst.line)?;
+                let mut acc = "0".to_string();
+                for i in 0..4u32 {
+                    let c_shr = if i == 0 {
+                        vc.clone()
+                    } else {
+                        let t = self.next_tmp();
+                        self.ir
+                            .push_str(&format!("  {t} = lshr i32 {vc}, {}\n", i * 4));
+                        t
+                    };
+                    let sel = self.next_tmp();
+                    let idx_bit2 = self.next_tmp();
+                    let from_b = self.next_tmp();
+                    let src_word = self.next_tmp();
+                    let idx_low2 = self.next_tmp();
+                    let byte_shift = self.next_tmp();
+                    let shifted_w = self.next_tmp();
+                    let raw_byte = self.next_tmp();
+                    let sign_bit = self.next_tmp();
+                    let is_sign = self.next_tmp();
+                    let neg_bit = self.next_tmp();
+                    let is_neg = self.next_tmp();
+                    let sign_fill = self.next_tmp();
+                    let out_byte = self.next_tmp();
+                    let placed = if i == 0 {
+                        out_byte.clone()
+                    } else {
+                        self.next_tmp()
+                    };
+                    let next_acc = self.next_tmp();
+                    self.ir.push_str(&format!(
+                        "  {sel} = and i32 {c_shr}, 15\n\
+                         \x20 {idx_bit2} = and i32 {sel}, 4\n\
+                         \x20 {from_b} = icmp ne i32 {idx_bit2}, 0\n\
+                         \x20 {src_word} = select i1 {from_b}, i32 {vb}, i32 {va}\n\
+                         \x20 {idx_low2} = and i32 {sel}, 3\n\
+                         \x20 {byte_shift} = shl i32 {idx_low2}, 3\n\
+                         \x20 {shifted_w} = lshr i32 {src_word}, {byte_shift}\n\
+                         \x20 {raw_byte} = and i32 {shifted_w}, 255\n\
+                         \x20 {sign_bit} = and i32 {sel}, 8\n\
+                         \x20 {is_sign} = icmp ne i32 {sign_bit}, 0\n\
+                         \x20 {neg_bit} = and i32 {raw_byte}, 128\n\
+                         \x20 {is_neg} = icmp ne i32 {neg_bit}, 0\n\
+                         \x20 {sign_fill} = select i1 {is_neg}, i32 255, i32 0\n\
+                         \x20 {out_byte} = select i1 {is_sign}, i32 {sign_fill}, i32 {raw_byte}\n"
+                    ));
+                    if i > 0 {
+                        self.ir
+                            .push_str(&format!("  {placed} = shl i32 {out_byte}, {}\n", i * 8));
+                    }
+                    self.ir
+                        .push_str(&format!("  {next_acc} = or i32 {acc}, {placed}\n"));
+                    acc = next_acc;
+                }
+                self.store_reg(&dst, &acc, PtxType::B32, inst.line)?;
             }
             other => {
                 return Err(PtxError::UnsupportedInstruction {
@@ -1721,7 +2548,7 @@ L_EXIT:
 .address_size 64
 .visible .entry bad_warp() {
     .reg .u32 %r<2>;
-    shfl.sync.down.b32 %r0, %r1, 1, 31, 0xffffffff;
+    match.any.sync.b32 %r0, %r1, 0xffffffff;
     ret;
 }
 "#;

@@ -743,9 +743,9 @@ fn full_rx590_milestone_a_differential_suite() {
                 CUresult::CUDA_ERROR_INVALID_CONTEXT
             );
 
-            // Error handling: warp-32 PTX rejected, CUBIN rejected, oversized block rejected, OOM rejected.
+            // Error handling: unimplemented warp-32 PTX (`match.any.sync`) rejected, CUBIN rejected, oversized block rejected, OOM rejected.
             let warp32_ptx = CString::new(
-                ".version 7.0\n.target sm_61\n.address_size 64\n.visible .entry bad() { .reg .u32 %r1; mov.u32 %r1, %laneid; ret; }\n"
+                ".version 7.0\n.target sm_61\n.address_size 64\n.visible .entry bad() { .reg .u32 %r1; match.any.sync.b32 %r1, %r1, 0xffffffff; ret; }\n"
             ).expect("cstr");
             let mut bad_mod: CUmodule = ptr::null_mut();
             assert_eq!(
