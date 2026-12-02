@@ -12,10 +12,23 @@ mod fatbin;
 
 use crate::abi::*;
 use crate::driver_bridge::*;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::ptr;
 use std::sync::{Mutex, OnceLock};
+
+#[derive(Clone, Copy, Debug)]
+struct LaunchCallConfig {
+    grid_dim: dim3,
+    block_dim: dim3,
+    shared_mem: usize,
+    stream: cudaStream_t,
+}
+
+thread_local! {
+    static CALL_CONFIG_STACK: RefCell<Vec<LaunchCallConfig>> = const { RefCell::new(Vec::new()) };
+}
 
 struct RegisteredFatbin {
     ptx_nul: Option<Vec<u8>>,
@@ -27,6 +40,29 @@ struct RegisteredFunction {
     device_name: CString,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct FuncAttrOverride {
+    max_dynamic_shared_size_bytes: Option<c_int>,
+    preferred_shmem_carveout: Option<c_int>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RegisteredHostRange {
+    size: usize,
+    _flags: c_uint,
+    locked: bool,
+}
+
+#[derive(Clone, Debug)]
+struct RegisteredVar {
+    fatbin_id: u64,
+    _host_var: usize,
+    _device_name: CString,
+    _size: usize,
+    _constant: c_int,
+    _global: c_int,
+}
+
 struct RuntimeState {
     current_device: c_int,
     retained_primary_device: Option<c_int>,
@@ -34,6 +70,9 @@ struct RuntimeState {
     next_fatbin_id: u64,
     fatbins: BTreeMap<u64, RegisteredFatbin>,
     host_functions: BTreeMap<usize, RegisteredFunction>,
+    registered_vars: BTreeMap<usize, RegisteredVar>,
+    func_attr_overrides: BTreeMap<usize, FuncAttrOverride>,
+    registered_host_ranges: BTreeMap<usize, RegisteredHostRange>,
 }
 
 impl RuntimeState {
@@ -45,8 +84,17 @@ impl RuntimeState {
             next_fatbin_id: 1,
             fatbins: BTreeMap::new(),
             host_functions: BTreeMap::new(),
+            registered_vars: BTreeMap::new(),
+            func_attr_overrides: BTreeMap::new(),
+            registered_host_ranges: BTreeMap::new(),
         }
     }
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn mlock(addr: *const c_void, len: usize) -> c_int;
+    fn munlock(addr: *const c_void, len: usize) -> c_int;
 }
 
 static STATE: OnceLock<Mutex<RuntimeState>> = OnceLock::new();
@@ -358,6 +406,7 @@ pub extern "C" fn cudaDeviceReset() -> cudaError_t {
         for fb in st.fatbins.values_mut() {
             fb.loaded_modules.clear();
         }
+        st.func_attr_overrides.clear();
         st.retained_primary_device.take()
     };
     if let Some(dev) = prev {
@@ -467,6 +516,134 @@ pub unsafe extern "C" fn cudaHostGetDevicePointer(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn cudaHostRegister(
+    ptr_in: *mut c_void,
+    size: usize,
+    flags: c_uint,
+) -> cudaError_t {
+    if ptr_in.is_null() || size == 0 {
+        return record_error(cudaError_t::cudaErrorInvalidValue);
+    }
+    let known_flags = CUDA_HOST_REGISTER_PORTABLE
+        | CUDA_HOST_REGISTER_MAPPED
+        | CUDA_HOST_REGISTER_IO_MEMORY
+        | CUDA_HOST_REGISTER_READ_ONLY;
+    if (flags & !known_flags) != 0 {
+        return record_error(cudaError_t::cudaErrorInvalidValue);
+    }
+    // Honest capability check: Vulkan Track A does not back arbitrary `malloc` ranges with
+    // a real zero-copy GPU VA or MMIO mapping without `VK_EXT_external_memory_host`.
+    if (flags & (CUDA_HOST_REGISTER_MAPPED | CUDA_HOST_REGISTER_IO_MEMORY)) != 0 {
+        return record_error(cudaError_t::cudaErrorNotSupported);
+    }
+    if let Err(e) = ensure_primary_context() {
+        return e;
+    }
+
+    let start = ptr_in as usize;
+    let Some(end) = start.checked_add(size) else {
+        return record_error(cudaError_t::cudaErrorInvalidValue);
+    };
+
+    let check_overlap = {
+        let Ok(mut st) = state().lock() else {
+            return record_error(cudaError_t::cudaErrorUnknown);
+        };
+        let overlapping = st
+            .registered_host_ranges
+            .iter()
+            .any(|(&existing_start, range)| {
+                let existing_end = existing_start.saturating_add(range.size);
+                start < existing_end && existing_start < end
+            });
+        if overlapping {
+            Err(cudaError_t::cudaErrorHostMemoryAlreadyRegistered)
+        } else {
+            #[cfg(unix)]
+            // SAFETY: Caller guarantees `[ptr_in, ptr_in + size)` is a valid host allocation.
+            // Best-effort `mlock` pins pages when RLIMIT_MEMLOCK permits.
+            let locked = unsafe { mlock(ptr_in.cast_const(), size) } == 0;
+            #[cfg(not(unix))]
+            let locked = false;
+
+            st.registered_host_ranges.insert(
+                start,
+                RegisteredHostRange {
+                    size,
+                    _flags: flags,
+                    locked,
+                },
+            );
+            Ok(())
+        }
+    };
+    match check_overlap {
+        Ok(()) => cudaError_t::cudaSuccess,
+        Err(err) => record_error(err),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cudaHostUnregister(ptr_in: *mut c_void) -> cudaError_t {
+    if ptr_in.is_null() {
+        return record_error(cudaError_t::cudaErrorInvalidValue);
+    }
+    if let Err(e) = ensure_primary_context() {
+        return e;
+    }
+
+    let addr = ptr_in as usize;
+    let res = {
+        let Ok(mut st) = state().lock() else {
+            return record_error(cudaError_t::cudaErrorUnknown);
+        };
+        let Some(entry) = st.registered_host_ranges.remove(&addr) else {
+            drop(st);
+            return record_error(cudaError_t::cudaErrorHostMemoryNotRegistered);
+        };
+        let page_mask = !4095usize;
+        let p_start = addr & page_mask;
+        let p_end = addr.saturating_add(entry.size).saturating_add(4095) & page_mask;
+        let other_shares_page = entry.locked
+            && st.registered_host_ranges.iter().any(|(&os, oe)| {
+                if !oe.locked {
+                    return false;
+                }
+                let op_start = os & page_mask;
+                let op_end = os.saturating_add(oe.size).saturating_add(4095) & page_mask;
+                p_start < op_end && op_start < p_end
+            });
+        (entry, other_shares_page)
+    };
+    let (removed, shared_page_locked) = res;
+
+    #[cfg(unix)]
+    if removed.locked && !shared_page_locked {
+        // SAFETY: Matches the exact `[ptr_in, ptr_in + removed.size)` range locked by `mlock`.
+        let _ = unsafe { munlock(ptr_in.cast_const(), removed.size) };
+    }
+    #[cfg(not(unix))]
+    let _ = (removed, shared_page_locked);
+
+    cudaError_t::cudaSuccess
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cudaMallocManaged(
+    dev_ptr: *mut *mut c_void,
+    size: usize,
+    flags: c_uint,
+) -> cudaError_t {
+    if dev_ptr.is_null() {
+        return record_error(cudaError_t::cudaErrorInvalidValue);
+    }
+    let _ = (size, flags);
+    // Honest capability check: Track A Vulkan backend does not provide coherent page-faulting
+    // Unified Managed Memory between host CPU and Polaris VRAM.
+    record_error(cudaError_t::cudaErrorNotSupported)
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> cudaError_t {
     if let Err(e) = ensure_primary_context() {
         return e;
@@ -557,6 +734,173 @@ pub unsafe extern "C" fn cudaMemcpyAsync(
             record_error(cudaError_t::cudaErrorInvalidMemcpyDirection)
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cudaMemcpy2DAsync(
+    dst: *mut c_void,
+    dpitch: usize,
+    src: *const c_void,
+    spitch: usize,
+    width: usize,
+    height: usize,
+    kind: cudaMemcpyKind,
+    stream: cudaStream_t,
+) -> cudaError_t {
+    if kind == cudaMemcpyKind::cudaMemcpyDefault {
+        return record_error(cudaError_t::cudaErrorInvalidMemcpyDirection);
+    }
+    if width > dpitch || width > spitch {
+        return record_error(cudaError_t::cudaErrorInvalidPitchValue);
+    }
+    if let Err(e) = ensure_primary_context() {
+        return e;
+    }
+    if !stream.is_null() {
+        let q = cuStreamQuery(stream);
+        if q != CUresult::CUDA_SUCCESS && q != CUresult::CUDA_ERROR_NOT_READY {
+            return map_cu(q);
+        }
+    }
+    if width == 0 || height == 0 {
+        return cudaError_t::cudaSuccess;
+    }
+    if dst.is_null() || src.is_null() {
+        return record_error(cudaError_t::cudaErrorInvalidValue);
+    }
+    let Some(dst_span) = (height - 1)
+        .checked_mul(dpitch)
+        .and_then(|o| o.checked_add(width))
+    else {
+        return record_error(cudaError_t::cudaErrorInvalidValue);
+    };
+    let Some(src_span) = (height - 1)
+        .checked_mul(spitch)
+        .and_then(|o| o.checked_add(width))
+    else {
+        return record_error(cudaError_t::cudaErrorInvalidValue);
+    };
+    let _ = (dst_span, src_span);
+
+    // Fast path: tightly packed contiguous 2D regions transfer in a single operation.
+    if dpitch == width && spitch == width {
+        let Some(total) = width.checked_mul(height) else {
+            return record_error(cudaError_t::cudaErrorInvalidValue);
+        };
+        // SAFETY: Validated non-null pointers, contiguous layout, and valid stream.
+        return unsafe { cudaMemcpyAsync(dst, src, total, kind, stream) };
+    }
+
+    match kind {
+        cudaMemcpyKind::cudaMemcpyHostToHost => {
+            for row in 0..height {
+                // SAFETY: Caller guarantees valid non-overlapping pitched host buffers.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        src.cast::<u8>().add(row * spitch),
+                        dst.cast::<u8>().add(row * dpitch),
+                        width,
+                    );
+                }
+            }
+            cudaError_t::cudaSuccess
+        }
+        cudaMemcpyKind::cudaMemcpyHostToDevice => {
+            let dst_base = dst as CUdeviceptr;
+            for row in 0..height {
+                let Some(dst_addr) = dst_base.checked_add((row * dpitch) as u64) else {
+                    return record_error(cudaError_t::cudaErrorInvalidValue);
+                };
+                // SAFETY: Row pointer is within validated pitched host buffer `[src, src + src_span)`.
+                let rc = unsafe {
+                    cuMemcpyHtoDAsync_v2(
+                        dst_addr,
+                        src.cast::<u8>().add(row * spitch).cast(),
+                        width,
+                        stream,
+                    )
+                };
+                if rc != CUresult::CUDA_SUCCESS {
+                    return map_cu(rc);
+                }
+            }
+            cudaError_t::cudaSuccess
+        }
+        cudaMemcpyKind::cudaMemcpyDeviceToHost => {
+            let src_base = src as CUdeviceptr;
+            for row in 0..height {
+                let Some(src_addr) = src_base.checked_add((row * spitch) as u64) else {
+                    return record_error(cudaError_t::cudaErrorInvalidValue);
+                };
+                // SAFETY: Row pointer is within validated pitched host buffer `[dst, dst + dst_span)`.
+                let rc = unsafe {
+                    cuMemcpyDtoHAsync_v2(
+                        dst.cast::<u8>().add(row * dpitch).cast(),
+                        src_addr,
+                        width,
+                        stream,
+                    )
+                };
+                if rc != CUresult::CUDA_SUCCESS {
+                    return map_cu(rc);
+                }
+            }
+            cudaError_t::cudaSuccess
+        }
+        cudaMemcpyKind::cudaMemcpyDeviceToDevice => {
+            let dst_base = dst as CUdeviceptr;
+            let src_base = src as CUdeviceptr;
+            for row in 0..height {
+                let Some(dst_addr) = dst_base.checked_add((row * dpitch) as u64) else {
+                    return record_error(cudaError_t::cudaErrorInvalidValue);
+                };
+                let Some(src_addr) = src_base.checked_add((row * spitch) as u64) else {
+                    return record_error(cudaError_t::cudaErrorInvalidValue);
+                };
+                let rc = cuMemcpyDtoDAsync_v2(dst_addr, src_addr, width, stream);
+                if rc != CUresult::CUDA_SUCCESS {
+                    return map_cu(rc);
+                }
+            }
+            cudaError_t::cudaSuccess
+        }
+        cudaMemcpyKind::cudaMemcpyDefault => {
+            record_error(cudaError_t::cudaErrorInvalidMemcpyDirection)
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cudaMemcpy2D(
+    dst: *mut c_void,
+    dpitch: usize,
+    src: *const c_void,
+    spitch: usize,
+    width: usize,
+    height: usize,
+    kind: cudaMemcpyKind,
+) -> cudaError_t {
+    // SAFETY: Delegates directly to `cudaMemcpy2DAsync` on the default stream and synchronizes.
+    let rc = unsafe {
+        cudaMemcpy2DAsync(
+            dst,
+            dpitch,
+            src,
+            spitch,
+            width,
+            height,
+            kind,
+            ptr::null_mut(),
+        )
+    };
+    if rc != cudaError_t::cudaSuccess {
+        return rc;
+    }
+    if kind != cudaMemcpyKind::cudaMemcpyHostToHost && width > 0 && height > 0 {
+        return map_cu(cuCtxSynchronize());
+    }
+    cudaError_t::cudaSuccess
 }
 
 #[unsafe(no_mangle)]
@@ -767,6 +1111,7 @@ pub extern "C" fn __cudaUnregisterFatBinary(fat_cubin_handle: *mut *mut c_void) 
             return;
         };
         st.host_functions.retain(|_, f| f.fatbin_id != id);
+        st.registered_vars.retain(|_, v| v.fatbin_id != id);
         st.fatbins
             .remove(&id)
             .map(|fb| fb.loaded_modules.into_values().collect())
@@ -775,6 +1120,86 @@ pub extern "C" fn __cudaUnregisterFatBinary(fat_cubin_handle: *mut *mut c_void) 
     for m in mods_to_unload {
         let _ = cuModuleUnload(m as CUmodule);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __cudaRegisterVar(
+    fat_cubin_handle: *mut *mut c_void,
+    host_var: *mut c_char,
+    _device_address: *mut c_char,
+    device_name: *const c_char,
+    _ext: c_int,
+    size: usize,
+    constant: c_int,
+    global: c_int,
+) {
+    if fat_cubin_handle.is_null() || host_var.is_null() || device_name.is_null() {
+        return;
+    }
+    // SAFETY: `device_name` is a NUL-terminated variable symbol name per CUDA registration ABI.
+    let Ok(name_str) = unsafe { CStr::from_ptr(device_name) }.to_str() else {
+        return;
+    };
+    let Ok(cname) = CString::new(name_str) else {
+        return;
+    };
+    if let Ok(mut st) = state().lock() {
+        let key = host_var as usize;
+        st.registered_vars.insert(
+            key,
+            RegisteredVar {
+                fatbin_id: fat_cubin_handle as u64,
+                _host_var: key,
+                _device_name: cname,
+                _size: size,
+                _constant: constant,
+                _global: global,
+            },
+        );
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn __cudaPushCallConfiguration(
+    grid_dim: dim3,
+    block_dim: dim3,
+    shared_mem: usize,
+    stream: cudaStream_t,
+) -> c_uint {
+    CALL_CONFIG_STACK.with(|stack| {
+        stack.borrow_mut().push(LaunchCallConfig {
+            grid_dim,
+            block_dim,
+            shared_mem,
+            stream,
+        });
+    });
+    cudaError_t::cudaSuccess as c_uint
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __cudaPopCallConfiguration(
+    grid_dim: *mut dim3,
+    block_dim: *mut dim3,
+    shared_mem: *mut usize,
+    stream: *mut cudaStream_t,
+) -> cudaError_t {
+    if grid_dim.is_null() || block_dim.is_null() || shared_mem.is_null() || stream.is_null() {
+        return record_error(cudaError_t::cudaErrorInvalidValue);
+    }
+    let popped = CALL_CONFIG_STACK.with(|stack| stack.borrow_mut().pop());
+    let Some(cfg) = popped else {
+        return record_error(cudaError_t::cudaErrorInvalidValue);
+    };
+    // SAFETY: All four output pointers were checked non-null.
+    unsafe {
+        *grid_dim = cfg.grid_dim;
+        *block_dim = cfg.block_dim;
+        *shared_mem = cfg.shared_mem;
+        *stream = cfg.stream;
+    }
+    cudaError_t::cudaSuccess
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -821,23 +1246,28 @@ fn resolve_registered_kernel(func: *const c_void) -> Result<Option<CUfunction>, 
     }
     let ctx_key = cur_ctx as usize;
 
-    let (fatbin_id, device_name, existing_mod, ptx_bytes) = {
+    let lookup = {
         let Ok(st) = state().lock() else {
             return Err(record_error(cudaError_t::cudaErrorUnknown));
         };
         let Some(rf) = st.host_functions.get(&(func as usize)) else {
             return Ok(None);
         };
-        let Some(fb) = st.fatbins.get(&rf.fatbin_id) else {
-            return Err(record_error(cudaError_t::cudaErrorInvalidDeviceFunction));
-        };
-        let existing = fb.loaded_modules.get(&ctx_key).copied();
-        let ptx = if existing.is_none() {
-            fb.ptx_nul.clone()
+        if let Some(fb) = st.fatbins.get(&rf.fatbin_id) {
+            let existing = fb.loaded_modules.get(&ctx_key).copied();
+            let ptx = if existing.is_none() {
+                fb.ptx_nul.clone()
+            } else {
+                None
+            };
+            Ok((rf.fatbin_id, rf.device_name.clone(), existing, ptx))
         } else {
-            None
-        };
-        (rf.fatbin_id, rf.device_name.clone(), existing, ptx)
+            Err(cudaError_t::cudaErrorInvalidDeviceFunction)
+        }
+    };
+    let (fatbin_id, device_name, existing_mod, ptx_bytes) = match lookup {
+        Ok(v) => v,
+        Err(err) => return Err(record_error(err)),
     };
 
     let hmod: CUmodule = if let Some(m) = existing_mod {
@@ -870,29 +1300,247 @@ fn resolve_registered_kernel(func: *const c_void) -> Result<Option<CUfunction>, 
 }
 
 // ============================================================================
-// Kernel Launch & Occupancy
+// Kernel Attributes, Launch & Occupancy
 // ============================================================================
+
+fn map_func_cu(rc: CUresult) -> cudaError_t {
+    match rc {
+        CUresult::CUDA_ERROR_INVALID_HANDLE | CUresult::CUDA_ERROR_NOT_FOUND => {
+            record_error(cudaError_t::cudaErrorInvalidDeviceFunction)
+        }
+        other => map_cu(other),
+    }
+}
+
+fn resolve_function_handle(func: *const c_void) -> Result<CUfunction, cudaError_t> {
+    if func.is_null() {
+        return Err(record_error(cudaError_t::cudaErrorInvalidDeviceFunction));
+    }
+    ensure_primary_context()?;
+    match resolve_registered_kernel(func) {
+        Ok(Some(hfunc)) => Ok(hfunc),
+        Ok(None) => Ok(func.cast_mut()),
+        Err(e) => Err(e),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cudaFuncGetAttributes(
+    attr: *mut cudaFuncAttributes,
+    func: *const c_void,
+) -> cudaError_t {
+    if attr.is_null() {
+        return record_error(cudaError_t::cudaErrorInvalidValue);
+    }
+    let resolved = match resolve_function_handle(func) {
+        Ok(h) => h,
+        Err(e) => return e,
+    };
+
+    let query = |a: c_int| -> Result<c_int, cudaError_t> {
+        let mut val: c_int = 0;
+        // SAFETY: `val` is a valid stack slot and `resolved` is a candidate `CUfunction`.
+        let rc = unsafe { cuFuncGetAttribute(&mut val, a, resolved) };
+        if rc != CUresult::CUDA_SUCCESS {
+            return Err(map_func_cu(rc));
+        }
+        Ok(val)
+    };
+
+    let shared_size = match query(CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES) {
+        Ok(v) => v.max(0) as usize,
+        Err(e) => return e,
+    };
+    let const_size = match query(CU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES) {
+        Ok(v) => v.max(0) as usize,
+        Err(e) => return e,
+    };
+    let local_size = match query(CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES) {
+        Ok(v) => v.max(0) as usize,
+        Err(e) => return e,
+    };
+    let max_threads = match query(CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let num_regs = match query(CU_FUNC_ATTRIBUTE_NUM_REGS) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let ptx_version = match query(CU_FUNC_ATTRIBUTE_PTX_VERSION) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let binary_version = match query(CU_FUNC_ATTRIBUTE_BINARY_VERSION) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+
+    let default_max_dyn = POLARIS_MAX_SHARED_MEM_PER_BLOCK.saturating_sub(shared_size) as c_int;
+    let ov = state()
+        .lock()
+        .ok()
+        .and_then(|st| st.func_attr_overrides.get(&(resolved as usize)).copied())
+        .unwrap_or_default();
+
+    let out = cudaFuncAttributes {
+        sharedSizeBytes: shared_size,
+        constSizeBytes: const_size,
+        localSizeBytes: local_size,
+        maxThreadsPerBlock: max_threads,
+        numRegs: num_regs,
+        ptxVersion: ptx_version,
+        binaryVersion: binary_version,
+        cacheModeCA: 0,
+        maxDynamicSharedSizeBytes: ov.max_dynamic_shared_size_bytes.unwrap_or(default_max_dyn),
+        preferredShmemCarveout: ov
+            .preferred_shmem_carveout
+            .unwrap_or(CUDA_SHAREDMEM_CARVEOUT_DEFAULT),
+    };
+    // SAFETY: `attr` was checked non-null.
+    unsafe { *attr = out };
+    cudaError_t::cudaSuccess
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cudaFuncSetAttribute(
+    func: *const c_void,
+    attr: c_int,
+    value: c_int,
+) -> cudaError_t {
+    let resolved = match resolve_function_handle(func) {
+        Ok(h) => h,
+        Err(e) => return e,
+    };
+    // Verify `resolved` is a genuine loaded kernel and read its static LDS usage.
+    let mut static_shared: c_int = 0;
+    // SAFETY: `static_shared` is a valid stack slot.
+    let rc = unsafe {
+        cuFuncGetAttribute(
+            &mut static_shared,
+            CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES,
+            resolved,
+        )
+    };
+    if rc != CUresult::CUDA_SUCCESS {
+        return map_func_cu(rc);
+    }
+    let static_bytes = static_shared.max(0) as usize;
+
+    match attr {
+        CUDA_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_MEMORY_SIZE => {
+            if value < 0 {
+                return record_error(cudaError_t::cudaErrorInvalidValue);
+            }
+            let requested = value as usize;
+            if requested.saturating_add(static_bytes) > POLARIS_MAX_SHARED_MEM_PER_BLOCK {
+                return record_error(cudaError_t::cudaErrorInvalidValue);
+            }
+            let Ok(mut st) = state().lock() else {
+                return record_error(cudaError_t::cudaErrorUnknown);
+            };
+            st.func_attr_overrides
+                .entry(resolved as usize)
+                .or_default()
+                .max_dynamic_shared_size_bytes = Some(value);
+            cudaError_t::cudaSuccess
+        }
+        CUDA_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT => {
+            if value != CUDA_SHAREDMEM_CARVEOUT_DEFAULT && !(0..=100).contains(&value) {
+                return record_error(cudaError_t::cudaErrorInvalidValue);
+            }
+            let Ok(mut st) = state().lock() else {
+                return record_error(cudaError_t::cudaErrorUnknown);
+            };
+            st.func_attr_overrides
+                .entry(resolved as usize)
+                .or_default()
+                .preferred_shmem_carveout = Some(value);
+            cudaError_t::cudaSuccess
+        }
+        _ => record_error(cudaError_t::cudaErrorInvalidValue),
+    }
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cudaOccupancyMaxActiveBlocksPerMultiprocessor(
     num_blocks: *mut c_int,
-    _func: *const c_void,
+    func: *const c_void,
     block_size: c_int,
     dynamic_smem_size: usize,
 ) -> cudaError_t {
-    if num_blocks.is_null() || block_size <= 0 || block_size > 1024 || dynamic_smem_size > 65_536 {
+    // SAFETY: Delegates directly to `cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags`.
+    unsafe {
+        cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
+            num_blocks,
+            func,
+            block_size,
+            dynamic_smem_size,
+            CUDA_OCCUPANCY_DEFAULT,
+        )
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
+    num_blocks: *mut c_int,
+    _func: *const c_void,
+    block_size: c_int,
+    dynamic_smem_size: usize,
+    flags: c_uint,
+) -> cudaError_t {
+    if (flags & !(CUDA_OCCUPANCY_DEFAULT | CUDA_OCCUPANCY_DISABLE_CACHING_OVERRIDE)) != 0 {
+        return record_error(cudaError_t::cudaErrorInvalidValue);
+    }
+    if num_blocks.is_null()
+        || block_size <= 0
+        || block_size > 1024
+        || dynamic_smem_size > POLARIS_MAX_SHARED_MEM_PER_BLOCK
+    {
         return record_error(cudaError_t::cudaErrorInvalidValue);
     }
     // Polaris 10 (`gfx803`): 4 SIMDs/CU * 10 max waves/SIMD = 40 wavefront64s per CU, 64 KiB LDS/CU.
     let waves_per_block = (block_size as usize).div_ceil(64);
     let by_waves = 40 / waves_per_block.max(1);
-    let by_lds = 65_536usize
+    let by_lds = POLARIS_MAX_SHARED_MEM_PER_BLOCK
         .checked_div(dynamic_smem_size)
         .unwrap_or(by_waves);
     let active = by_waves.min(by_lds).max(1) as c_int;
     // SAFETY: `num_blocks` was checked non-null.
     unsafe { *num_blocks = active };
     cudaError_t::cudaSuccess
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cudaLaunchCooperativeKernel(
+    func: *const c_void,
+    _grid_dim: dim3,
+    _block_dim: dim3,
+    _args: *mut *mut c_void,
+    _shared_mem: usize,
+    _stream: cudaStream_t,
+) -> cudaError_t {
+    if func.is_null() {
+        return record_error(cudaError_t::cudaErrorInvalidDeviceFunction);
+    }
+    // Honest capability check: Track A Vulkan compute dispatches do not support grid-wide cooperative sync.
+    record_error(cudaError_t::cudaErrorNotSupported)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cudaLaunchKernelExC(
+    config: *const c_void,
+    func: *const c_void,
+    _args: *mut *mut c_void,
+) -> cudaError_t {
+    if config.is_null() {
+        return record_error(cudaError_t::cudaErrorInvalidValue);
+    }
+    if func.is_null() {
+        return record_error(cudaError_t::cudaErrorInvalidDeviceFunction);
+    }
+    // Honest capability check: CUDA 11.8+ extended launch attributes/clusters are not supported.
+    record_error(cudaError_t::cudaErrorNotSupported)
 }
 
 #[unsafe(no_mangle)]
@@ -973,8 +1621,11 @@ mod tests {
     use std::ffi::{CStr, CString};
     use std::path::Path;
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn cudart_end_to_end_live_rx590_vector_add_i32_strict_pass() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut count = 0;
         assert_eq!(
             unsafe { cudaGetDeviceCount(&mut count) },
@@ -1148,6 +1799,538 @@ mod tests {
             assert_eq!(cudaFree(d_out), cudaError_t::cudaSuccess);
             assert_eq!(cudaFree(d_b), cudaError_t::cudaSuccess);
             assert_eq!(cudaFree(d_a), cudaError_t::cudaSuccess);
+            assert_eq!(cudaDeviceReset(), cudaError_t::cudaSuccess);
+        }
+    }
+
+    #[test]
+    fn cudart_phase3_func_attributes_host_register_and_memcpy2d_live_rx590() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(std::mem::size_of::<cudaFuncAttributes>(), 56);
+
+        let mut count = 0;
+        assert_eq!(
+            unsafe { cudaGetDeviceCount(&mut count) },
+            cudaError_t::cudaSuccess
+        );
+        if count == 0 {
+            return;
+        }
+        assert_eq!(cudaSetDevice(0), cudaError_t::cudaSuccess);
+
+        // 1. cudaFuncGetAttributes & cudaFuncSetAttribute (direct CUfunction + fatbin host stub)
+        let ptx_lds = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/cuda-api/shared_reverse_i32.ptx");
+        let ptx_text = std::fs::read_to_string(ptx_lds).expect("read shared_reverse_i32.ptx");
+        let ptx_cstr = CString::new(ptx_text.clone()).expect("cstr");
+        let mut module: CUmodule = ptr::null_mut();
+        let mut func: CUfunction = ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                cuModuleLoadData(&mut module, ptx_cstr.as_ptr().cast()),
+                CUresult::CUDA_SUCCESS
+            );
+            assert_eq!(
+                cuModuleGetFunction(&mut func, module, c"shared_reverse_i32".as_ptr()),
+                CUresult::CUDA_SUCCESS
+            );
+
+            let mut attrs = cudaFuncAttributes::default();
+            assert_eq!(
+                cudaFuncGetAttributes(&mut attrs, func.cast_const()),
+                cudaError_t::cudaSuccess
+            );
+            assert_eq!(attrs.maxThreadsPerBlock, 1024);
+            assert!(attrs.numRegs > 0, "expected positive VGPR count");
+            assert_eq!(attrs.ptxVersion, 70);
+            assert_eq!(attrs.binaryVersion, 61);
+            assert_eq!(attrs.constSizeBytes, 0);
+            assert_eq!(
+                attrs.maxDynamicSharedSizeBytes as usize,
+                POLARIS_MAX_SHARED_MEM_PER_BLOCK.saturating_sub(attrs.sharedSizeBytes)
+            );
+            assert_eq!(
+                attrs.preferredShmemCarveout,
+                CUDA_SHAREDMEM_CARVEOUT_DEFAULT
+            );
+
+            // Update maxDynamicSharedMemorySize and PreferredSharedMemoryCarveout
+            let valid_dyn = 32_768;
+            assert_eq!(
+                cudaFuncSetAttribute(
+                    func.cast_const(),
+                    CUDA_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_MEMORY_SIZE,
+                    valid_dyn
+                ),
+                cudaError_t::cudaSuccess
+            );
+            assert_eq!(
+                cudaFuncSetAttribute(
+                    func.cast_const(),
+                    CUDA_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                    50
+                ),
+                cudaError_t::cudaSuccess
+            );
+            let mut attrs2 = cudaFuncAttributes::default();
+            assert_eq!(
+                cudaFuncGetAttributes(&mut attrs2, func.cast_const()),
+                cudaError_t::cudaSuccess
+            );
+            assert_eq!(attrs2.maxDynamicSharedSizeBytes, valid_dyn);
+            assert_eq!(attrs2.preferredShmemCarveout, 50);
+
+            // Honest bounds & invalid attribute rejection
+            assert_eq!(
+                cudaFuncSetAttribute(
+                    func.cast_const(),
+                    CUDA_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_MEMORY_SIZE,
+                    POLARIS_MAX_SHARED_MEM_PER_BLOCK as c_int + 1
+                ),
+                cudaError_t::cudaErrorInvalidValue
+            );
+            assert_eq!(
+                cudaFuncSetAttribute(
+                    func.cast_const(),
+                    CUDA_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_MEMORY_SIZE,
+                    -4
+                ),
+                cudaError_t::cudaErrorInvalidValue
+            );
+            assert_eq!(
+                cudaFuncSetAttribute(
+                    func.cast_const(),
+                    CUDA_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                    101
+                ),
+                cudaError_t::cudaErrorInvalidValue
+            );
+            assert_eq!(
+                cudaFuncSetAttribute(func.cast_const(), 999, 0),
+                cudaError_t::cudaErrorInvalidValue
+            );
+            assert_eq!(
+                cudaFuncGetAttributes(ptr::null_mut(), func.cast_const()),
+                cudaError_t::cudaErrorInvalidValue
+            );
+            assert_eq!(
+                cudaFuncGetAttributes(&mut attrs2, ptr::null()),
+                cudaError_t::cudaErrorInvalidDeviceFunction
+            );
+            assert_eq!(
+                cudaFuncGetAttributes(&mut attrs2, 0xDEADusize as *const c_void),
+                cudaError_t::cudaErrorInvalidDeviceFunction
+            );
+
+            // Test registered host stub resolution via __cudaRegisterFatBinary/__cudaRegisterFunction
+            #[repr(C)]
+            struct FakeFatbinWrapper {
+                magic: u32,
+                version: u32,
+                data: *const c_void,
+                filename: *const c_void,
+            }
+            let wrapper = FakeFatbinWrapper {
+                magic: fatbin::FATBINC_MAGIC,
+                version: 1,
+                data: ptx_cstr.as_ptr().cast(),
+                filename: ptr::null(),
+            };
+            let fb_handle = __cudaRegisterFatBinary((&wrapper as *const FakeFatbinWrapper).cast());
+            assert!(!fb_handle.is_null());
+            let fake_host_stub = 0x1234_5678usize as *const c_char;
+            __cudaRegisterFunction(
+                fb_handle,
+                fake_host_stub,
+                ptr::null_mut(),
+                c"shared_reverse_i32".as_ptr(),
+                -1,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            let mut stub_attrs = cudaFuncAttributes::default();
+            assert_eq!(
+                cudaFuncGetAttributes(&mut stub_attrs, fake_host_stub.cast()),
+                cudaError_t::cudaSuccess
+            );
+            assert_eq!(stub_attrs.maxThreadsPerBlock, 1024);
+            assert_eq!(stub_attrs.ptxVersion, 70);
+            assert_eq!(stub_attrs.binaryVersion, 61);
+            __cudaUnregisterFatBinary(fb_handle);
+            assert_eq!(cuModuleUnload(module), CUresult::CUDA_SUCCESS);
+        }
+
+        // 2. cudaHostRegister & cudaHostUnregister
+        unsafe {
+            let mut host_buf = vec![0xA5u8; 8192];
+            let base_ptr = host_buf.as_mut_ptr().cast::<c_void>();
+            assert_eq!(
+                cudaHostRegister(ptr::null_mut(), 4096, CUDA_HOST_REGISTER_DEFAULT),
+                cudaError_t::cudaErrorInvalidValue
+            );
+            assert_eq!(
+                cudaHostRegister(base_ptr, 0, CUDA_HOST_REGISTER_DEFAULT),
+                cudaError_t::cudaErrorInvalidValue
+            );
+            // Mapped / IoMemory MUST be honestly rejected as unsupported without real zero-copy VA
+            assert_eq!(
+                cudaHostRegister(base_ptr, 4096, CUDA_HOST_REGISTER_MAPPED),
+                cudaError_t::cudaErrorNotSupported
+            );
+            assert_eq!(
+                cudaHostRegister(base_ptr, 4096, CUDA_HOST_REGISTER_IO_MEMORY),
+                cudaError_t::cudaErrorNotSupported
+            );
+            assert_eq!(
+                cudaHostRegister(base_ptr, 4096, 0x8000),
+                cudaError_t::cudaErrorInvalidValue
+            );
+
+            assert_eq!(
+                cudaHostRegister(
+                    base_ptr,
+                    4096,
+                    CUDA_HOST_REGISTER_PORTABLE | CUDA_HOST_REGISTER_READ_ONLY
+                ),
+                cudaError_t::cudaSuccess
+            );
+            // Double register & overlapping sub-range must fail with AlreadyRegistered
+            assert_eq!(
+                cudaHostRegister(base_ptr, 4096, CUDA_HOST_REGISTER_DEFAULT),
+                cudaError_t::cudaErrorHostMemoryAlreadyRegistered
+            );
+            assert_eq!(
+                cudaHostRegister(host_buf.as_mut_ptr().add(2048).cast(), 4096, 0),
+                cudaError_t::cudaErrorHostMemoryAlreadyRegistered
+            );
+            // Adjacent non-overlapping range succeeds
+            let second_ptr = host_buf.as_mut_ptr().add(4096).cast::<c_void>();
+            assert_eq!(
+                cudaHostRegister(second_ptr, 4096, CUDA_HOST_REGISTER_DEFAULT),
+                cudaError_t::cudaSuccess
+            );
+            // Interior pointer cannot be unregistered
+            assert_eq!(
+                cudaHostUnregister(host_buf.as_mut_ptr().add(16).cast()),
+                cudaError_t::cudaErrorHostMemoryNotRegistered
+            );
+            assert_eq!(cudaHostUnregister(base_ptr), cudaError_t::cudaSuccess);
+            assert_eq!(
+                cudaHostUnregister(base_ptr),
+                cudaError_t::cudaErrorHostMemoryNotRegistered
+            );
+            assert_eq!(cudaHostUnregister(second_ptr), cudaError_t::cudaSuccess);
+            assert_eq!(
+                cudaHostUnregister(ptr::null_mut()),
+                cudaError_t::cudaErrorInvalidValue
+            );
+        }
+
+        // 3. cudaMemcpy2DAsync & cudaMemcpy2D (H2D, D2D, D2H, H2H — both strided & contiguous)
+        unsafe {
+            let mut stream: cudaStream_t = ptr::null_mut();
+            assert_eq!(cudaStreamCreate(&mut stream), cudaError_t::cudaSuccess);
+
+            let width = 37usize;
+            let height = 19usize;
+            let host_spitch = 48usize;
+            let dev_pitch1 = 64usize;
+            let dev_pitch2 = 80usize;
+            let host_dpitch = 56usize;
+
+            let mut h_src = vec![0xCCu8; host_spitch * height];
+            for r in 0..height {
+                for c in 0..width {
+                    h_src[r * host_spitch + c] = ((r * 41 + c * 7 + 3) & 0xFF) as u8;
+                }
+            }
+            let mut d1: *mut c_void = ptr::null_mut();
+            let mut d2: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                cudaMalloc(&mut d1, dev_pitch1 * height),
+                cudaError_t::cudaSuccess
+            );
+            assert_eq!(
+                cudaMalloc(&mut d2, dev_pitch2 * height),
+                cudaError_t::cudaSuccess
+            );
+            assert_eq!(
+                cudaMemset(d1, 0x11, dev_pitch1 * height),
+                cudaError_t::cudaSuccess
+            );
+            assert_eq!(
+                cudaMemset(d2, 0x22, dev_pitch2 * height),
+                cudaError_t::cudaSuccess
+            );
+
+            // Strided H2D -> D2D -> D2H -> H2H on non-null stream
+            assert_eq!(
+                cudaMemcpy2DAsync(
+                    d1,
+                    dev_pitch1,
+                    h_src.as_ptr().cast(),
+                    host_spitch,
+                    width,
+                    height,
+                    cudaMemcpyKind::cudaMemcpyHostToDevice,
+                    stream
+                ),
+                cudaError_t::cudaSuccess
+            );
+            assert_eq!(
+                cudaMemcpy2DAsync(
+                    d2,
+                    dev_pitch2,
+                    d1,
+                    dev_pitch1,
+                    width,
+                    height,
+                    cudaMemcpyKind::cudaMemcpyDeviceToDevice,
+                    stream
+                ),
+                cudaError_t::cudaSuccess
+            );
+            let mut h_dst = vec![0xEEu8; host_dpitch * height];
+            assert_eq!(
+                cudaMemcpy2DAsync(
+                    h_dst.as_mut_ptr().cast(),
+                    host_dpitch,
+                    d2,
+                    dev_pitch2,
+                    width,
+                    height,
+                    cudaMemcpyKind::cudaMemcpyDeviceToHost,
+                    stream
+                ),
+                cudaError_t::cudaSuccess
+            );
+            assert_eq!(cudaStreamSynchronize(stream), cudaError_t::cudaSuccess);
+
+            for r in 0..height {
+                for c in 0..width {
+                    assert_eq!(
+                        h_dst[r * host_dpitch + c],
+                        h_src[r * host_spitch + c],
+                        "2D strided mismatch at ({r},{c})"
+                    );
+                }
+                for c in width..host_dpitch {
+                    assert_eq!(
+                        h_dst[r * host_dpitch + c],
+                        0xEE,
+                        "2D padding clobbered at ({r},{c})"
+                    );
+                }
+            }
+
+            // H2H pitched copy + sync cudaMemcpy2D contiguous fast-path
+            let mut h_h2h = vec![0x99u8; host_dpitch * height];
+            assert_eq!(
+                cudaMemcpy2DAsync(
+                    h_h2h.as_mut_ptr().cast(),
+                    host_dpitch,
+                    h_src.as_ptr().cast(),
+                    host_spitch,
+                    width,
+                    height,
+                    cudaMemcpyKind::cudaMemcpyHostToHost,
+                    stream
+                ),
+                cudaError_t::cudaSuccess
+            );
+            assert_eq!(h_h2h[..width], h_src[..width]);
+            assert_eq!(h_h2h[width], 0x99);
+
+            let flat_src: Vec<u8> = (0..(64 * 16)).map(|i| (i & 0xFF) as u8).collect();
+            let mut flat_dst = vec![0u8; 64 * 16];
+            assert_eq!(
+                cudaMemcpy2D(
+                    d1,
+                    64,
+                    flat_src.as_ptr().cast(),
+                    64,
+                    64,
+                    16,
+                    cudaMemcpyKind::cudaMemcpyHostToDevice
+                ),
+                cudaError_t::cudaSuccess
+            );
+            assert_eq!(
+                cudaMemcpy2D(
+                    flat_dst.as_mut_ptr().cast(),
+                    64,
+                    d1,
+                    64,
+                    64,
+                    16,
+                    cudaMemcpyKind::cudaMemcpyDeviceToHost
+                ),
+                cudaError_t::cudaSuccess
+            );
+            assert_eq!(flat_dst, flat_src);
+
+            // Validation errors: width > pitch, invalid direction, invalid stream, zero-size ok
+            assert_eq!(
+                cudaMemcpy2DAsync(
+                    d1,
+                    16,
+                    h_src.as_ptr().cast(),
+                    host_spitch,
+                    32,
+                    4,
+                    cudaMemcpyKind::cudaMemcpyHostToDevice,
+                    stream
+                ),
+                cudaError_t::cudaErrorInvalidPitchValue
+            );
+            assert_eq!(
+                cudaMemcpy2DAsync(
+                    d1,
+                    dev_pitch1,
+                    h_src.as_ptr().cast(),
+                    16,
+                    32,
+                    4,
+                    cudaMemcpyKind::cudaMemcpyHostToDevice,
+                    stream
+                ),
+                cudaError_t::cudaErrorInvalidPitchValue
+            );
+            assert_eq!(
+                cudaMemcpy2DAsync(
+                    d1,
+                    dev_pitch1,
+                    h_src.as_ptr().cast(),
+                    host_spitch,
+                    width,
+                    height,
+                    cudaMemcpyKind::cudaMemcpyDefault,
+                    stream
+                ),
+                cudaError_t::cudaErrorInvalidMemcpyDirection
+            );
+            assert_eq!(
+                cudaMemcpy2DAsync(
+                    d1,
+                    dev_pitch1,
+                    h_src.as_ptr().cast(),
+                    host_spitch,
+                    width,
+                    height,
+                    cudaMemcpyKind::cudaMemcpyHostToDevice,
+                    0xBEEFusize as cudaStream_t
+                ),
+                cudaError_t::cudaErrorInvalidResourceHandle
+            );
+            assert_eq!(
+                cudaMemcpy2DAsync(
+                    ptr::null_mut(),
+                    0,
+                    ptr::null(),
+                    0,
+                    0,
+                    0,
+                    cudaMemcpyKind::cudaMemcpyHostToDevice,
+                    stream
+                ),
+                cudaError_t::cudaSuccess
+            );
+
+            assert_eq!(cudaFree(d2), cudaError_t::cudaSuccess);
+            assert_eq!(cudaFree(d1), cudaError_t::cudaSuccess);
+            assert_eq!(cudaStreamDestroy(stream), cudaError_t::cudaSuccess);
+        }
+
+        // 4. Execution call configuration stack, __cudaRegisterVar, occupancy flags, and honest unsupported checks
+        unsafe {
+            let grid = dim3 { x: 4, y: 2, z: 1 };
+            let block = dim3 { x: 64, y: 1, z: 1 };
+            let mut stream: cudaStream_t = ptr::null_mut();
+            assert_eq!(cudaStreamCreate(&mut stream), cudaError_t::cudaSuccess);
+            assert_eq!(__cudaPushCallConfiguration(grid, block, 1024, stream), 0);
+            let mut out_grid = dim3 { x: 0, y: 0, z: 0 };
+            let mut out_block = dim3 { x: 0, y: 0, z: 0 };
+            let mut out_smem = 0usize;
+            let mut out_stream: cudaStream_t = ptr::null_mut();
+            assert_eq!(
+                __cudaPopCallConfiguration(
+                    &mut out_grid,
+                    &mut out_block,
+                    &mut out_smem,
+                    &mut out_stream
+                ),
+                cudaError_t::cudaSuccess
+            );
+            assert_eq!(out_grid, grid);
+            assert_eq!(out_block, block);
+            assert_eq!(out_smem, 1024);
+            assert_eq!(out_stream, stream);
+            assert_eq!(
+                __cudaPopCallConfiguration(
+                    &mut out_grid,
+                    &mut out_block,
+                    &mut out_smem,
+                    &mut out_stream
+                ),
+                cudaError_t::cudaErrorInvalidValue
+            );
+
+            let mut host_sym: i32 = 0;
+            let fb_handle = ptr::dangling_mut::<*mut c_void>();
+            __cudaRegisterVar(
+                fb_handle,
+                (&mut host_sym as *mut i32).cast(),
+                ptr::null_mut(),
+                c"d_const_val".as_ptr(),
+                0,
+                4,
+                1,
+                0,
+            );
+
+            let mut blocks = 0;
+            assert_eq!(
+                cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
+                    &mut blocks,
+                    ptr::null(),
+                    64,
+                    0,
+                    CUDA_OCCUPANCY_DISABLE_CACHING_OVERRIDE
+                ),
+                cudaError_t::cudaSuccess
+            );
+            assert!(blocks > 0);
+            assert_eq!(
+                cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
+                    &mut blocks,
+                    ptr::null(),
+                    64,
+                    0,
+                    0x40
+                ),
+                cudaError_t::cudaErrorInvalidValue
+            );
+
+            let mut managed_ptr: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                cudaMallocManaged(&mut managed_ptr, 4096, CUDA_MEM_ATTACH_GLOBAL),
+                cudaError_t::cudaErrorNotSupported
+            );
+            let dummy_fn = 0x1000usize as *const c_void;
+            assert_eq!(
+                cudaLaunchCooperativeKernel(dummy_fn, grid, block, ptr::null_mut(), 0, stream),
+                cudaError_t::cudaErrorNotSupported
+            );
+            let dummy_cfg = 0x1000usize as *const c_void;
+            assert_eq!(
+                cudaLaunchKernelExC(dummy_cfg, dummy_fn, ptr::null_mut()),
+                cudaError_t::cudaErrorNotSupported
+            );
+
+            assert_eq!(cudaStreamDestroy(stream), cudaError_t::cudaSuccess);
             assert_eq!(cudaDeviceReset(), cudaError_t::cudaSuccess);
         }
     }

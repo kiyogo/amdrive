@@ -15,12 +15,13 @@ pub(crate) use amdrive_cuda::{
     cuCtxGetCurrent, cuCtxSetCurrent, cuCtxSynchronize, cuDeviceGet, cuDeviceGetAttribute,
     cuDeviceGetCount, cuDeviceGetName, cuDeviceGetUuid, cuDevicePrimaryCtxRelease_v2,
     cuDevicePrimaryCtxRetain, cuDeviceTotalMem_v2, cuDriverGetVersion, cuEventCreate,
-    cuEventDestroy_v2, cuEventElapsedTime, cuEventQuery, cuEventRecord, cuEventSynchronize, cuInit,
-    cuLaunchKernel, cuMemAlloc_v2, cuMemFree_v2, cuMemFreeHost, cuMemGetInfo_v2, cuMemHostAlloc,
-    cuMemHostGetDevicePointer_v2, cuMemcpyDtoD_v2, cuMemcpyDtoDAsync_v2, cuMemcpyDtoH_v2,
-    cuMemcpyDtoHAsync_v2, cuMemcpyHtoD_v2, cuMemcpyHtoDAsync_v2, cuMemsetD8_v2, cuMemsetD8Async,
-    cuModuleGetFunction, cuModuleLoadData, cuModuleUnload, cuStreamCreate, cuStreamDestroy_v2,
-    cuStreamQuery, cuStreamSynchronize, cuStreamWaitEvent,
+    cuEventDestroy_v2, cuEventElapsedTime, cuEventQuery, cuEventRecord, cuEventSynchronize,
+    cuFuncGetAttribute, cuInit, cuLaunchKernel, cuMemAlloc_v2, cuMemFree_v2, cuMemFreeHost,
+    cuMemGetInfo_v2, cuMemHostAlloc, cuMemHostGetDevicePointer_v2, cuMemcpyDtoD_v2,
+    cuMemcpyDtoDAsync_v2, cuMemcpyDtoH_v2, cuMemcpyDtoHAsync_v2, cuMemcpyHtoD_v2,
+    cuMemcpyHtoDAsync_v2, cuMemsetD8_v2, cuMemsetD8Async, cuModuleGetFunction, cuModuleLoadData,
+    cuModuleUnload, cuStreamCreate, cuStreamDestroy_v2, cuStreamQuery, cuStreamSynchronize,
+    cuStreamWaitEvent,
 };
 
 #[cfg(not(feature = "static-driver"))]
@@ -85,6 +86,14 @@ mod dynamic {
     pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 
     pub const CU_STREAM_DEFAULT: c_uint = 0x0;
+
+    pub const CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK: c_int = 0;
+    pub const CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES: c_int = 1;
+    pub const CU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES: c_int = 2;
+    pub const CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES: c_int = 3;
+    pub const CU_FUNC_ATTRIBUTE_NUM_REGS: c_int = 4;
+    pub const CU_FUNC_ATTRIBUTE_PTX_VERSION: c_int = 5;
+    pub const CU_FUNC_ATTRIBUTE_BINARY_VERSION: c_int = 6;
 
     // SAFETY: Symbols are resolved dynamically against `libcuda.so.1` built from `amdrive-cuda`
     // with identical C-ABI signatures.
@@ -166,6 +175,11 @@ mod dynamic {
             hfunc: *mut CUfunction,
             hmod: CUmodule,
             name: *const c_char,
+        ) -> CUresult;
+        pub unsafe fn cuFuncGetAttribute(
+            pi: *mut c_int,
+            attrib: c_int,
+            hfunc: CUfunction,
         ) -> CUresult;
         pub safe fn cuModuleUnload(hmod: CUmodule) -> CUresult;
         pub unsafe fn cuLaunchKernel(

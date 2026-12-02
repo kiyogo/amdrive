@@ -32,6 +32,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "amdrive-cublaslt"
+version = "0.1.0"
+dependencies = [
+ "amdrive-cublas",
+ "amdrive-cuda",
+ "amdrive-validation",
+]
+
+[[package]]
 name = "amdrive-cuda"
 version = "0.1.0"
 dependencies = [

@@ -1,5 +1,262 @@
 //! Built-in PTX 7.0 kernels compiled and executed on AMD Polaris (`gfx803`) by `amdrive-cublas`.
 
+use std::ffi::CString;
+use std::fmt::Write as _;
+use std::sync::OnceLock;
+
+static SGEMM_REGBLOCK_64X64_PTX: OnceLock<CString> = OnceLock::new();
+
+/// Returns a NUL-terminated PTX 7.0 module containing `amdrive_sgemm_regblock_64x64`,
+/// a 16x16-thread CTA (256 threads) computing a 64x64 output tile with 4x4 register
+/// blocking per thread, K_TILE=16 in 8704 B Polaris LDS (stride=68), unrolled inner FMA loop,
+/// fast interior tile path, exact odd-dimension boundary masking, and beta==0 NaN guard.
+pub(crate) fn sgemm_regblock_64x64_ptx() -> &'static CString {
+    SGEMM_REGBLOCK_64X64_PTX.get_or_init(|| {
+        let mut s = String::with_capacity(24 * 1024);
+        s.push_str(
+            ".version 7.0\n\
+             .target sm_61\n\
+             .address_size 64\n\n\
+             .visible .entry amdrive_sgemm_regblock_64x64(\n\
+                 .param .u64 param_a,\n\
+                 .param .u64 param_b,\n\
+                 .param .u64 param_c,\n\
+                 .param .u32 param_m,\n\
+                 .param .u32 param_n,\n\
+                 .param .u32 param_k,\n\
+                 .param .u32 param_a_s_row,\n\
+                 .param .u32 param_a_s_k,\n\
+                 .param .u32 param_b_s_k,\n\
+                 .param .u32 param_b_s_col,\n\
+                 .param .u32 param_ldc,\n\
+                 .param .f32 param_alpha,\n\
+                 .param .f32 param_beta\n\
+             ) {\n\
+                 .shared .align 4 .f32 tile_a[1088];\n\
+                 .shared .align 4 .f32 tile_b[1088];\n\
+                 .reg .pred %p<6>;\n\
+                 .reg .u32 %r<32>;\n\
+                 .reg .f32 %f<28>;\n\
+                 .reg .u64 %rd<14>;\n\
+                 ld.param.u64 %rd0, [param_a];\n\
+                 ld.param.u64 %rd1, [param_b];\n\
+                 ld.param.u64 %rd2, [param_c];\n\
+                 ld.param.u32 %r0, [param_m];\n\
+                 ld.param.u32 %r1, [param_n];\n\
+                 ld.param.u32 %r2, [param_k];\n\
+                 ld.param.u32 %r3, [param_a_s_row];\n\
+                 ld.param.u32 %r4, [param_a_s_k];\n\
+                 ld.param.u32 %r5, [param_b_s_k];\n\
+                 ld.param.u32 %r6, [param_b_s_col];\n\
+                 ld.param.u32 %r7, [param_ldc];\n\
+                 ld.param.f32 %f0, [param_alpha];\n\
+                 ld.param.f32 %f1, [param_beta];\n\
+                 mov.u32 %r8, %tid.x;\n\
+                 mov.u32 %r9, %tid.y;\n\
+                 mov.u32 %r28, %ctaid.x;\n\
+                 mov.u32 %r29, %ctaid.y;\n\
+                 shl.b32 %r12, %r28, 6;\n\
+                 shl.b32 %r13, %r29, 6;\n\
+                 add.u32 %r10, %r12, %r8;\n\
+                 add.u32 %r11, %r13, %r9;\n\
+                 add.u32 %r28, %r12, 64;\n\
+                 add.u32 %r29, %r13, 64;\n\
+                 setp.le.u32 %p0, %r28, %r0;\n\
+                 selp.u32 %r30, 1, 0, %p0;\n\
+                 setp.le.u32 %p0, %r29, %r1;\n\
+                 selp.u32 %r31, 1, 0, %p0;\n\
+                 and.b32 %r14, %r30, %r31;\n\
+                 // LDS base offsets for write (r24, r25) and read (r26, r27) with stride=68 (1-way bank-padded)\n\
+                 mov.u32 %r28, tile_a;\n\
+                 mov.u32 %r29, tile_b;\n\
+                 mul.lo.u32 %r30, %r9, 68;\n\
+                 add.u32 %r30, %r30, %r8;\n\
+                 shl.b32 %r30, %r30, 2;\n\
+                 add.u32 %r24, %r28, %r30;\n\
+                 mul.lo.u32 %r31, %r8, 68;\n\
+                 add.u32 %r31, %r31, %r9;\n\
+                 shl.b32 %r31, %r31, 2;\n\
+                 add.u32 %r25, %r29, %r31;\n\
+                 shl.b32 %r30, %r8, 2;\n\
+                 add.u32 %r26, %r28, %r30;\n\
+                 shl.b32 %r31, %r9, 2;\n\
+                 add.u32 %r27, %r29, %r31;\n\
+                 // Stride steps in bytes: rd3=16*a_s_k*4, rd4=16*b_s_k*4, rd7=16*a_s_row*4, rd8=16*b_s_col*4\n\
+                 mul.lo.u32 %r28, %r4, 64;\n\
+                 cvt.u64.u32 %rd3, %r28;\n\
+                 mul.lo.u32 %r29, %r5, 64;\n\
+                 cvt.u64.u32 %rd4, %r29;\n\
+                 mul.lo.u32 %r28, %r3, 64;\n\
+                 cvt.u64.u32 %rd7, %r28;\n\
+                 mul.lo.u32 %r29, %r6, 64;\n\
+                 cvt.u64.u32 %rd8, %r29;\n\
+                 // Fast global pointers rd5=A[row0, ty], rd6=B[tx, col0] at t=0\n\
+                 mul.lo.u32 %r28, %r10, %r3;\n\
+                 mad.lo.u32 %r28, %r9, %r4, %r28;\n\
+                 mad.wide.u32 %rd5, %r28, 4, %rd0;\n\
+                 mul.lo.u32 %r29, %r11, %r6;\n\
+                 mad.lo.u32 %r29, %r8, %r5, %r29;\n\
+                 mad.wide.u32 %rd6, %r29, 4, %rd1;\n",
+        );
+
+        // Zero all 16 accumulators %f2..%f17
+        for idx in 2..18u32 {
+            let _ = writeln!(s, "    mov.f32 %f{idx}, 0.0;");
+        }
+
+        // K-tile outer loop
+        s.push_str(
+            "    mov.u32 %r15, 0;\n\
+             L_RB_TILE:\n\
+                 setp.ge.u32 %p2, %r15, %r2;\n\
+                 @%p2 bra L_RB_DONE;\n\
+                 add.u32 %r28, %r15, 16;\n\
+                 setp.le.u32 %p0, %r28, %r2;\n\
+                 selp.u32 %r29, 1, 0, %p0;\n\
+                 and.b32 %r30, %r14, %r29;\n\
+                 setp.ne.u32 %p3, %r30, 0;\n\
+                 @!%p3 bra L_RB_NOT_FAST;\n\
+                 add.u64 %rd9, %rd5, %rd7;\n\
+                 add.u64 %rd10, %rd9, %rd7;\n\
+                 add.u64 %rd11, %rd10, %rd7;\n\
+                 ld.global.f32 %f18, [%rd5];\n\
+                 ld.global.f32 %f19, [%rd9];\n\
+                 ld.global.f32 %f20, [%rd10];\n\
+                 ld.global.f32 %f21, [%rd11];\n\
+                 add.u64 %rd9, %rd6, %rd8;\n\
+                 add.u64 %rd10, %rd9, %rd8;\n\
+                 add.u64 %rd11, %rd10, %rd8;\n\
+                 ld.global.f32 %f22, [%rd6];\n\
+                 ld.global.f32 %f23, [%rd9];\n\
+                 ld.global.f32 %f24, [%rd10];\n\
+                 ld.global.f32 %f25, [%rd11];\n\
+             L_RB_NOT_FAST:\n\
+                 @%p3 bra L_RB_LOADS_DONE;\n\
+                 add.u32 %r28, %r15, %r9;\n\
+                 setp.lt.u32 %p4, %r28, %r2;\n\
+                 mul.lo.u32 %r30, %r28, %r4;\n",
+        );
+
+        for step in 0..4u32 {
+            let off = step * 16;
+            let _ = writeln!(
+                s,
+                "    mov.f32 %f{freg}, 0.0;\n\
+                     add.u32 %r28, %r10, {off};\n\
+                     setp.lt.u32 %p0, %r28, %r0;\n\
+                     @!%p0 bra L_RB_SKIPA_{step};\n\
+                     @!%p4 bra L_RB_SKIPA_{step};\n\
+                     mad.lo.u32 %r31, %r28, %r3, %r30;\n\
+                     mad.wide.u32 %rd13, %r31, 4, %rd0;\n\
+                     ld.global.f32 %f{freg}, [%rd13];\n\
+                 L_RB_SKIPA_{step}:",
+                freg = 18 + step
+            );
+        }
+        s.push_str(
+            "    add.u32 %r29, %r15, %r8;\n\
+                 setp.lt.u32 %p4, %r29, %r2;\n\
+                 mul.lo.u32 %r30, %r29, %r5;\n",
+        );
+        for step in 0..4u32 {
+            let off = step * 16;
+            let _ = writeln!(
+                s,
+                "    mov.f32 %f{freg}, 0.0;\n\
+                     add.u32 %r28, %r11, {off};\n\
+                     setp.lt.u32 %p0, %r28, %r1;\n\
+                     @!%p0 bra L_RB_SKIPB_{step};\n\
+                     @!%p4 bra L_RB_SKIPB_{step};\n\
+                     mad.lo.u32 %r31, %r28, %r6, %r30;\n\
+                     mad.wide.u32 %rd13, %r31, 4, %rd1;\n\
+                     ld.global.f32 %f{freg}, [%rd13];\n\
+                 L_RB_SKIPB_{step}:",
+                freg = 22 + step
+            );
+        }
+        s.push_str("L_RB_LOADS_DONE:\n");
+
+        for step in 0..4u32 {
+            let off_bytes = step * 16 * 4;
+            let _ = writeln!(
+                s,
+                "    st.shared.f32 [%r24 + {off_bytes}], %f{};\n\
+                     st.shared.f32 [%r25 + {off_bytes}], %f{};",
+                18 + step,
+                22 + step
+            );
+        }
+        s.push_str("    bar.sync 0;\n");
+
+        // Fully unrolled K_TILE=16 outer-product FMA accumulation (256 FMAs per K-tile)
+        for p in 0..16u32 {
+            for r in 0..4u32 {
+                let off = (p * 68 + r * 16) * 4;
+                let _ = writeln!(s, "    ld.shared.f32 %f{}, [%r26 + {off}];", 18 + r);
+            }
+            for c in 0..4u32 {
+                let off = (p * 68 + c * 16) * 4;
+                let _ = writeln!(s, "    ld.shared.f32 %f{}, [%r27 + {off}];", 22 + c);
+            }
+            for r in 0..4u32 {
+                for c in 0..4u32 {
+                    let acc = 2 + r * 4 + c;
+                    let _ = writeln!(
+                        s,
+                        "    fma.rn.f32 %f{acc}, %f{}, %f{}, %f{acc};",
+                        18 + r,
+                        22 + c
+                    );
+                }
+            }
+        }
+
+        s.push_str(
+            "    bar.sync 0;\n\
+                 add.u64 %rd5, %rd5, %rd3;\n\
+                 add.u64 %rd6, %rd6, %rd4;\n\
+                 add.u32 %r15, %r15, 16;\n\
+                 bra L_RB_TILE;\n\
+             L_RB_DONE:\n\
+                 setp.ne.f32 %p1, %f1, 0.0;\n",
+        );
+
+        // Epilogue: C[row, col] = alpha * acc + beta * C[row, col] with beta==0 NaN guard
+        for c in 0..4u32 {
+            let col_off = c * 16;
+            let _ = writeln!(
+                s,
+                "    add.u32 %r29, %r11, {col_off};\n\
+                     setp.lt.u32 %p0, %r29, %r1;\n\
+                     @!%p0 bra L_RB_SKIP_COL_{c};\n\
+                     mul.lo.u32 %r30, %r29, %r7;",
+            );
+            for r in 0..4u32 {
+                let row_off = r * 16;
+                let acc = 2 + r * 4 + c;
+                let _ = writeln!(
+                    s,
+                    "    add.u32 %r28, %r10, {row_off};\n\
+                         setp.lt.u32 %p4, %r28, %r0;\n\
+                         @!%p4 bra L_RB_SKIP_C_{r}_{c};\n\
+                         add.u32 %r31, %r28, %r30;\n\
+                         mad.wide.u32 %rd13, %r31, 4, %rd2;\n\
+                         mov.f32 %f26, 0.0;\n\
+                         @%p1 ld.global.f32 %f26, [%rd13];\n\
+                         mul.f32 %f27, %f1, %f26;\n\
+                         fma.rn.f32 %f27, %f0, %f{acc}, %f27;\n\
+                         st.global.f32 [%rd13], %f27;\n\
+                     L_RB_SKIP_C_{r}_{c}:",
+                );
+            }
+            let _ = writeln!(s, "L_RB_SKIP_COL_{c}:");
+        }
+
+        s.push_str("    ret;\n}\n");
+        CString::new(s).expect("valid regblock PTX without interior NUL")
+    })
+}
+
 pub(crate) const CUBLAS_KERNELS_PTX: &[u8] = concat!(
     ".version 7.0\n",
     ".target sm_61\n",
@@ -600,6 +857,88 @@ pub(crate) const CUBLAS_KERNELS_PTX: &[u8] = concat!(
     "    cvt.rn.f16.f32 %h3, %f7;\n",
     "    st.global.f16 [%rd6], %h3;\n",
     "L_H16_EXIT:\n",
+    "    ret;\n",
+    "}\n\n",
+    // 10. Generalized Column-Major Triangular Solver (STRSM):
+    //     Solves op_eff(A) * X = alpha * B across `rhs_vecs` independent vectors.
+    //     Handles Left/Right, Lower/Upper, NoTrans/Trans, Unit/NonUnit via stride & direction params.
+    ".visible .entry amdrive_strsm(\n",
+    "    .param .u64 param_a,\n",
+    "    .param .u64 param_b,\n",
+    "    .param .u32 param_solve_len,\n",
+    "    .param .u32 param_rhs_vecs,\n",
+    "    .param .u32 param_a_s_i,\n",
+    "    .param .u32 param_a_s_j,\n",
+    "    .param .u32 param_b_s_i,\n",
+    "    .param .u32 param_b_s_vec,\n",
+    "    .param .u32 param_backward,\n",
+    "    .param .u32 param_unit_diag,\n",
+    "    .param .f32 param_alpha\n",
+    ") {\n",
+    "    .reg .pred %p<7>;\n",
+    "    .reg .u32 %r<28>;\n",
+    "    .reg .f32 %f<8>;\n",
+    "    .reg .u64 %rd<10>;\n",
+    "    ld.param.u64 %rd1, [param_a];\n",
+    "    ld.param.u64 %rd2, [param_b];\n",
+    "    ld.param.u32 %r1, [param_solve_len];\n",
+    "    ld.param.u32 %r2, [param_rhs_vecs];\n",
+    "    ld.param.u32 %r3, [param_a_s_i];\n",
+    "    ld.param.u32 %r4, [param_a_s_j];\n",
+    "    ld.param.u32 %r5, [param_b_s_i];\n",
+    "    ld.param.u32 %r6, [param_b_s_vec];\n",
+    "    ld.param.u32 %r7, [param_backward];\n",
+    "    ld.param.u32 %r8, [param_unit_diag];\n",
+    "    ld.param.f32 %f1, [param_alpha];\n",
+    "    mov.u32 %r9, %ctaid.x;\n",
+    "    mov.u32 %r10, %ntid.x;\n",
+    "    mov.u32 %r11, %tid.x;\n",
+    "    mad.lo.u32 %r12, %r9, %r10, %r11;\n", // %r12 = v (rhs vector index)
+    "    setp.ge.u32 %p1, %r12, %r2;\n",
+    "    @%p1 bra L_STRSM_EXIT;\n",
+    "    mul.lo.u32 %r13, %r12, %r6;\n", // %r13 = b_vec_base = v * b_s_vec
+    "    setp.ne.u32 %p2, %r7, 0;\n",    // %p2 = backward
+    "    setp.ne.u32 %p3, %r8, 0;\n",    // %p3 = unit_diag
+    "    sub.u32 %r14, %r1, 1;\n",       // %r14 = solve_len - 1
+    "    mov.u32 %r15, 0;\n",            // %r15 = step
+    "L_STRSM_OUTER:\n",
+    "    setp.ge.u32 %p4, %r15, %r1;\n",
+    "    @%p4 bra L_STRSM_OUTER_END;\n",
+    "    sub.u32 %r16, %r14, %r15;\n",
+    "    selp.u32 %r17, %r16, %r15, %p2;\n", // %r17 = i
+    "    mad.lo.u32 %r18, %r17, %r5, %r13;\n",
+    "    mad.wide.u32 %rd3, %r18, 4, %rd2;\n",
+    "    ld.global.f32 %f2, [%rd3];\n",
+    "    mul.f32 %f3, %f1, %f2;\n",      // %f3 = acc = alpha * B[i, v]
+    "    mul.lo.u32 %r19, %r17, %r3;\n", // %r19 = i * a_s_i
+    "    mov.u32 %r20, 0;\n",            // %r20 = s
+    "L_STRSM_INNER:\n",
+    "    setp.ge.u32 %p5, %r20, %r15;\n",
+    "    @%p5 bra L_STRSM_INNER_END;\n",
+    "    sub.u32 %r21, %r14, %r20;\n",
+    "    selp.u32 %r22, %r21, %r20, %p2;\n", // %r22 = k
+    "    mad.lo.u32 %r23, %r22, %r4, %r19;\n",
+    "    mad.wide.u32 %rd4, %r23, 4, %rd1;\n",
+    "    ld.global.f32 %f4, [%rd4];\n", // op_eff(A)[i, k]
+    "    mad.lo.u32 %r24, %r22, %r5, %r13;\n",
+    "    mad.wide.u32 %rd5, %r24, 4, %rd2;\n",
+    "    ld.global.f32 %f5, [%rd5];\n", // X[k, v]
+    "    mul.f32 %f6, %f4, %f5;\n",
+    "    sub.f32 %f3, %f3, %f6;\n",
+    "    add.u32 %r20, %r20, 1;\n",
+    "    bra L_STRSM_INNER;\n",
+    "L_STRSM_INNER_END:\n",
+    "    @%p3 bra L_STRSM_SKIP_DIAG;\n",
+    "    mad.lo.u32 %r25, %r17, %r4, %r19;\n",
+    "    mad.wide.u32 %rd6, %r25, 4, %rd1;\n",
+    "    ld.global.f32 %f7, [%rd6];\n", // op_eff(A)[i, i]
+    "    div.rn.f32 %f3, %f3, %f7;\n",
+    "L_STRSM_SKIP_DIAG:\n",
+    "    st.global.f32 [%rd3], %f3;\n",
+    "    add.u32 %r15, %r15, 1;\n",
+    "    bra L_STRSM_OUTER;\n",
+    "L_STRSM_OUTER_END:\n",
+    "L_STRSM_EXIT:\n",
     "    ret;\n",
     "}\n\0"
 )
