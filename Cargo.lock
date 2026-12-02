@@ -12,6 +12,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "amdrive-codeobject"
+version = "0.1.0"
+dependencies = [
+ "amdrive-core",
+ "amdrive-ptx",
+]
+
+[[package]]
 name = "amdrive-core"
 version = "0.1.0"
 
@@ -31,6 +39,7 @@ dependencies = [
 name = "amdrive-llvm"
 version = "0.1.0"
 dependencies = [
+ "amdrive-codeobject",
  "amdrive-core",
  "amdrive-ptx",
 ]

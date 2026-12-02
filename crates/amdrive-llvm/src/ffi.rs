@@ -1,6 +1,9 @@
 //! Isolated dynamic FFI bindings to the system `libLLVM.so.21.1` AMDGPU C API.
 //!
-//! Every `unsafe` block documents exact pointer validity and ownership invariants.
+//! Runs the LLVM 21 New Pass Manager (`default<O2>`) before emitting `gfx803`
+//! GCN assembly / ELF64 code objects so PTX virtual register `alloca addrspace(5)`
+//! slots are promoted into hardware SGPRs/VGPRs (zero scratch spills for register-fit
+//! kernels). Every `unsafe` block documents exact pointer validity and ownership.
 
 use crate::LlvmError;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -52,6 +55,12 @@ type EmitToMemBufFn = unsafe extern "C" fn(
     *mut *mut c_void,
 ) -> c_int;
 type DisposeMessageFn = unsafe extern "C" fn(*mut c_char);
+type CreatePassBuilderOptsFn = unsafe extern "C" fn() -> *mut c_void;
+type DisposePassBuilderOptsFn = unsafe extern "C" fn(*mut c_void);
+type RunPassesFn =
+    unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_void, *mut c_void) -> *mut c_void;
+type GetErrorMessageFn = unsafe extern "C" fn(*mut c_void) -> *mut c_char;
+type DisposeErrorMessageFn = unsafe extern "C" fn(*mut c_char);
 
 struct LlvmApi {
     _handle: *mut c_void,
@@ -68,6 +77,11 @@ struct LlvmApi {
     dispose_target_machine: DisposeTargetMachineFn,
     emit_to_mem_buf: EmitToMemBufFn,
     dispose_message: DisposeMessageFn,
+    create_pass_builder_opts: CreatePassBuilderOptsFn,
+    dispose_pass_builder_opts: DisposePassBuilderOptsFn,
+    run_passes: RunPassesFn,
+    get_error_message: GetErrorMessageFn,
+    dispose_error_message: DisposeErrorMessageFn,
 }
 
 // SAFETY: Access to `LlvmApi` is strictly serialized behind `LLVM_LOCK` (Mutex).
@@ -147,6 +161,11 @@ fn init_llvm() -> Result<&'static LlvmApi, LlvmError> {
             dispose_target_machine: load_symbol(handle, "LLVMDisposeTargetMachine")?,
             emit_to_mem_buf: load_symbol(handle, "LLVMTargetMachineEmitToMemoryBuffer")?,
             dispose_message: load_symbol(handle, "LLVMDisposeMessage")?,
+            create_pass_builder_opts: load_symbol(handle, "LLVMCreatePassBuilderOptions")?,
+            dispose_pass_builder_opts: load_symbol(handle, "LLVMDisposePassBuilderOptions")?,
+            run_passes: load_symbol(handle, "LLVMRunPasses")?,
+            get_error_message: load_symbol(handle, "LLVMGetErrorMessage")?,
+            dispose_error_message: load_symbol(handle, "LLVMDisposeErrorMessage")?,
         })
     });
 
@@ -177,6 +196,8 @@ pub(crate) fn emit_gfx803(ir: &str, codegen_type: c_int) -> Result<Vec<u8>, Llvm
         .map_err(|e| LlvmError::TargetLookupFailed(e.to_string()))?;
     let cpu = CString::new("gfx803").map_err(|e| LlvmError::TargetLookupFailed(e.to_string()))?;
     let features = CString::new("").map_err(|e| LlvmError::TargetLookupFailed(e.to_string()))?;
+    let passes =
+        CString::new("default<O2>").map_err(|e| LlvmError::CodegenFailed(e.to_string()))?;
     let buf_name =
         CString::new("amdrive_module.ll").map_err(|e| LlvmError::IrParseFailed(e.to_string()))?;
 
@@ -234,6 +255,31 @@ pub(crate) fn emit_gfx803(ir: &str, codegen_type: c_int) -> Result<Vec<u8>, Llvm
                 return Err(LlvmError::CodegenFailed(
                     "LLVMCreateTargetMachine returned NULL".to_string(),
                 ));
+            }
+
+            // Run LLVM 21 New Pass Manager (`default<O2>`) to promote alloca registers (SROA/mem2reg)
+            // and optimize before AMDGPU gfx803 instruction selection.
+            // SAFETY: `opts`, `module`, `passes`, `tm` are valid; `opts` is disposed immediately after.
+            let pass_err = unsafe {
+                let opts = (api.create_pass_builder_opts)();
+                let err = (api.run_passes)(module, passes.as_ptr(), tm, opts);
+                (api.dispose_pass_builder_opts)(opts);
+                err
+            };
+            if !pass_err.is_null() {
+                // SAFETY: `LLVMGetErrorMessage` consumes `pass_err` and returns an owned C string.
+                let msg = unsafe {
+                    let c = (api.get_error_message)(pass_err);
+                    if c.is_null() {
+                        "LLVMRunPasses failed".to_string()
+                    } else {
+                        let s = CStr::from_ptr(c).to_string_lossy().into_owned();
+                        (api.dispose_error_message)(c);
+                        s
+                    }
+                };
+                unsafe { (api.dispose_target_machine)(tm) };
+                return Err(LlvmError::CodegenFailed(msg));
             }
 
             let mut out_buf: *mut c_void = ptr::null_mut();

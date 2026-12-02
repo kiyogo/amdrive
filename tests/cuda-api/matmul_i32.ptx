@@ -1,0 +1,79 @@
+// Real CUDA PTX 7.0 kernel: 2D Integer Matrix Multiplication C = A * B (N x N, i32)
+.version 7.0
+.target sm_61
+.address_size 64
+
+.visible .entry matmul_i32(
+    .param .u64 param_a,
+    .param .u64 param_b,
+    .param .u64 param_c,
+    .param .u32 param_n
+)
+{
+    .reg .pred %p<4>;
+    .reg .u32 %r<16>;
+    .reg .u64 %rd<12>;
+
+    ld.param.u64 %rd1, [param_a];
+    ld.param.u64 %rd2, [param_b];
+    ld.param.u64 %rd3, [param_c];
+    ld.param.u32 %r1, [param_n];
+
+    // col = blockIdx.x * blockDim.x + threadIdx.x
+    mov.u32 %r2, %ctaid.x;
+    mov.u32 %r3, %ntid.x;
+    mov.u32 %r4, %tid.x;
+    mad.lo.s32 %r5, %r2, %r3, %r4;
+
+    // row = blockIdx.y * blockDim.y + threadIdx.y
+    mov.u32 %r6, %ctaid.y;
+    mov.u32 %r7, %ntid.y;
+    mov.u32 %r8, %tid.y;
+    mad.lo.s32 %r9, %r6, %r7, %r8;
+
+    setp.ge.u32 %p1, %r5, %r1;
+    @%p1 bra L_EXIT;
+    setp.ge.u32 %p2, %r9, %r1;
+    @%p2 bra L_EXIT;
+
+    cvta.to.global.u64 %rd4, %rd1;
+    cvta.to.global.u64 %rd5, %rd2;
+    cvta.to.global.u64 %rd6, %rd3;
+
+    // acc = 0, k = 0
+    mov.u32 %r10, 0;
+    mov.u32 %r11, 0;
+
+L_LOOP:
+    setp.ge.u32 %p3, %r11, %r1;
+    @%p3 bra L_STORE;
+
+    // idx_a = row * n + k
+    mad.lo.s32 %r12, %r9, %r1, %r11;
+    mul.wide.u32 %rd7, %r12, 4;
+    add.s64 %rd8, %rd4, %rd7;
+    ld.global.u32 %r13, [%rd8];
+
+    // idx_b = k * n + col
+    mad.lo.s32 %r14, %r11, %r1, %r5;
+    mul.wide.u32 %rd9, %r14, 4;
+    add.s64 %rd10, %rd5, %rd9;
+    ld.global.u32 %r15, [%rd10];
+
+    // acc += a * b
+    mad.lo.s32 %r10, %r13, %r15, %r10;
+
+    // k += 1
+    add.u32 %r11, %r11, 1;
+    bra L_LOOP;
+
+L_STORE:
+    // idx_c = row * n + col
+    mad.lo.s32 %r12, %r9, %r1, %r5;
+    mul.wide.u32 %rd7, %r12, 4;
+    add.s64 %rd11, %rd6, %rd7;
+    st.global.u32 [%rd11], %r10;
+
+L_EXIT:
+    ret;
+}

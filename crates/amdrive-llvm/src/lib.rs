@@ -2,14 +2,14 @@
 //! AMDGPU ELF64 code object verifier.
 //!
 //! Dynamically binds to the host system's `libLLVM.so.21.1` (verified on Ubuntu
-//! 26.04 with AMDGPU target, MC, AsmPrinter, and AsmParser built in) so `amdrive`
-//! can compile PTX -> LLVM IR -> native Polaris (`gfx803`) GCN assembly and
-//! ELF64 code objects without requiring standalone `llc`/`clang` CLI tools.
+//! 26.04 with AMDGPU target, MC, AsmPrinter, AsmParser, and New Pass Manager).
 
 pub mod elf;
 mod ffi;
 
-use amdrive_ptx::compile_ptx_to_llvm_ir;
+use amdrive_codeobject::{LoadedCodeObject, parse_gfx803_code_object};
+use amdrive_ptx::{PtxType, compile_ptx_to_llvm_ir};
+use std::collections::BTreeMap;
 use std::fmt;
 
 pub use elf::{
@@ -45,7 +45,7 @@ impl fmt::Display for LlvmError {
 impl std::error::Error for LlvmError {}
 
 /// Compiles LLVM IR text for `amdgcn-amd-amdhsa` into real AMD Polaris (`gfx803`)
-/// GCN 4.0 assembly text using `libLLVM.so.21.1`.
+/// GCN 4.0 assembly text using `libLLVM.so.21.1` (`default<O2>`).
 pub fn compile_llvm_ir_to_gfx803_asm(ir: &str) -> Result<String, LlvmError> {
     let bytes = ffi::emit_gfx803(ir, ffi::LLVM_ASSEMBLY_FILE)?;
     String::from_utf8(bytes)
@@ -60,15 +60,17 @@ pub fn compile_llvm_ir_to_gfx803_object(ir: &str) -> Result<(Vec<u8>, AmdgpuElfI
     Ok((bytes, info))
 }
 
-/// Full end-to-end compilation: PTX source -> LLVM IR -> verified AMD `gfx803`
-/// ELF64 code object + GCN assembly.
+/// Full end-to-end compilation: PTX source -> LLVM IR -> `-O2` -> verified AMD `gfx803`
+/// ELF64 code object + parsed kernel descriptors + parameter layouts + GCN assembly.
 #[derive(Clone, Debug)]
 pub struct CompiledGfx803Module {
     pub kernel_names: Vec<String>,
+    pub kernel_params: BTreeMap<String, Vec<(String, PtxType)>>,
     pub llvm_ir: String,
     pub gcn_asm: String,
     pub elf_object: Vec<u8>,
     pub elf_info: AmdgpuElfInfo,
+    pub code_object: LoadedCodeObject,
 }
 
 pub fn compile_ptx_to_gfx803(ptx_source: &str) -> Result<CompiledGfx803Module, LlvmError> {
@@ -76,19 +78,33 @@ pub fn compile_ptx_to_gfx803(ptx_source: &str) -> Result<CompiledGfx803Module, L
         compile_ptx_to_llvm_ir(ptx_source).map_err(|e| LlvmError::Ptx(e.to_string()))?;
     let gcn_asm = compile_llvm_ir_to_gfx803_asm(&llvm_ir)?;
     let (elf_object, elf_info) = compile_llvm_ir_to_gfx803_object(&llvm_ir)?;
-    let kernel_names = module.kernels.into_iter().map(|k| k.name).collect();
+    let code_object =
+        parse_gfx803_code_object(&elf_object).map_err(|e| LlvmError::InvalidElf(e.to_string()))?;
+
+    let mut kernel_names = Vec::with_capacity(module.kernels.len());
+    let mut kernel_params = BTreeMap::new();
+    for k in module.kernels {
+        let params = k.params.into_iter().map(|p| (p.name, p.ty)).collect();
+        kernel_params.insert(k.name.clone(), params);
+        kernel_names.push(k.name);
+    }
+
     Ok(CompiledGfx803Module {
         kernel_names,
+        kernel_params,
         llvm_ir,
         gcn_asm,
         elf_object,
         elf_info,
+        code_object,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use amdrive_codeobject::UserSgprInputs;
+    use amdrive_core::GpuVa;
 
     const VECTOR_ADD_I32_PTX: &str = r#"
 .version 7.0
@@ -182,27 +198,49 @@ L_EXIT:
 "#;
 
     #[test]
-    fn compiles_vector_add_i32_ptx_to_real_gfx803_isa_and_elf() {
+    fn compiles_vector_add_i32_ptx_to_zero_scratch_gfx803_code_object() {
         let compiled = compile_ptx_to_gfx803(VECTOR_ADD_I32_PTX).expect("gfx803 codegen");
         assert_eq!(compiled.kernel_names, vec!["vector_add_i32"]);
         assert_eq!(compiled.elf_info.e_machine, EM_AMDGPU);
         assert_eq!(compiled.elf_info.os_abi, ELFOSABI_AMDGPU_HSA);
         assert_eq!(compiled.elf_info.mach_flag, EF_AMDGPU_MACH_AMDGCN_GFX803);
-        assert!(compiled.elf_object.len() > 256);
-        assert!(compiled.gcn_asm.contains("vector_add_i32"));
-        assert!(compiled.gcn_asm.contains("gfx803"));
         assert!(compiled.gcn_asm.contains("s_endpgm"));
         assert!(compiled.gcn_asm.contains("flat_load_dword"));
         assert!(compiled.gcn_asm.contains("flat_store_dword"));
         assert!(compiled.gcn_asm.contains("v_add_u32"));
+
+        let loaded = compiled
+            .code_object
+            .kernels
+            .get("vector_add_i32")
+            .expect("parsed kernel");
+        assert!(loaded.code_size > 0);
+        // -O2 SROA/mem2reg must promote all PTX virtual registers so zero scratch is required!
+        assert_eq!(loaded.descriptor.private_segment_fixed_size, 0);
+        assert_eq!(loaded.descriptor.compute_pgm_rsrc2 & 1, 0); // SCRATCH_EN == 0
+        let sgprs = loaded.descriptor.pack_user_sgprs(UserSgprInputs {
+            dispatch_ptr: GpuVa::new(0x1_0000_2000),
+            queue_ptr: GpuVa::NULL,
+            kernarg_ptr: GpuVa::new(0x1_0000_3000),
+            dispatch_id: 1,
+        });
+        assert_eq!(
+            sgprs.len() as u32,
+            loaded.descriptor.declared_user_sgpr_count()
+        );
     }
 
     #[test]
-    fn compiles_vector_add_f32_ptx_to_real_gfx803_isa_and_elf() {
+    fn compiles_vector_add_f32_ptx_to_zero_scratch_gfx803_code_object() {
         let compiled = compile_ptx_to_gfx803(VECTOR_ADD_F32_PTX).expect("gfx803 f32 codegen");
         assert_eq!(compiled.kernel_names, vec!["vector_add_f32"]);
-        assert_eq!(compiled.elf_info.mach_flag, EF_AMDGPU_MACH_AMDGCN_GFX803);
         assert!(compiled.gcn_asm.contains("v_add_f32"));
-        assert!(compiled.gcn_asm.contains("s_endpgm"));
+        let loaded = compiled
+            .code_object
+            .kernels
+            .get("vector_add_f32")
+            .expect("parsed f32 kernel");
+        assert_eq!(loaded.descriptor.private_segment_fixed_size, 0);
+        assert_eq!(loaded.descriptor.compute_pgm_rsrc2 & 1, 0);
     }
 }

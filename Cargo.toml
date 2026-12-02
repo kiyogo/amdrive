@@ -6,6 +6,7 @@ members = [
     "crates/amdrive-memory",
     "crates/amdrive-validation",
     "crates/amdrive-ptx",
+    "crates/amdrive-codeobject",
     "crates/amdrive-llvm",
     "crates/amdrive-cuda",
     "crates/amdrive-cli",

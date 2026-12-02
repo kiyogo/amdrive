@@ -8,6 +8,7 @@ rust-version.workspace = true
 description = "In-process LLVM AMDGPU (gfx803) code generator and ELF64 code object verifier"
 
 [dependencies]
+amdrive-codeobject = { path = "../amdrive-codeobject" }
 amdrive-core = { path = "../amdrive-core" }
 amdrive-ptx = { path = "../amdrive-ptx" }
 

@@ -1,0 +1,15 @@
+[package]
+name = "amdrive-codeobject"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Zero-unsafe AMDGPU gfx803 ELF64 code object, AMDHSA kernel descriptor, and kernarg ABI loader"
+
+[dependencies]
+amdrive-core = { path = "../amdrive-core" }
+amdrive-ptx = { path = "../amdrive-ptx" }
+
+[lints]
+workspace = true
