@@ -1,0 +1,113 @@
+{
+  "collected_at": "2026-12-02T23:40:00+07:00",
+  "host": {
+    "os": "Ubuntu 26.04.1 LTS (Resolute Raccoon)",
+    "kernel_release": "7.0.0-44-generic",
+    "kernel_version": "#44-Ubuntu SMP PREEMPT_DYNAMIC Fri Nov 6 02:38:04 UTC 2026",
+    "arch": "x86_64",
+    "cpu_model": "Intel(R) Xeon(R) CPU E5-2676 v3 @ 2.40GHz",
+    "cpu_vendor": "GenuineIntel",
+    "cpu_threads": 24,
+    "kernel_headers_path": "/usr/src/linux-headers-7.0.0-44-generic",
+    "kernel_config": {
+      "CONFIG_RUST": "y",
+      "CONFIG_DRM_AMDGPU": "m"
+    }
+  },
+  "gpu": {
+    "present": true,
+    "pci_slot": "0000:03:00.0",
+    "pci_vendor_id": "0x1002",
+    "pci_device_id": "0x6fdf",
+    "pci_revision": "0xe7",
+    "pci_subsystem_vendor": "0x1da2",
+    "pci_subsystem_device": "0xe353",
+    "lspci_label": "Advanced Micro Devices, Inc. [AMD/ATI] Polaris 20 XL [Radeon RX 580 2048SP] [1002:6fdf] (rev e7)",
+    "radv_device_name": "AMD Radeon RX 590 GME (RADV POLARIS10)",
+    "architecture": "Polaris / GCN 4.0",
+    "isa_target": "gfx803",
+    "amdgpu_family_id": 130,
+    "chip_rev": 1,
+    "external_rev": 81,
+    "vbios_version": "113-4E353GU-S80",
+    "compute_units": 36,
+    "shader_engines": 4,
+    "shader_arrays_per_engine": 1,
+    "cu_per_simd_array": 9,
+    "simd_per_cu": 4,
+    "simd_count": 144,
+    "stream_processors": 2304,
+    "wavefront_size": 64,
+    "max_waves_per_simd": 10,
+    "lds_size_kb": 64,
+    "max_engine_clock_mhz": 1380,
+    "max_memory_clock_mhz": 2000,
+    "memory_bus_width_bits": 256,
+    "vram_total_bytes": 8589934592,
+    "vis_vram_total_bytes": 268435456,
+    "gtt_total_bytes": 16233451520,
+    "num_sdma_engines": 2,
+    "num_sdma_queues_per_engine": 2,
+    "num_cp_queues": 24,
+    "mec_fw_version": 730,
+    "sdma_fw_version": 58,
+    "active_kernel_driver": "amdgpu",
+    "drm_version": "amdgpu 3.64.0",
+    "kfd_version": "1.22",
+    "primary_display_in_use": true,
+    "device_nodes": {
+      "card1": { "exists": true, "readable": true, "writable": true },
+      "renderD128": { "exists": true, "readable": true, "writable": true },
+      "kfd": { "exists": true, "readable": true, "writable": true }
+    }
+  },
+  "toolchains": {
+    "rustc": "1.100.0 (0ef1bc386 2026-11-09)",
+    "rustc_llvm": "23.1.5",
+    "cargo": "1.100.0 (3acc79c0c 2026-11-05)",
+    "rustup": "1.29.3 (edbc831ce 2026-11-02)",
+    "gcc": "15.2.0",
+    "g++": "15.2.0",
+    "make": "4.4.1",
+    "cmake": "4.4.5",
+    "ninja": "1.13.2",
+    "node": "v24.22.3",
+    "npm": "11.17.0",
+    "python3": "3.14.4",
+    "qemu_system_x86_64": "10.2.1",
+    "binutils_objdump": "2.46",
+    "binutils_readelf": "2.46",
+    "gdb": "17.1"
+  },
+  "llvm": {
+    "clang_cli": false,
+    "llc_cli": false,
+    "llvm_config_cli": false,
+    "shared_library": "/usr/lib/x86_64-linux-gnu/libLLVM.so.21.1",
+    "amdgpu_target_in_libllvm": true,
+    "amdgpu_disassembler_in_libllvm": true
+  },
+  "gpu_runtimes": {
+    "opencl_loader": "/usr/lib/x86_64-linux-gnu/libOpenCL.so.1",
+    "opencl_platforms_found": 0,
+    "opencl_status": "MISSING_ICD (CL_PLATFORM_NOT_FOUND_KHR = -1001)",
+    "vulkan_loader": "/usr/lib/x86_64-linux-gnu/libvulkan.so.1",
+    "vulkan_icd": "/usr/share/vulkan/icd.d/radeon_icd.json",
+    "vulkan_status": "AVAILABLE (Mesa RADV POLARIS10, Vulkan 1.4.335)",
+    "rocm_hip": "NOT_INSTALLED",
+    "libdrm_amdgpu": "/usr/lib/x86_64-linux-gnu/libdrm_amdgpu.so.1",
+    "drm_headers": "/usr/include/drm/amdgpu_drm.h",
+    "kfd_headers": "/usr/include/linux/kfd_ioctl.h"
+  },
+  "reverse_engineering": {
+    "rea_cli": "/home/ngson/.local/bin/rea",
+    "rea_version": "6.9.0",
+    "ghidra_installed": false,
+    "ghidra_status": "NOT_CONFIGURED (GHIDRA_INSTALL_DIR not set)",
+    "unicorn_python": false
+  },
+  "safety_constraints": {
+    "kernel_driver_swap_allowed_on_host": false,
+    "reason": "GPU 0000:03:00.0 is actively driving the host display via amdgpu (refcount 145). Unloading/replacing amdgpu on this host is BLOCKED without a dedicated isolated test machine/VM."
+  }
+}
