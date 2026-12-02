@@ -127,6 +127,25 @@ pub const AMDRIVE_REPORTED_CUDA_DRIVER_VERSION: c_int = 11000;
 pub const CU_STREAM_DEFAULT: c_uint = 0x0;
 pub const CU_STREAM_NON_BLOCKING: c_uint = 0x1;
 
+/// `CUfunction_attribute` numeric values (verified against `vosen/ZLUDA@eb89ae3b` & `cuda.h`).
+pub const CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK: c_int = 0;
+pub const CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES: c_int = 1;
+pub const CU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES: c_int = 2;
+pub const CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES: c_int = 3;
+pub const CU_FUNC_ATTRIBUTE_NUM_REGS: c_int = 4;
+pub const CU_FUNC_ATTRIBUTE_PTX_VERSION: c_int = 5;
+pub const CU_FUNC_ATTRIBUTE_BINARY_VERSION: c_int = 6;
+
+/// `cuMemHostAlloc` flags (CUDA Driver API ABI).
+pub const CU_MEMHOSTALLOC_PORTABLE: c_uint = 0x01;
+pub const CU_MEMHOSTALLOC_DEVICEMAP: c_uint = 0x02;
+pub const CU_MEMHOSTALLOC_WRITECOMBINED: c_uint = 0x04;
+
+/// `cuGetProcAddress_v2` status codes (CUDA 12.0+ ABI).
+pub const CU_GET_PROC_ADDRESS_SUCCESS: c_int = 0;
+pub const CU_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND: c_int = 1;
+pub const CU_GET_PROC_ADDRESS_VERSION_NOT_SUFFICIENT: c_int = 2;
+
 #[cfg(test)]
 mod tests {
     use super::*;

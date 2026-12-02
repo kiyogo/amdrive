@@ -15,10 +15,12 @@ pub(crate) use amdrive_cuda::{
     cuCtxGetCurrent, cuCtxSetCurrent, cuCtxSynchronize, cuDeviceGet, cuDeviceGetAttribute,
     cuDeviceGetCount, cuDeviceGetName, cuDeviceGetUuid, cuDevicePrimaryCtxRelease_v2,
     cuDevicePrimaryCtxRetain, cuDeviceTotalMem_v2, cuDriverGetVersion, cuEventCreate,
-    cuEventDestroy_v2, cuEventElapsedTime, cuEventRecord, cuEventSynchronize, cuInit,
-    cuLaunchKernel, cuMemAlloc_v2, cuMemFree_v2, cuMemGetInfo_v2, cuMemcpyDtoD_v2, cuMemcpyDtoH_v2,
-    cuMemcpyHtoD_v2, cuMemsetD8_v2, cuModuleGetFunction, cuModuleLoadData, cuModuleUnload,
-    cuStreamCreate, cuStreamDestroy_v2, cuStreamQuery, cuStreamSynchronize,
+    cuEventDestroy_v2, cuEventElapsedTime, cuEventQuery, cuEventRecord, cuEventSynchronize, cuInit,
+    cuLaunchKernel, cuMemAlloc_v2, cuMemFree_v2, cuMemFreeHost, cuMemGetInfo_v2, cuMemHostAlloc,
+    cuMemcpyDtoD_v2, cuMemcpyDtoDAsync_v2, cuMemcpyDtoH_v2, cuMemcpyDtoHAsync_v2, cuMemcpyHtoD_v2,
+    cuMemcpyHtoDAsync_v2, cuMemsetD8_v2, cuMemsetD8Async, cuModuleGetFunction, cuModuleLoadData,
+    cuModuleUnload, cuStreamCreate, cuStreamDestroy_v2, cuStreamQuery, cuStreamSynchronize,
+    cuStreamWaitEvent,
 };
 
 #[cfg(not(feature = "static-driver"))]
@@ -107,6 +109,12 @@ mod dynamic {
         pub safe fn cuCtxSynchronize() -> CUresult;
         pub unsafe fn cuMemAlloc_v2(dptr: *mut CUdeviceptr, bytesize: usize) -> CUresult;
         pub safe fn cuMemFree_v2(dptr: CUdeviceptr) -> CUresult;
+        pub unsafe fn cuMemHostAlloc(
+            pp: *mut *mut c_void,
+            bytesize: usize,
+            flags: c_uint,
+        ) -> CUresult;
+        pub safe fn cuMemFreeHost(p: *mut c_void) -> CUresult;
         pub unsafe fn cuMemGetInfo_v2(free: *mut usize, total: *mut usize) -> CUresult;
         pub unsafe fn cuMemcpyHtoD_v2(
             dst_device: CUdeviceptr,
@@ -123,7 +131,31 @@ mod dynamic {
             src_device: CUdeviceptr,
             byte_count: usize,
         ) -> CUresult;
+        pub unsafe fn cuMemcpyHtoDAsync_v2(
+            dst_device: CUdeviceptr,
+            src_host: *const c_void,
+            byte_count: usize,
+            hstream: CUstream,
+        ) -> CUresult;
+        pub unsafe fn cuMemcpyDtoHAsync_v2(
+            dst_host: *mut c_void,
+            src_device: CUdeviceptr,
+            byte_count: usize,
+            hstream: CUstream,
+        ) -> CUresult;
+        pub safe fn cuMemcpyDtoDAsync_v2(
+            dst_device: CUdeviceptr,
+            src_device: CUdeviceptr,
+            byte_count: usize,
+            hstream: CUstream,
+        ) -> CUresult;
         pub safe fn cuMemsetD8_v2(dst_device: CUdeviceptr, uc: u8, n: usize) -> CUresult;
+        pub safe fn cuMemsetD8Async(
+            dst_device: CUdeviceptr,
+            uc: u8,
+            n: usize,
+            hstream: CUstream,
+        ) -> CUresult;
         pub unsafe fn cuModuleLoadData(module: *mut CUmodule, image: *const c_void) -> CUresult;
         pub unsafe fn cuModuleGetFunction(
             hfunc: *mut CUfunction,
@@ -148,10 +180,16 @@ mod dynamic {
         pub safe fn cuStreamDestroy_v2(hstream: CUstream) -> CUresult;
         pub safe fn cuStreamSynchronize(hstream: CUstream) -> CUresult;
         pub safe fn cuStreamQuery(hstream: CUstream) -> CUresult;
+        pub safe fn cuStreamWaitEvent(
+            hstream: CUstream,
+            hevent: CUevent,
+            flags: c_uint,
+        ) -> CUresult;
         pub unsafe fn cuEventCreate(phevent: *mut CUevent, flags: c_uint) -> CUresult;
         pub safe fn cuEventDestroy_v2(hevent: CUevent) -> CUresult;
         pub safe fn cuEventRecord(hevent: CUevent, hstream: CUstream) -> CUresult;
         pub safe fn cuEventSynchronize(hevent: CUevent) -> CUresult;
+        pub safe fn cuEventQuery(hevent: CUevent) -> CUresult;
         pub unsafe fn cuEventElapsedTime(
             pmilliseconds: *mut f32,
             hstart: CUevent,

@@ -49,6 +49,7 @@ const VK_QUEUE_COMPUTE_BIT: u32 = 0x2;
 const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: u32 = 0x1;
 const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: u32 = 0x2;
 const VK_MEMORY_PROPERTY_HOST_COHERENT_BIT: u32 = 0x4;
+const VK_MEMORY_PROPERTY_HOST_CACHED_BIT: u32 = 0x8;
 const VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT: u32 = 0x2;
 const VK_BUFFER_USAGE_TRANSFER_SRC_BIT: u32 = 0x1;
 const VK_BUFFER_USAGE_TRANSFER_DST_BIT: u32 = 0x2;
@@ -594,6 +595,10 @@ pub(crate) struct VulkanBuffer {
 unsafe impl Send for VulkanBuffer {}
 
 impl VulkanBuffer {
+    pub(crate) fn mapped_host_ptr(&self) -> *mut c_void {
+        self.mapped_ptr.cast::<c_void>()
+    }
+
     pub(crate) fn write_bytes(&mut self, offset: usize, src: &[u8]) -> Result<(), ()> {
         let end = offset.checked_add(src.len()).ok_or(())?;
         if end > self.requested_len {
@@ -879,6 +884,39 @@ impl DevelopmentVulkanComputeBackend {
     /// Prefers `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` (visible VRAM BAR), falling
     /// back to `HOST_VISIBLE | HOST_COHERENT` (GTT) when visible VRAM is full.
     pub(crate) fn alloc_buffer(&self, requested_len: usize) -> Result<VulkanBuffer, String> {
+        self.alloc_buffer_with_candidates(
+            requested_len,
+            &[
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+                    | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                    | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            ],
+        )
+    }
+
+    /// Allocates a pinned host-visible GTT buffer accessible directly by both CPU and RX 590 GME
+    /// via `bufferDeviceAddress` (backing `cuMemHostAlloc` / `cuMemHostGetDevicePointer_v2`).
+    pub(crate) fn alloc_host_pinned_buffer(
+        &self,
+        requested_len: usize,
+    ) -> Result<VulkanBuffer, String> {
+        self.alloc_buffer_with_candidates(
+            requested_len,
+            &[
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                    | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+                    | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            ],
+        )
+    }
+
+    fn alloc_buffer_with_candidates(
+        &self,
+        requested_len: usize,
+        candidates: &[u32],
+    ) -> Result<VulkanBuffer, String> {
         if requested_len == 0 {
             return Err("zero-length buffer allocation".to_string());
         }
@@ -913,15 +951,9 @@ impl DevelopmentVulkanComputeBackend {
             device_mask: 0,
         };
 
-        let candidates = [
-            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
-                | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-                | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-        ];
         let mut memory: VkDeviceMemory = 0;
         let mut allocated = false;
-        for req_flags in candidates {
+        for &req_flags in candidates {
             if let Some(mt_idx) = self.find_memory_type(req.memory_type_bits, req_flags) {
                 let mai = VkMemoryAllocateInfo {
                     s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,

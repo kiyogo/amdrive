@@ -334,6 +334,44 @@ pub extern "C" fn cudaFree(dev_ptr: *mut c_void) -> cudaError_t {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn cudaHostAlloc(
+    p_host: *mut *mut c_void,
+    size: usize,
+    flags: c_uint,
+) -> cudaError_t {
+    if p_host.is_null() {
+        return record_error(cudaError_t::cudaErrorInvalidValue);
+    }
+    if size == 0 {
+        // SAFETY: `p_host` was checked non-null.
+        unsafe { *p_host = ptr::null_mut() };
+        return cudaError_t::cudaSuccess;
+    }
+    if let Err(e) = ensure_primary_context() {
+        return e;
+    }
+    // SAFETY: Forwarded directly to `cuMemHostAlloc`.
+    map_cu(unsafe { cuMemHostAlloc(p_host, size, flags) })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cudaMallocHost(ptr_out: *mut *mut c_void, size: usize) -> cudaError_t {
+    // SAFETY: Identical contract to `cudaHostAlloc` with flags = 0.
+    unsafe { cudaHostAlloc(ptr_out, size, 0) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cudaFreeHost(ptr_in: *mut c_void) -> cudaError_t {
+    if ptr_in.is_null() {
+        return cudaError_t::cudaSuccess;
+    }
+    if let Err(e) = ensure_primary_context() {
+        return e;
+    }
+    map_cu(cuMemFreeHost(ptr_in))
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> cudaError_t {
     if let Err(e) = ensure_primary_context() {
         return e;
@@ -389,10 +427,41 @@ pub unsafe extern "C" fn cudaMemcpyAsync(
     src: *const c_void,
     count: usize,
     kind: cudaMemcpyKind,
-    _stream: cudaStream_t,
+    stream: cudaStream_t,
 ) -> cudaError_t {
-    // SAFETY: Delegates with same buffer contracts to `cudaMemcpy` (synchronized stream-safe).
-    unsafe { cudaMemcpy(dst, src, count, kind) }
+    if count == 0 {
+        return cudaError_t::cudaSuccess;
+    }
+    if dst.is_null() || src.is_null() {
+        return record_error(cudaError_t::cudaErrorInvalidValue);
+    }
+    if let Err(e) = ensure_primary_context() {
+        return e;
+    }
+    match kind {
+        cudaMemcpyKind::cudaMemcpyHostToHost => {
+            // SAFETY: Caller guarantees valid non-overlapping host buffers for `count` bytes.
+            unsafe { ptr::copy_nonoverlapping(src.cast::<u8>(), dst.cast::<u8>(), count) };
+            cudaError_t::cudaSuccess
+        }
+        cudaMemcpyKind::cudaMemcpyHostToDevice => {
+            // SAFETY: Forwarded to `cuMemcpyHtoDAsync_v2` (validates stream).
+            map_cu(unsafe { cuMemcpyHtoDAsync_v2(dst as CUdeviceptr, src, count, stream) })
+        }
+        cudaMemcpyKind::cudaMemcpyDeviceToHost => {
+            // SAFETY: Forwarded to `cuMemcpyDtoHAsync_v2` (validates stream).
+            map_cu(unsafe { cuMemcpyDtoHAsync_v2(dst, src as CUdeviceptr, count, stream) })
+        }
+        cudaMemcpyKind::cudaMemcpyDeviceToDevice => map_cu(cuMemcpyDtoDAsync_v2(
+            dst as CUdeviceptr,
+            src as CUdeviceptr,
+            count,
+            stream,
+        )),
+        cudaMemcpyKind::cudaMemcpyDefault => {
+            record_error(cudaError_t::cudaErrorInvalidMemcpyDirection)
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -414,9 +483,23 @@ pub extern "C" fn cudaMemsetAsync(
     dev_ptr: *mut c_void,
     value: c_int,
     count: usize,
-    _stream: cudaStream_t,
+    stream: cudaStream_t,
 ) -> cudaError_t {
-    cudaMemset(dev_ptr, value, count)
+    if count == 0 {
+        return cudaError_t::cudaSuccess;
+    }
+    if dev_ptr.is_null() {
+        return record_error(cudaError_t::cudaErrorInvalidValue);
+    }
+    if let Err(e) = ensure_primary_context() {
+        return e;
+    }
+    map_cu(cuMemsetD8Async(
+        dev_ptr as CUdeviceptr,
+        value as u8,
+        count,
+        stream,
+    ))
 }
 
 // ============================================================================
@@ -472,7 +555,7 @@ pub extern "C" fn cudaStreamQuery(stream: cudaStream_t) -> cudaError_t {
 pub extern "C" fn cudaStreamWaitEvent(
     stream: cudaStream_t,
     event: cudaEvent_t,
-    _flags: c_uint,
+    flags: c_uint,
 ) -> cudaError_t {
     if event.is_null() {
         return record_error(cudaError_t::cudaErrorInvalidResourceHandle);
@@ -480,16 +563,15 @@ pub extern "C" fn cudaStreamWaitEvent(
     if let Err(e) = ensure_primary_context() {
         return e;
     }
-    let rc = cuEventSynchronize(event);
-    if rc != CUresult::CUDA_SUCCESS {
-        return map_cu(rc);
-    }
-    map_cu(cuStreamSynchronize(stream))
+    map_cu(cuStreamWaitEvent(stream, event, flags))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn cudaEventQuery(event: cudaEvent_t) -> cudaError_t {
-    cudaEventSynchronize(event)
+    if let Err(e) = ensure_primary_context() {
+        return e;
+    }
+    map_cu(cuEventQuery(event))
 }
 
 #[unsafe(no_mangle)]
