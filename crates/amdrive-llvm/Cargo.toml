@@ -12,5 +12,9 @@ amdrive-codeobject = { path = "../amdrive-codeobject" }
 amdrive-core = { path = "../amdrive-core" }
 amdrive-ptx = { path = "../amdrive-ptx" }
 
+[dev-dependencies]
+amdrive-memory = { path = "../amdrive-memory" }
+amdrive-polaris = { path = "../amdrive-polaris" }
+
 [lints]
 workspace = true

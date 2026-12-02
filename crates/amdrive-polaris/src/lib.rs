@@ -10,6 +10,7 @@
 
 pub mod pci;
 pub mod pm4;
+pub mod pm4_validator;
 pub mod vm;
 
 use amdrive_core::{
