@@ -2,7 +2,7 @@
 
 Last updated: `2026-12-03`
 Active Repository Path: `/home/ngson/source/amdrive` (native `ext4`, synced with `https://github.com/kiyogo/amdrive`, `main` branch).
-Latest Verified Gate: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace -- --test-threads=1` (**44/44 PASS**, 0 warnings) + `amdrive-cli compare --strict` across all 9 workloads + `--numerical vector_add_f32` (**10/10 PASS**, 0 differing bytes).
+Latest Verified Gate: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace -- --test-threads=1` (**48/48 PASS across 12 crates**, 0 warnings), standalone `gcc` C-ABI dynamic-link E2E (`tests/c-abi/cuda_c_e2e.c` **STRICT PASS**), offline `make -C kernel/linux modules` (`amdrive.ko` **BUILD_PASS**), and `amdrive-cli compare` (**10/10 PASS**, 0 differing bytes).
 
 ## 1. Completed & Verified Work
 
@@ -19,22 +19,24 @@ Latest Verified Gate: `cargo fmt --all --check`, `cargo clippy --workspace --all
    - Target 2 (SAFE Milestone A): Zero-`unsafe` PTX AST -> Khronos SPIR-V 1.5 (`PhysicalStorageBuffer64` + `Int64` + `Workgroup` LDS + structured `OpSelectionMerge`/`OpLoopMerge` CFG) compiler in `crates/amdrive-ptx/src/spirv.rs`.
 4. **9 Immutable Real-Hardware Golden References (`artifacts/reference/`, `tools/capture/amd_reference_runner.py`)**:
    - Captured on real RX 590 GME (`oracle_diff = 0` on all 9): `vector_add_i32`, `vector_sub_i32`, `vector_mul_i32`, `vector_add_f32`, `matmul_i32`, `shared_reverse_i32`, `reduce_sum_i32`, `memcpy_d2d`, `memset_d32`.
-5. **Milestone A LIVE RX 590 GME CUDA Execution (`amdrive-cuda` & `amdrive-cudart`)**:
-   - `libamdrive_cuda.so` (40 exported `cu*` C symbols) & `libamdrive_cudart.so` (28 exported `cuda*` C symbols).
-   - **ALL 9 workloads achieved STRICT PASS (0 differing bytes, exact SHA-256 match)** directly on RX 590 GME silicon (`reports/differential-milestone-a.md`), with `vector_add_f32` passing both `STRICT` (`bit_exact=true`) and `NUMERICAL` (`max_ulp=0`), plus multi-kernel VRAM chaining, CUDA streams, hardware 25 MHz GPU timestamp events, cross-context isolation, and negative error handling.
+5. **Milestone A LIVE RX 590 GME CUDA Execution (`amdrive-cuda`, `amdrive-cudart`, `amdrive-cublas`)**:
+   - `libamdrive_cuda.so` (41 exported `cu*` symbols incl. `cuModuleLoad`), `libamdrive_cudart.so` (37 exported `cuda*`/`__cuda*` symbols incl. `__cudaRegisterFatBinary`/`__cudaRegisterFunction`), and `libamdrive_cublas.so` (9 exported `cublas*` symbols: `SSCAL`, `SAXPY`, `SDOT`, `SGEMM` NN/NT/TN/TT).
+   - **ALL 9 golden workloads achieved STRICT PASS (0 diff bytes)** + `gemm_f32` (`bit_exact=true`), `atomic_sum_i32` (`STRICT PASS`), `rmsnorm_f32` (`NUMERICAL_PASS, max_ulp=2`), standalone `gcc` C-ABI dynamic-link test (`tests/c-abi/cuda_c_e2e.c`, **STRICT PASS**), and `cublasSgemm_v2` 256³ baseline (`25.40 GFLOP/s`).
+6. **Phase 4 Offline Linux 7.0 Kernel Driver (`amdrive-kmod` + `kernel/linux/amdrive.ko`)**:
+   - Compiles cleanly offline against `/lib/modules/7.0.0-44-generic/build` linking all 5 `#![no_std]` Rust Polaris 10 HAL/PM4 entry points into `amdrive.ko` (`allow_unsafe_bind=0` safety gate, NEVER loaded on host).
 
 ## 2. Current Blockers (Honest)
 
-- **Milestone B (`amdrive.ko` & live raw PM4)**: `BLOCKED` on this single-GPU desktop host (Rule #24). Requires an isolated secondary GPU or VFIO passthrough VM.
+- **Milestone B (`amdrive.ko` live bind & direct raw PM4)**: `BLOCKED` on this single-GPU desktop host (Rule #24). Requires an isolated secondary GPU or VFIO passthrough VM.
 - **OpenCL ICD**: `/etc/OpenCL/vendors/` missing (`CL_PLATFORM_NOT_FOUND_KHR`).
 - **Ghidra/JDK**: Not installed (`GHIDRA_INSTALL_DIR` unset).
 - **External NTFS `/dev/sdc1` (`New Volume`)**: Left untouched after `incident-pm4-001` `$Bitmap` error; requires Windows `chkdsk /f`.
 
 ## 3. Recommended Next Steps
 
-1. **Expand `amdrive-ptx` Instruction Coverage**: Add atomics (`atom.global.add`), `div`/`rem`, `cvt` (int<->float, width casts), `selp`, `min`/`max`, `fma.rn.f32`, `sqrt`/`rsqrt`, and `.global` module symbols to both `llvm_ir.rs` and `spirv.rs`.
-2. **CUDA Fatbinary / Compiler Integration (`amdrive-cudart`)**: Implement `__cudaRegisterFatBinary` / `__cudaRegisterFunction` PTX extraction and `cuModuleLoad` so unmodified `nvcc -ptx` / `clang --cuda-gpu-arch=sm_61` CUDA C++ binaries run against `libamdrive_cuda.so` + `libamdrive_cudart.so`.
-3. **Offline Linux 7.0 `amdrive.ko` Build & QEMU Guest Skeleton (Phase 4)**: Build a minimal `no_std` Rust kernel module against `/lib/modules/7.0.0-44-generic/build` (`CONFIG_RUST=y`) verified strictly inside QEMU (`qemu-system-x86_64`), never bound to the host's primary display GPU.
+1. **LDS-Tiled SGEMM (`16×16` `.shared` tiling) in `amdrive-cublas` + Phase 12 Benchmark**: Measure speedup vs the `25.40 GFLOP/s` naive baseline on RX 590 GME, and add `cublasSgemmStridedBatched` + `cublasGemmEx` needed by `llama.cpp`.
+2. **Compressed Fatbinary Decompression (LZ4/ZSTD) & Clang `--cuda-gpu-arch=sm_61` Integration**: Decompress real `nvcc`/`clang` compressed PTX fatbins directly inside `crates/amdrive-cudart/src/fatbin.rs`.
+3. **QEMU Guest Kernel Validation (Phase 4B)**: Boot a minimal Linux 7.0 QEMU guest (`qemu-system-x86_64`) to test `insmod amdrive.ko` / `rmmod amdrive` self-checks in full isolation (never touching host `amdgpu`).
 
 ## 4. Quick Verification Commands
 

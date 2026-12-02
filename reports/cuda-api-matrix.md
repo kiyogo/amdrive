@@ -9,7 +9,7 @@ Backend Note:
 
 Status values: `NOT_IMPLEMENTED`, `PARTIAL`, `OFFLINE_TESTED`, `DIFFERENTIAL_PASS`, `HARDWARE_VALIDATED`.
 
-## 1. CUDA Driver API (`libamdrive_cuda.so` — 40 Exported C-ABI Symbols)
+## 1. CUDA Driver API (`libamdrive_cuda.so` — 41 Exported C-ABI Symbols)
 
 ### Initialization & Device
 
@@ -54,7 +54,7 @@ Status values: `NOT_IMPLEMENTED`, `PARTIAL`, `OFFLINE_TESTED`, `DIFFERENTIAL_PAS
 
 | CUDA Driver API | ABI Symbol | Status | Notes |
 |---|---|---|---|
-| `cuModuleLoad` | `cuModuleLoad` | `NOT_IMPLEMENTED` | File-backed wrapper planned |
+| `cuModuleLoad` | `cuModuleLoad` | `HARDWARE_VALIDATED` | Loads PTX files from disk; verified via standalone `gcc` C-ABI test (`vector_add_i32.ptx`, STRICT PASS) |
 | `cuModuleLoadData` | `cuModuleLoadData` | `HARDWARE_VALIDATED` | Compiles PTX -> LLVM 21 `-O2` `gfx803` ELF64 + offline PM4 IB validator + SPIR-V 1.5 validation; rejects CUBIN (`CUDA_ERROR_NO_BINARY_FOR_GPU`) & warp-32 (`CUDA_ERROR_INVALID_PTX`) |
 | `cuModuleLoadDataEx` | `cuModuleLoadDataEx` | `HARDWARE_VALIDATED` | Delegates to `cuModuleLoadData` |
 | `cuModuleGetFunction` | `cuModuleGetFunction` | `HARDWARE_VALIDATED` | Context-checked symbol lookup |
@@ -70,7 +70,7 @@ Status values: `NOT_IMPLEMENTED`, `PARTIAL`, `OFFLINE_TESTED`, `DIFFERENTIAL_PAS
 | `cuEventCreate` / `cuEventRecord` / `cuEventSynchronize` / `cuEventElapsedTime` / `cuEventDestroy` | `cuEventCreate`, `cuEventRecord`, `cuEventSynchronize`, `cuEventElapsedTime`, `cuEventDestroy_v2` | `HARDWARE_VALIDATED` | Records real RX 590 GME hardware timestamps (`VK_QUERY_TYPE_TIMESTAMP`, 25 MHz clock) |
 | `cuGetErrorName` / `cuGetErrorString` | `cuGetErrorName`, `cuGetErrorString` | `HARDWARE_VALIDATED` | Static NUL-terminated error names & messages including `CUDA_ERROR_LAUNCH_FAILED` (`719`) |
 
-## 2. CUDA Runtime API (`libamdrive_cudart.so` — 28 Exported C-ABI Symbols)
+## 2. CUDA Runtime API (`libamdrive_cudart.so` — 37 Exported C-ABI Symbols)
 
 | CUDA Runtime API | Status | Notes |
 |---|---|---|
@@ -79,8 +79,20 @@ Status values: `NOT_IMPLEMENTED`, `PARTIAL`, `OFFLINE_TESTED`, `DIFFERENTIAL_PAS
 | `cudaGetDeviceProperties` | `HARDWARE_VALIDATED` | Reports authentic RX 590 GME `warpSize=64`, `multiProcessorCount=36`, `sharedMemPerBlock=65536`, live VRAM & clocks |
 | `cudaDeviceSynchronize` / `cudaDeviceReset` | `HARDWARE_VALIDATED` | Syncs/tears down primary context cleanly |
 | `cudaMalloc` / `cudaFree` / `cudaMemGetInfo` | `HARDWARE_VALIDATED` | Backed by `cuMemAlloc_v2` / `cuMemFree_v2` |
-| `cudaMemcpy` (H2H, H2D, D2H, D2D) / `cudaMemset` | `DIFFERENTIAL_PASS` | Verified live on RX 590 GME (`cudaMemcpyDefault` returns `cudaErrorInvalidMemcpyDirection`) |
-| `cudaStreamCreate` / `cudaStreamCreateWithFlags` / `cudaStreamDestroy` / `cudaStreamSynchronize` / `cudaStreamQuery` | `HARDWARE_VALIDATED` | Forwarded to Driver API |
-| `cudaEventCreate` / `cudaEventDestroy` / `cudaEventRecord` / `cudaEventSynchronize` / `cudaEventElapsedTime` | `HARDWARE_VALIDATED` | Hardware GPU timestamps |
-| `cudaLaunchKernel` | `DIFFERENTIAL_PASS` | Verified live `vector_add_i32` on RX 590 GME (**STRICT PASS 0 diff bytes**); accepts PTX `CUfunction` handles (`__cudaRegisterFatBinary` not yet implemented) |
+| `cudaMemcpy` / `cudaMemcpyAsync` (H2H, H2D, D2H, D2D) / `cudaMemset` / `cudaMemsetAsync` | `DIFFERENTIAL_PASS` | Verified live on RX 590 GME (`cudaMemcpyDefault` returns `cudaErrorInvalidMemcpyDirection`) |
+| `cudaStreamCreate` / `cudaStreamCreateWithFlags` / `cudaStreamDestroy` / `cudaStreamSynchronize` / `cudaStreamQuery` / `cudaStreamWaitEvent` | `HARDWARE_VALIDATED` | Forwarded to Driver API |
+| `cudaEventCreate` / `cudaEventDestroy` / `cudaEventRecord` / `cudaEventSynchronize` / `cudaEventQuery` / `cudaEventElapsedTime` | `HARDWARE_VALIDATED` | Hardware 25 MHz GPU timestamps |
+| `__cudaRegisterFatBinary` / `__cudaRegisterFatBinaryEnd` / `__cudaUnregisterFatBinary` / `__cudaRegisterFunction` | `DIFFERENTIAL_PASS` | Parses authentic `__fatBinC_Wrapper_t` (`0x466243b1`) -> `0xba55ed50` -> uncompressed `FATBIN_KIND_PTX`; verified via standalone `gcc` C-ABI (`vector_mul_i32`, STRICT PASS) |
+| `cudaOccupancyMaxActiveBlocksPerMultiprocessor` | `OFFLINE_TESTED` | Authentic Polaris 10 `gfx803` wave64 (40 waves/CU, 64 KiB LDS/CU) calculation |
+| `cudaLaunchKernel` | `DIFFERENTIAL_PASS` | Resolves registered host function stubs OR direct `CUfunction`; verified live on RX 590 GME (**STRICT PASS 0 diff bytes**) |
 | `cudaGetLastError` / `cudaPeekAtLastError` / `cudaGetErrorName` / `cudaGetErrorString` | `HARDWARE_VALIDATED` | Sticky per-runtime error state verified |
+
+## 3. cuBLAS API (`libamdrive_cublas.so` — 9 Exported C-ABI Symbols)
+
+| cuBLAS v2 API | Status | Notes |
+|---|---|---|
+| `cublasCreate_v2` / `cublasDestroy_v2` | `HARDWARE_VALIDATED` | Compiles and caches PTX BLAS kernels into active Polaris context |
+| `cublasGetVersion_v2` / `cublasSetStream_v2` / `cublasGetStream_v2` | `HARDWARE_VALIDATED` | Reports `11000`, binds CUDA stream |
+| `cublasSscal_v2` / `cublasSaxpy_v2` | `DIFFERENTIAL_PASS` | Live RX 590 GME `bit_exact=true`, `max_ulp=0` (16,384 `f32`) |
+| `cublasSdot_v2` | `DIFFERENTIAL_PASS` | Live RX 590 GME `.shared` LDS tree reduction (`rel_err=0.00e0`) |
+| `cublasSgemm_v2` (`NN`/`NT`/`TN`/`TT`) | `DIFFERENTIAL_PASS` | Live RX 590 GME column-major `fma.rn.f32` (`bit_exact=true`, `max_ulp=0` across all 4 transpose modes; 256³ baseline 25.40 GFLOP/s) |

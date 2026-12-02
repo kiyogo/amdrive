@@ -34,7 +34,20 @@ All golden references under `artifacts/reference/<test>/output.bin` were capture
 - **CUDA Streams & Events**: Verified `cuStreamCreate(CU_STREAM_NON_BLOCKING)`, explicit stream launches, `cuStreamSynchronize`, `cuStreamQuery`, `cuEventRecord` (real RX 590 GME `VK_QUERY_TYPE_TIMESTAMP`), and `cuEventElapsedTime` (`0.8088 ms` measured over chained 65,536-element dispatches).
 - **Context Isolation**: Verified simultaneous `ctx1` and `ctx2`; `ctx2` is blocked from freeing `ctx1`'s `CUdeviceptr` (`CUDA_ERROR_INVALID_VALUE`), syncing `ctx1`'s `CUstream` (`CUDA_ERROR_INVALID_CONTEXT`), or launching `ctx1`'s `CUfunction` (`CUDA_ERROR_INVALID_CONTEXT`).
 - **Negative Error Handling**: Verified `CUDA_ERROR_NO_BINARY_FOR_GPU` on CUBIN/fatbin magic, `CUDA_ERROR_INVALID_PTX` on warp-32 PTX (`%laneid`), `CUDA_ERROR_OUT_OF_MEMORY` on oversized `cuMemAlloc_v2`, `CUDA_ERROR_INVALID_VALUE` on double-free and null kernel parameter arrays.
-- **CUDA Runtime API (`amdrive-cudart` / `libamdrive_cudart.so`)**: Verified 28 exported C-ABI symbols (`nm -D`), authentic RX 590 GME `cudaDeviceProp` (`warpSize=64`, `multiProcessorCount=36`, `sharedMemPerBlock=65536`), sticky `cudaGetLastError`/`cudaPeekAtLastError`, and end-to-end `cudaMalloc` -> `cudaMemcpy` -> `cudaLaunchKernel(vector_add_i32)` -> `cudaDeviceSynchronize` -> `STRICT PASS (0 diff bytes)`.
+- **CUDA Runtime API (`amdrive-cudart` / `libamdrive_cudart.so`)**: Verified 37 exported C-ABI symbols (`nm -D`), authentic RX 590 GME `cudaDeviceProp` (`warpSize=64`, `multiProcessorCount=36`, `sharedMemPerBlock=65536`), sticky `cudaGetLastError`/`cudaPeekAtLastError`, NVIDIA fatbinary registration (`__cudaRegisterFatBinary`, `__cudaRegisterFunction`), and end-to-end `cudaMalloc` -> `cudaMemcpy` -> `cudaLaunchKernel(vector_add_i32)` -> `cudaDeviceSynchronize` -> `STRICT PASS (0 diff bytes)`.
+- **Extended PTX ISA & ML Kernels (`crates/amdrive-cuda/tests/live_rx590_ml_kernels.rs`)**:
+  - `gemm_f32` (64×64×64, `fma.rn.f32`): **NUMERICAL_PASS** (`bit_exact = true`, `max_ulp = 0`, `max_abs = 0.000e0`, GPU = `69,600 ns`).
+  - `atomic_sum_i32` (65,536 parallel `atom.global.add.s32`): **STRICT PASS** (`-32768 == -32768`, GPU = `10,400 ns`).
+  - `rmsnorm_f32` (256×64 LLM RMSNorm, `.shared` LDS + `cvt` + `div` + `rsqrt`): **NUMERICAL_PASS** (`bit_exact = false`, `max_ulp = 2`, `max_abs = 2.384e-7`, `max_rel = 1.519e-7`, GPU = `11,360 ns`).
+- **Standalone C-ABI Dynamic-Link Verification (`tests/c-abi/cuda_c_e2e.c`, `gcc -Wall -Wextra -Werror`)**:
+  - Pure C client dynamically linked against `libamdrive_cuda.so` + `libamdrive_cudart.so` (zero Rust code in test binary) passed `cuModuleLoad(vector_add_i32.ptx)` (`262,144 B, diff=0 -> STRICT PASS`) AND authentic `__fatBinC_Wrapper_t` (`0x466243b1` -> `0xba55ed50` -> `FATBIN_KIND_PTX`) `vector_mul_i32.ptx` via `__cudaRegisterFatBinary` + `__cudaRegisterFunction` + `cudaLaunchKernel` (`262,144 B, diff=0 -> STRICT PASS`).
+- **Rust cuBLAS Library (`amdrive-cublas` / `libamdrive_cublas.so`, 9 exported C symbols)**:
+  - `cublasSscal_v2` + `cublasSaxpy_v2` (16,384 `f32`): **NUMERICAL_PASS (`bit_exact = true`, `max_ulp = 0`)**.
+  - `cublasSdot_v2` (16,384 `f32`, `.shared` LDS reduction): **NUMERICAL_PASS (`rel_err = 0.00e0`)**.
+  - `cublasSgemm_v2` column-major `NN`, `NT`, `TN`, `TT` (48×64×32): **ALL 4 NUMERICAL_PASS (`bit_exact = true`, `max_ulp = 0`)**.
+  - `cublasSgemm_v2` 256×256×256 baseline benchmark (naive untiled PTX): `1,320,960 ns` (`1.321 ms`, `25.40 GFLOP/s`) on RX 590 GME.
+- **Offline Linux 7.0 Kernel Module (`amdrive-kmod` + `kernel/linux/amdrive.ko`)**:
+  - Built cleanly offline against `/lib/modules/7.0.0-44-generic/build` (`vermagic: 7.0.0-44-generic SMP preempt mod_unload modversions`), linking all 5 `#![no_std]` Rust Polaris 10 HAL & PM4 validator symbols (`amdrive_rust_*`); NEVER loaded on host display GPU (`allow_unsafe_bind=0` safety gate).
 
 ## 4. Honest Memory Transfer Path Audit
 

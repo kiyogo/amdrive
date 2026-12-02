@@ -11,7 +11,10 @@ All notable verifiable milestones in `amdrive` are documented here.
 - Captured 3 additional immutable real-hardware golden references on RX 590 GME (`matmul_i32`, `shared_reverse_i32`, `reduce_sum_i32`, `oracle_diff = 0`), bringing the golden suite to 9 immutable workloads.
 - Wired SAFE Milestone A Vulkan 1.2 compute backend (`crates/amdrive-cuda/src/vulkan_dev_backend.rs`) into `amdrive-cuda` (40 exported `cu*` symbols), executing real compiled PTX shaders, GPU DMA (`vkCmdCopyBuffer`/`vkCmdFillBuffer`), and hardware 25 MHz GPU timestamp queries on RX 590 GME with ZERO CPU fallback and ZERO raw PM4 submission to the display GPU.
 - Passed all **9/9 live RX 590 GME differential workloads with STRICT PASS (0 differing bytes, exact SHA-256 match)** plus multi-kernel VRAM chaining, CUDA streams, CUDA hardware-timestamp events, cross-context isolation, and negative error handling (`reports/differential-milestone-a.md`).
-- Implemented `crates/amdrive-cudart` (`libamdrive_cudart.so`, 28 exported `cuda*` C-ABI symbols) passing live RX 590 GME `vector_add_i32` STRICT parity.
+- Implemented `crates/amdrive-cudart` (`libamdrive_cudart.so`, 37 exported `cuda*`/`__cuda*` C-ABI symbols incl. `__cudaRegisterFatBinary` / `__cudaRegisterFunction` PTX extraction, async APIs, occupancy) and verified standalone `gcc` C-ABI dynamic-link E2E (`tests/c-abi/cuda_c_e2e.c`, STRICT PASS).
+- Extended `amdrive-ptx` (`llvm_ir` + `spirv` with `GLSL.std.450`) with `fma`, `div`, `rem`, `neg`, `abs`, `min`, `max`, `sqrt`, `rsqrt`, `ex2`, `selp`, `cvt`, and 32-bit global/shared `atom.{add,min,max,exch}`; verified live on RX 590 GME (`gemm_f32` bit-exact, `atomic_sum_i32` STRICT PASS, `rmsnorm_f32` NUMERICAL_PASS max ULP=2).
+- Implemented `crates/amdrive-cublas` (`libamdrive_cublas.so`, 9 exported `cublas*` symbols: `SSCAL`, `SAXPY`, `SDOT`, `SGEMM` NN/NT/TN/TT) passing bit-exact live RX 590 GME verification and establishing 256³ SGEMM baseline (`25.40 GFLOP/s`).
+- Added `crates/amdrive-kmod` (`#![no_std]`) and `kernel/linux/` building a real Linux `7.0.0-44-generic` `amdrive.ko` offline (`allow_unsafe_bind=0` safety gate, NEVER loaded on host).
 - Documented `reports/incident-pm4-001.md` and `reverse-engineering/reports/pm4-vs-radv-comparison.md` establishing SAFE DEVELOPMENT Rule #24.
 
 ## Unreleased (2026-12-02)
