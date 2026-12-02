@@ -1379,6 +1379,107 @@ pub unsafe extern "C" fn cuGetErrorString(error: CUresult, pstr: *mut *const c_c
     CUresult::CUDA_SUCCESS
 }
 
+// ============================================================================
+// Standard Unversioned CUDA Driver API Aliases (x86_64 64-bit ABI)
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuDeviceTotalMem(bytes: *mut usize, dev: CUdevice) -> CUresult {
+    // SAFETY: Identical pointer contract to `cuDeviceTotalMem_v2`.
+    unsafe { cuDeviceTotalMem_v2(bytes, dev) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuCtxCreate(
+    pctx: *mut CUcontext,
+    flags: c_uint,
+    dev: CUdevice,
+) -> CUresult {
+    // SAFETY: Identical pointer contract to `cuCtxCreate_v2`.
+    unsafe { cuCtxCreate_v2(pctx, flags, dev) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cuCtxDestroy(ctx: CUcontext) -> CUresult {
+    cuCtxDestroy_v2(ctx)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cuDevicePrimaryCtxRelease(dev: CUdevice) -> CUresult {
+    cuDevicePrimaryCtxRelease_v2(dev)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuMemAlloc(dptr: *mut CUdeviceptr, bytesize: usize) -> CUresult {
+    // SAFETY: Identical pointer contract to `cuMemAlloc_v2`.
+    unsafe { cuMemAlloc_v2(dptr, bytesize) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cuMemFree(dptr: CUdeviceptr) -> CUresult {
+    cuMemFree_v2(dptr)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuMemGetInfo(free: *mut usize, total: *mut usize) -> CUresult {
+    // SAFETY: Identical pointer contract to `cuMemGetInfo_v2`.
+    unsafe { cuMemGetInfo_v2(free, total) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuMemcpyHtoD(
+    dst_device: CUdeviceptr,
+    src_host: *const c_void,
+    byte_count: usize,
+) -> CUresult {
+    // SAFETY: Identical pointer contract to `cuMemcpyHtoD_v2`.
+    unsafe { cuMemcpyHtoD_v2(dst_device, src_host, byte_count) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuMemcpyDtoH(
+    dst_host: *mut c_void,
+    src_device: CUdeviceptr,
+    byte_count: usize,
+) -> CUresult {
+    // SAFETY: Identical pointer contract to `cuMemcpyDtoH_v2`.
+    unsafe { cuMemcpyDtoH_v2(dst_host, src_device, byte_count) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cuMemcpyDtoD(
+    dst_device: CUdeviceptr,
+    src_device: CUdeviceptr,
+    byte_count: usize,
+) -> CUresult {
+    cuMemcpyDtoD_v2(dst_device, src_device, byte_count)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cuMemsetD8(dst_device: CUdeviceptr, uc: u8, n: usize) -> CUresult {
+    cuMemsetD8_v2(dst_device, uc, n)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cuMemsetD16(dst_device: CUdeviceptr, us: u16, n: usize) -> CUresult {
+    cuMemsetD16_v2(dst_device, us, n)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cuMemsetD32(dst_device: CUdeviceptr, ui: u32, n: usize) -> CUresult {
+    cuMemsetD32_v2(dst_device, ui, n)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cuStreamDestroy(hstream: CUstream) -> CUresult {
+    cuStreamDestroy_v2(hstream)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cuEventDestroy(hevent: CUevent) -> CUresult {
+    cuEventDestroy_v2(hevent)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

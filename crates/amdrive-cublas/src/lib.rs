@@ -5,15 +5,11 @@
 //! AMD Polaris (`gfx803`) via `amdrive-cuda`.
 
 pub mod abi;
+mod driver_bridge;
 mod kernels;
 
 use crate::abi::*;
-use amdrive_cuda::abi::*;
-use amdrive_cuda::{
-    cuCtxGetCurrent, cuCtxSetCurrent, cuCtxSynchronize, cuDeviceGet, cuDevicePrimaryCtxRetain,
-    cuInit, cuLaunchKernel, cuMemAlloc_v2, cuMemFree_v2, cuMemcpyDtoH_v2, cuModuleGetFunction,
-    cuModuleLoadData, cuModuleUnload,
-};
+use crate::driver_bridge::*;
 use std::collections::BTreeMap;
 use std::ffi::{c_int, c_void};
 use std::ptr;
@@ -554,7 +550,7 @@ pub unsafe extern "C" fn cublasSgemm_v2(
     cublasStatus_t::CUBLAS_STATUS_SUCCESS
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "static-driver"))]
 mod tests {
     use super::*;
     use amdrive_cuda::{cuDeviceGetCount, cuMemcpyHtoD_v2, current_context_gpu_telemetry};

@@ -3,7 +3,7 @@
 //! Verified against CUDA Runtime API 11.x ABI (`driver_types.h`, `cuda_runtime_api.h`)
 //! and `vosen/ZLUDA@eb89ae3b`.
 
-use amdrive_cuda::abi::CUresult;
+use crate::driver_bridge::CUresult;
 use std::ffi::{c_char, c_int, c_uint, c_void};
 
 pub type cudaStream_t = *mut c_void;

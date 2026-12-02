@@ -10,8 +10,13 @@ description = "Rust cuBLAS C-ABI linear algebra library for amdrive executing PT
 [lib]
 crate-type = ["rlib", "cdylib"]
 
+[features]
+default = ["static-driver"]
+static-driver = ["dep:amdrive-cuda"]
+dynamic-driver = []
+
 [dependencies]
-amdrive-cuda = { path = "../amdrive-cuda" }
+amdrive-cuda = { path = "../amdrive-cuda", optional = true }
 
 [dev-dependencies]
 amdrive-validation = { path = "../amdrive-validation" }

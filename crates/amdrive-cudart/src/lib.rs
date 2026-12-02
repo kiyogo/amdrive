@@ -7,19 +7,11 @@
 //! state (`cudaGetLastError` / `cudaPeekAtLastError`).
 
 pub mod abi;
+mod driver_bridge;
 mod fatbin;
 
 use crate::abi::*;
-use amdrive_cuda::abi::*;
-use amdrive_cuda::{
-    cuCtxGetCurrent, cuCtxSetCurrent, cuCtxSynchronize, cuDeviceGet, cuDeviceGetAttribute,
-    cuDeviceGetCount, cuDeviceGetName, cuDeviceGetUuid, cuDevicePrimaryCtxRelease_v2,
-    cuDevicePrimaryCtxRetain, cuDeviceTotalMem_v2, cuDriverGetVersion, cuEventCreate,
-    cuEventDestroy_v2, cuEventElapsedTime, cuEventRecord, cuEventSynchronize, cuInit,
-    cuLaunchKernel, cuMemAlloc_v2, cuMemFree_v2, cuMemGetInfo_v2, cuMemcpyDtoD_v2, cuMemcpyDtoH_v2,
-    cuMemcpyHtoD_v2, cuMemsetD8_v2, cuModuleGetFunction, cuModuleLoadData, cuModuleUnload,
-    cuStreamCreate, cuStreamDestroy_v2, cuStreamQuery, cuStreamSynchronize,
-};
+use crate::driver_bridge::*;
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::ptr;
@@ -787,7 +779,7 @@ pub extern "C" fn cudaGetErrorString(error: cudaError_t) -> *const c_char {
     error.as_string_ptr()
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "static-driver"))]
 mod tests {
     use super::*;
     use amdrive_cuda::{cuModuleGetFunction, cuModuleLoadData, cuModuleUnload};
