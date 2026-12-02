@@ -1,0 +1,14 @@
+[package]
+name = "amdrive-polaris"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "no_std AMD Polaris 10/20 (gfx803, GCN 4.0) Hardware Abstraction Layer"
+
+[dependencies]
+amdrive-core = { path = "../amdrive-core" }
+
+[lints]
+workspace = true

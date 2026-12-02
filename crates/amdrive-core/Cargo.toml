@@ -1,0 +1,11 @@
+[package]
+name = "amdrive-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "no_std core types, address spaces, error taxonomy, and HAL traits for amdrive"
+
+[lints]
+workspace = true

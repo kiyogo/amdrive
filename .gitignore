@@ -1,0 +1,16 @@
+/target/
+**/*.rs.bk
+*.swp
+*.swo
+*~
+.DS_Store
+*.o
+*.ko
+*.mod
+*.mod.c
+*.order
+*.symvers
+.tmp_versions/
+artifacts/candidate/
+artifacts/diffs/
+!artifacts/reference/
