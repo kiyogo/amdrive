@@ -1,0 +1,259 @@
+# Reference Source & License Manifest for amdrive
+# Collected: 2026-12-02
+# Policy: Every reference repository is pinned by exact inspected commit SHA and license.
+# Do not mix incompatible licenses; keep GPL-2.0 Linux kernel glue isolated from Apache-2.0/MIT userspace.
+
+[amdrive_licensing_strategy]
+userspace_crates = "MIT OR Apache-2.0"
+kernel_core_crates = "MIT OR Apache-2.0"
+linux_kernel_shim = "GPL-2.0-only"
+test_tools_external = "Invoked as separate processes (QEMU/Unicorn/Ghidra) to avoid copyleft contamination of userspace libraries"
+firmware_policy = "No proprietary AMD firmware blobs redistributed; Linux uses system-installed /lib/firmware/amdgpu/* from linux-firmware"
+
+[[reference]]
+name = "nvdriver"
+url = "https://github.com/QuixiAI/nvdriver"
+branch = "master"
+commit_sha = "db720ba4a63275b30f604d574908a641638ff354"
+commit_date = "2026-12-02T07:25:19Z"
+license = "MIT"
+collected_at = "2026-12-02"
+studied_components = [
+  "7-step evidence-first development methodology",
+  "no_std Rust core + thin C kernel adapter split",
+  "kernel-object static validation gates (stack, GOT, SIMD, memcpy)",
+  "golden capture and differential testing workflow",
+  "HANDOFF.md and strict hardware safety discipline"
+]
+reused_components = []
+modifications = "Methodology reference only; zero NVIDIA hardware logic copied."
+attribution = "Acknowledge QuixiAI/nvdriver methodology in docs."
+license_compatibility = "COMPATIBLE (MIT)"
+
+[[reference]]
+name = "rea"
+url = "https://github.com/morluto/rea"
+branch = "main"
+commit_sha = "fa7853d9a7555d882387dca0de65f0191d431f2e"
+commit_date = "2026-12-02T16:40:21Z"
+license = "MIT"
+collected_at = "2026-12-02"
+studied_components = [
+  "CLI and MCP reverse-engineering workflow (v6.9.0 installed locally)",
+  "rea doctor provider readiness and evidence workflows"
+]
+reused_components = []
+modifications = "External developer tool only."
+attribution = "None required beyond tool citation in reports."
+license_compatibility = "COMPATIBLE (MIT, external tool)"
+
+[[reference]]
+name = "linux-amdgpu"
+url = "https://github.com/torvalds/linux"
+subpath = "drivers/gpu/drm/amd"
+branch = "master"
+commit_sha = "693c2e04e3f1d4c59af236e1211b7b8cb165a790"
+commit_date = "2026-12-01T16:59:52Z"
+license = "GPL-2.0-only (kernel tree); MIT on many AMD driver files and UAPI headers (amdgpu_drm.h)"
+collected_at = "2026-12-02"
+studied_components = [
+  "amdgpu_drv.c Polaris10 PCI ID table (0x67DF, 0x6FDF, 0x67FF rev rules)",
+  "gmc_v8_0.c and amdgpu_vm.h 2-level 40-bit GPUVM page table format and PTE flags",
+  "vid.h PM4 Type-3 compute packet opcodes",
+  "gfx_v8_0.c, sdma_v3_0.c, vi.c, amdgpu_amdkfd_gfx_v8.c, kfd_pm4_headers_vi.h",
+  "uapi/drm/amdgpu_drm.h and uapi/linux/kfd_ioctl.h"
+]
+reused_components = []
+modifications = "Used as technical hardware specification and UAPI reference; Rust structures written independently."
+attribution = "Cite upstream Linux AMDGPU source paths and commit SHA in hardware specs."
+license_compatibility = "COMPATIBLE (UAPI headers MIT/Linux-syscall-note; kernel shim GPL-2.0-only)"
+
+[[reference]]
+name = "ZLUDA"
+url = "https://github.com/vosen/ZLUDA"
+branch = "master"
+commit_sha = "eb89ae3b23b2abaf8480e496fdd5d51f0651d330"
+commit_date = "2026-11-11T22:13:45Z"
+license = "Apache-2.0 OR MIT"
+collected_at = "2026-12-02"
+studied_components = [
+  "Rust workspace layout for CUDA Driver API + PTX compiler",
+  "PTX pass pipeline (normalize_identifiers, normalize_predicates, insert_explicit_load_store, fix_special_registers, LLVM lowering)",
+  "CUDA ABI version suffix handling and error code mapping"
+]
+reused_components = []
+modifications = "Architectural reference; amdrive implements its own PTX/CUDA crates targeting native amdrive runtime without requiring external ZLUDA installation."
+attribution = "Retain Apache-2.0/MIT notices if any code is later derived."
+license_compatibility = "COMPATIBLE (Apache-2.0 OR MIT)"
+
+[[reference]]
+name = "rocm-systems"
+url = "https://github.com/ROCm/rocm-systems"
+branch = "develop"
+commit_sha = "78bf4492244b527c0dd6427cbb13ad6759915036"
+commit_date = "2026-12-02T16:28:41Z"
+license = "MIT / NCSA (per subproject)"
+collected_at = "2026-12-02"
+studied_components = [
+  "HSA AQL kernel dispatch packet semantics",
+  "AMD code object metadata and queue dispatch",
+  "Verified gfx803 (Polaris) deprecation in modern ROCm (dropped after ROCm 5.x/early 6.x)"
+]
+reused_components = []
+modifications = "Specification reference only; do not assume modern ROCm binaries support gfx803."
+attribution = "Cite ROCm documentation where referenced."
+license_compatibility = "COMPATIBLE (reference only)"
+
+[[reference]]
+name = "llvm-project"
+url = "https://github.com/llvm/llvm-project"
+branch = "main"
+commit_sha = "2158560ac7fe8ad97dd59ac845a3cc74da0be4d5"
+commit_date = "2026-12-02T16:39:42Z"
+license = "Apache-2.0 WITH LLVM-exception"
+collected_at = "2026-12-02"
+studied_components = [
+  "AMDGPUUsage.html: amdgcn-amd-amdhsa triple, address spaces, calling convention amdgpu_kernel",
+  "ELF.h: EM_AMDGPU (224), ELFOSABI_AMDGPU_HSA (64), EF_AMDGPU_MACH_AMDGCN_GFX803 (0x2a)",
+  "In-process C API codegen via host libLLVM.so.21.1"
+]
+reused_components = ["Dynamic FFI to system libLLVM.so.21.1 for AMDGPU gfx803 codegen"]
+modifications = "Dynamic library invocation only."
+attribution = "LLVM Apache-2.0 with LLVM-exception notice."
+license_compatibility = "COMPATIBLE (Apache-2.0 WITH LLVM-exception)"
+
+[[reference]]
+name = "mesa"
+url = "https://gitlab.freedesktop.org/mesa/mesa"
+branch = "main"
+commit_sha = "111f037ed505dd4a3676ea050036468902b27e2f"
+commit_date = "2026-12-02T16:11:34Z"
+license = "MIT"
+collected_at = "2026-12-02"
+studied_components = [
+  "RADV Polaris10 compute command buffer submission over AMDGPU DRM",
+  "RustiCL OpenCL frontend architecture",
+  "ACO / NIR shader compiler reference for GCN 4.0 / gfx803"
+]
+reused_components = ["Host Mesa RADV Vulkan driver used as reference GPU compute backend"]
+modifications = "External reference runtime."
+attribution = "MIT reference citation."
+license_compatibility = "COMPATIBLE (MIT)"
+
+[[reference]]
+name = "libdrm"
+url = "https://gitlab.freedesktop.org/mesa/drm"
+branch = "main"
+commit_sha = "92e145ce8f6aa0d22ed52e29e81845008d53c3d3"
+commit_date = "2026-11-03T23:02:25-05:00"
+license = "MIT"
+collected_at = "2026-12-02"
+studied_components = [
+  "amdgpu_drm.h ioctl ABI (GEM_CREATE, GEM_VA, GEM_MMAP, CTX, CS, INFO)",
+  "Userspace command buffer and BO list lifecycle"
+]
+reused_components = []
+modifications = "Reference specification for DRM ioctl contracts."
+attribution = "MIT reference citation."
+license_compatibility = "COMPATIBLE (MIT)"
+
+[[reference]]
+name = "rust-for-linux"
+url = "https://github.com/Rust-for-Linux/linux"
+branch = "rust-next"
+commit_sha = "82d8023ec40420ed61d7a96a173ef862741f1753"
+commit_date = "2026-12-01T11:24:57Z"
+license = "GPL-2.0-only"
+collected_at = "2026-12-02"
+studied_components = [
+  "Rust kernel module patterns, no_std, Kbuild integration on CONFIG_RUST=y kernels",
+  "Safe kernel abstractions and lifetime discipline"
+]
+reused_components = []
+modifications = "Reference for Phase 4 Linux kernel integration."
+attribution = "Cite Rust-for-Linux."
+license_compatibility = "COMPATIBLE (GPL-2.0-only kernel module)"
+
+[[reference]]
+name = "unicorn"
+url = "https://github.com/unicorn-engine/unicorn"
+branch = "master"
+commit_sha = "7c5db94191defc1e04a4f66f4eb1220903cba837"
+commit_date = "2026-02-17T06:49:59Z"
+license = "GPL-2.0"
+collected_at = "2026-12-02"
+studied_components = ["CPU routine binary oracle testing methodology"]
+reused_components = []
+modifications = "Optional offline test oracle tool only; not a GPU emulator."
+attribution = "GPL-2.0 standalone test tool."
+license_compatibility = "COMPATIBLE (isolated test tool only)"
+
+[[reference]]
+name = "qemu"
+url = "https://github.com/qemu/qemu"
+branch = "master"
+commit_sha = "3c061218fcf37a98c944ecb88cff56f94f5c0a43"
+commit_date = "2026-12-01T15:34:03Z"
+license = "GPL-2.0"
+collected_at = "2026-12-02"
+studied_components = ["Offline Linux kernel module integration testing"]
+reused_components = []
+modifications = "External test harness (QEMU 10.2.1 installed on host)."
+attribution = "External tool."
+license_compatibility = "COMPATIBLE (external tool)"
+
+[[reference]]
+name = "ghidra"
+url = "https://github.com/NationalSecurityAgency/ghidra"
+branch = "master"
+commit_sha = "30daeb956564273a7bc860c83258ba74d9ffd904"
+commit_date = "2026-12-01T19:00:54Z"
+license = "Apache-2.0"
+collected_at = "2026-12-02"
+studied_components = ["Static binary decompilation via REA (currently not installed on host)"]
+reused_components = []
+modifications = "External analysis tool."
+attribution = "External tool."
+license_compatibility = "COMPATIBLE (Apache-2.0)"
+
+[[reference]]
+name = "llama.cpp"
+url = "https://github.com/ggml-org/llama.cpp"
+branch = "master"
+commit_sha = "18264f8ee545896fbca793f5ddeb48b4e53d5d4b"
+commit_date = "2026-12-02T15:54:50Z"
+license = "MIT"
+collected_at = "2026-12-02"
+studied_components = ["Level 3 end-to-end validation target (Vulkan/OpenCL vs CUDA on amdrive)"]
+reused_components = []
+modifications = "External validation workload (Phase 11)."
+attribution = "MIT."
+license_compatibility = "COMPATIBLE (external test workload)"
+
+[[reference]]
+name = "pytorch"
+url = "https://github.com/pytorch/pytorch"
+branch = "main"
+commit_sha = "ceb5c9d186c00b00c10b8b06f87d14a421aad4d7"
+commit_date = "2026-12-02T14:14:49Z"
+license = "BSD-3-Clause"
+collected_at = "2026-12-02"
+studied_components = ["Level 4 tensor/operator CUDA validation target"]
+reused_components = []
+modifications = "External validation workload (Phase 11)."
+attribution = "BSD-3-Clause."
+license_compatibility = "COMPATIBLE (external test workload)"
+
+[[reference]]
+name = "ComfyUI"
+url = "https://github.com/Comfy-Org/ComfyUI"
+branch = "master"
+commit_sha = "82994d9cb928d3d88cbf1c0e02d87a715aca6398"
+commit_date = "2026-12-02T15:16:08Z"
+license = "GPL-3.0"
+collected_at = "2026-12-02"
+studied_components = ["Level 5 end-to-end GPU image generation validation target"]
+reused_components = []
+modifications = "External validation workload (Phase 11)."
+attribution = "GPL-3.0."
+license_compatibility = "COMPATIBLE (external test workload only)"
