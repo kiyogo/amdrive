@@ -1,0 +1,6 @@
+libcublasLt.so.11 {
+    global:
+        cublasLt*;
+    local:
+        *;
+};

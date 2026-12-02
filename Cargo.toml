@@ -12,6 +12,7 @@ members = [
     "crates/amdrive-cuda",
     "crates/amdrive-cudart",
     "crates/amdrive-cublas",
+    "crates/amdrive-cublaslt",
     "crates/amdrive-cli",
 ]
 

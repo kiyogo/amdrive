@@ -2,7 +2,7 @@
 //!
 //! Verified against NVIDIA `cublas_api.h` / `vosen/ZLUDA@eb89ae3b`.
 
-use std::ffi::{c_int, c_void};
+use std::ffi::{c_int, c_uint, c_void};
 
 pub type cublasHandle_t = *mut c_void;
 
@@ -20,31 +20,68 @@ pub enum cublasStatus_t {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[repr(u32)]
-pub enum cublasOperation_t {
-    CUBLAS_OP_N = 0,
-    CUBLAS_OP_T = 1,
-    CUBLAS_OP_C = 2,
+#[repr(transparent)]
+pub struct cublasOperation_t(pub c_uint);
+
+impl cublasOperation_t {
+    pub const CUBLAS_OP_N: Self = Self(0);
+    pub const CUBLAS_OP_T: Self = Self(1);
+    pub const CUBLAS_OP_C: Self = Self(2);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[repr(u32)]
-pub enum cudaDataType_t {
-    CUDA_R_32F = 0,
-    CUDA_R_64F = 1,
-    CUDA_R_16F = 2,
-    CUDA_R_8I = 3,
-    CUDA_R_32I = 10,
-    CUDA_R_16BF = 14,
+#[repr(transparent)]
+pub struct cublasSideMode_t(pub c_uint);
+
+impl cublasSideMode_t {
+    pub const CUBLAS_SIDE_LEFT: Self = Self(0);
+    pub const CUBLAS_SIDE_RIGHT: Self = Self(1);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[repr(u32)]
-pub enum cublasComputeType_t {
-    CUBLAS_COMPUTE_16F = 64,
-    CUBLAS_COMPUTE_32F = 68,
-    CUBLAS_COMPUTE_64F = 70,
-    CUBLAS_COMPUTE_32I = 72,
+#[repr(transparent)]
+pub struct cublasFillMode_t(pub c_uint);
+
+impl cublasFillMode_t {
+    pub const CUBLAS_FILL_MODE_LOWER: Self = Self(0);
+    pub const CUBLAS_FILL_MODE_UPPER: Self = Self(1);
+    pub const CUBLAS_FILL_MODE_FULL: Self = Self(2);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct cublasDiagType_t(pub c_uint);
+
+impl cublasDiagType_t {
+    pub const CUBLAS_DIAG_NON_UNIT: Self = Self(0);
+    pub const CUBLAS_DIAG_UNIT: Self = Self(1);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct cudaDataType_t(pub c_uint);
+
+impl cudaDataType_t {
+    pub const CUDA_R_32F: Self = Self(0);
+    pub const CUDA_R_64F: Self = Self(1);
+    pub const CUDA_R_16F: Self = Self(2);
+    pub const CUDA_R_8I: Self = Self(3);
+    pub const CUDA_R_32I: Self = Self(10);
+    pub const CUDA_R_16BF: Self = Self(14);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct cublasComputeType_t(pub c_int);
+
+impl cublasComputeType_t {
+    pub const CUBLAS_COMPUTE_16F: Self = Self(64);
+    pub const CUBLAS_COMPUTE_16F_PEDANTIC: Self = Self(65);
+    pub const CUBLAS_COMPUTE_32F: Self = Self(68);
+    pub const CUBLAS_COMPUTE_32F_PEDANTIC: Self = Self(69);
+    pub const CUBLAS_COMPUTE_64F: Self = Self(70);
+    pub const CUBLAS_COMPUTE_32I: Self = Self(72);
+    pub const CUBLAS_COMPUTE_32F_FAST_16F: Self = Self(74);
 }
 
 pub type cublasGemmAlgo_t = c_int;
