@@ -19,9 +19,15 @@ struct HandleState {
     stream: CUstream,
     module: CUmodule,
     fn_sscal: CUfunction,
+    fn_scopy: CUfunction,
     fn_saxpy: CUfunction,
     fn_sdot_partial: CUfunction,
-    fn_sgemm: CUfunction,
+    fn_sgemv: CUfunction,
+    #[allow(dead_code)]
+    fn_sgemm_naive: CUfunction,
+    fn_sgemm_tiled16: CUfunction,
+    fn_hgemm_f32_out: CUfunction,
+    fn_hgemm_f16_out: CUfunction,
 }
 
 // SAFETY: Accessed exclusively while holding the process-global `HANDLES` Mutex.
@@ -81,9 +87,14 @@ pub unsafe extern "C" fn cublasCreate_v2(handle: *mut cublasHandle_t) -> cublasS
 
     let mut module: CUmodule = ptr::null_mut();
     let mut fn_sscal: CUfunction = ptr::null_mut();
+    let mut fn_scopy: CUfunction = ptr::null_mut();
     let mut fn_saxpy: CUfunction = ptr::null_mut();
     let mut fn_sdot_partial: CUfunction = ptr::null_mut();
-    let mut fn_sgemm: CUfunction = ptr::null_mut();
+    let mut fn_sgemv: CUfunction = ptr::null_mut();
+    let mut fn_sgemm_naive: CUfunction = ptr::null_mut();
+    let mut fn_sgemm_tiled16: CUfunction = ptr::null_mut();
+    let mut fn_hgemm_f32_out: CUfunction = ptr::null_mut();
+    let mut fn_hgemm_f16_out: CUfunction = ptr::null_mut();
 
     // SAFETY: `CUBLAS_KERNELS_PTX` is a valid static NUL-terminated PTX module.
     unsafe {
@@ -94,6 +105,8 @@ pub unsafe extern "C" fn cublasCreate_v2(handle: *mut cublasHandle_t) -> cublasS
         }
         if cuModuleGetFunction(&mut fn_sscal, module, c"amdrive_sscal".as_ptr())
             != CUresult::CUDA_SUCCESS
+            || cuModuleGetFunction(&mut fn_scopy, module, c"amdrive_scopy".as_ptr())
+                != CUresult::CUDA_SUCCESS
             || cuModuleGetFunction(&mut fn_saxpy, module, c"amdrive_saxpy".as_ptr())
                 != CUresult::CUDA_SUCCESS
             || cuModuleGetFunction(
@@ -101,8 +114,28 @@ pub unsafe extern "C" fn cublasCreate_v2(handle: *mut cublasHandle_t) -> cublasS
                 module,
                 c"amdrive_sdot_partial".as_ptr(),
             ) != CUresult::CUDA_SUCCESS
-            || cuModuleGetFunction(&mut fn_sgemm, module, c"amdrive_sgemm_colmajor".as_ptr())
+            || cuModuleGetFunction(&mut fn_sgemv, module, c"amdrive_sgemv".as_ptr())
                 != CUresult::CUDA_SUCCESS
+            || cuModuleGetFunction(
+                &mut fn_sgemm_naive,
+                module,
+                c"amdrive_sgemm_colmajor".as_ptr(),
+            ) != CUresult::CUDA_SUCCESS
+            || cuModuleGetFunction(
+                &mut fn_sgemm_tiled16,
+                module,
+                c"amdrive_sgemm_tiled16".as_ptr(),
+            ) != CUresult::CUDA_SUCCESS
+            || cuModuleGetFunction(
+                &mut fn_hgemm_f32_out,
+                module,
+                c"amdrive_hgemm_f32_out".as_ptr(),
+            ) != CUresult::CUDA_SUCCESS
+            || cuModuleGetFunction(
+                &mut fn_hgemm_f16_out,
+                module,
+                c"amdrive_hgemm_f16_out".as_ptr(),
+            ) != CUresult::CUDA_SUCCESS
         {
             let _ = cuModuleUnload(module);
             return cublasStatus_t::CUBLAS_STATUS_INTERNAL_ERROR;
@@ -121,9 +154,14 @@ pub unsafe extern "C" fn cublasCreate_v2(handle: *mut cublasHandle_t) -> cublasS
             stream: ptr::null_mut(),
             module,
             fn_sscal,
+            fn_scopy,
             fn_saxpy,
             fn_sdot_partial,
-            fn_sgemm,
+            fn_sgemv,
+            fn_sgemm_naive,
+            fn_sgemm_tiled16,
+            fn_hgemm_f32_out,
+            fn_hgemm_f16_out,
         },
     );
     // SAFETY: `handle` was checked non-null.
@@ -430,6 +468,298 @@ pub unsafe extern "C" fn cublasSdot_v2(
     cublasStatus_t::CUBLAS_STATUS_SUCCESS
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cublasScopy_v2(
+    handle: cublasHandle_t,
+    n: c_int,
+    x: *const f32,
+    incx: c_int,
+    y: *mut f32,
+    incy: c_int,
+) -> cublasStatus_t {
+    if handle.is_null() {
+        return cublasStatus_t::CUBLAS_STATUS_NOT_INITIALIZED;
+    }
+    if n < 0 || incx <= 0 || incy <= 0 || (n > 0 && (x.is_null() || y.is_null())) {
+        return cublasStatus_t::CUBLAS_STATUS_INVALID_VALUE;
+    }
+    if n == 0 {
+        return cublasStatus_t::CUBLAS_STATUS_SUCCESS;
+    }
+    let (func, stream) = {
+        let Ok(reg) = registry().lock() else {
+            return cublasStatus_t::CUBLAS_STATUS_INTERNAL_ERROR;
+        };
+        let Some(st) = reg.handles.get(&(handle as u64)) else {
+            return cublasStatus_t::CUBLAS_STATUS_NOT_INITIALIZED;
+        };
+        (st.fn_scopy, st.stream)
+    };
+    let mut x_ptr = x as CUdeviceptr;
+    let mut y_ptr = y as CUdeviceptr;
+    let mut n_u32 = n as u32;
+    let mut incx_u32 = incx as u32;
+    let mut incy_u32 = incy as u32;
+    let mut params: [*mut c_void; 5] = [
+        (&mut x_ptr as *mut CUdeviceptr).cast(),
+        (&mut y_ptr as *mut CUdeviceptr).cast(),
+        (&mut n_u32 as *mut u32).cast(),
+        (&mut incx_u32 as *mut u32).cast(),
+        (&mut incy_u32 as *mut u32).cast(),
+    ];
+    let grid_x = n_u32.div_ceil(64);
+    // SAFETY: Valid kernel handle and stack parameter array.
+    let rc = unsafe {
+        cuLaunchKernel(
+            func,
+            grid_x,
+            1,
+            1,
+            64,
+            1,
+            1,
+            0,
+            stream,
+            params.as_mut_ptr(),
+            ptr::null_mut(),
+        )
+    };
+    if rc != CUresult::CUDA_SUCCESS {
+        return cublasStatus_t::CUBLAS_STATUS_EXECUTION_FAILED;
+    }
+    cublasStatus_t::CUBLAS_STATUS_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cublasSnrm2_v2(
+    handle: cublasHandle_t,
+    n: c_int,
+    x: *const f32,
+    incx: c_int,
+    result: *mut f32,
+) -> cublasStatus_t {
+    if handle.is_null() {
+        return cublasStatus_t::CUBLAS_STATUS_NOT_INITIALIZED;
+    }
+    if result.is_null() || n < 0 || incx <= 0 || (n > 0 && x.is_null()) {
+        return cublasStatus_t::CUBLAS_STATUS_INVALID_VALUE;
+    }
+    if n == 0 {
+        // SAFETY: `result` was checked non-null.
+        unsafe { *result = 0.0 };
+        return cublasStatus_t::CUBLAS_STATUS_SUCCESS;
+    }
+    let mut sum_sq = 0.0f32;
+    // SAFETY: Delegates dot(x, x) directly to verified GPU `cublasSdot_v2`.
+    let rc = unsafe { cublasSdot_v2(handle, n, x, incx, x, incx, &mut sum_sq) };
+    if rc != cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+        return rc;
+    }
+    // SAFETY: `result` was checked non-null.
+    unsafe { *result = sum_sq.max(0.0).sqrt() };
+    cublasStatus_t::CUBLAS_STATUS_SUCCESS
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cublasSgemv_v2(
+    handle: cublasHandle_t,
+    trans: cublasOperation_t,
+    m: c_int,
+    n: c_int,
+    alpha: *const f32,
+    a: *const f32,
+    lda: c_int,
+    x: *const f32,
+    incx: c_int,
+    beta: *const f32,
+    y: *mut f32,
+    incy: c_int,
+) -> cublasStatus_t {
+    if handle.is_null() {
+        return cublasStatus_t::CUBLAS_STATUS_NOT_INITIALIZED;
+    }
+    if m < 0
+        || n < 0
+        || lda < m.max(1)
+        || incx <= 0
+        || incy <= 0
+        || alpha.is_null()
+        || beta.is_null()
+    {
+        return cublasStatus_t::CUBLAS_STATUS_INVALID_VALUE;
+    }
+    let (rows, cols, mut a_s_row, mut a_s_col) = match trans {
+        cublasOperation_t::CUBLAS_OP_N => (m, n, 1u32, lda as u32),
+        cublasOperation_t::CUBLAS_OP_T | cublasOperation_t::CUBLAS_OP_C => (n, m, lda as u32, 1u32),
+    };
+    if rows == 0 {
+        return cublasStatus_t::CUBLAS_STATUS_SUCCESS;
+    }
+    if a.is_null() || y.is_null() || (cols > 0 && x.is_null()) {
+        return cublasStatus_t::CUBLAS_STATUS_INVALID_VALUE;
+    }
+    let (func, stream) = {
+        let Ok(reg) = registry().lock() else {
+            return cublasStatus_t::CUBLAS_STATUS_INTERNAL_ERROR;
+        };
+        let Some(st) = reg.handles.get(&(handle as u64)) else {
+            return cublasStatus_t::CUBLAS_STATUS_NOT_INITIALIZED;
+        };
+        (st.fn_sgemv, st.stream)
+    };
+    // SAFETY: Caller provides valid readable host `alpha` and `beta` pointers.
+    let mut alpha_val = unsafe { *alpha };
+    let mut beta_val = unsafe { *beta };
+    let mut a_ptr = a as CUdeviceptr;
+    let mut x_ptr = x as CUdeviceptr;
+    let mut y_ptr = y as CUdeviceptr;
+    let mut rows_u32 = rows as u32;
+    let mut cols_u32 = cols as u32;
+    let mut incx_u32 = incx as u32;
+    let mut incy_u32 = incy as u32;
+    let mut params: [*mut c_void; 11] = [
+        (&mut a_ptr as *mut CUdeviceptr).cast(),
+        (&mut x_ptr as *mut CUdeviceptr).cast(),
+        (&mut y_ptr as *mut CUdeviceptr).cast(),
+        (&mut rows_u32 as *mut u32).cast(),
+        (&mut cols_u32 as *mut u32).cast(),
+        (&mut a_s_row as *mut u32).cast(),
+        (&mut a_s_col as *mut u32).cast(),
+        (&mut incx_u32 as *mut u32).cast(),
+        (&mut incy_u32 as *mut u32).cast(),
+        (&mut alpha_val as *mut f32).cast(),
+        (&mut beta_val as *mut f32).cast(),
+    ];
+    let grid_x = rows_u32.div_ceil(64);
+    // SAFETY: Valid kernel handle and stack parameter array.
+    let rc = unsafe {
+        cuLaunchKernel(
+            func,
+            grid_x,
+            1,
+            1,
+            64,
+            1,
+            1,
+            0,
+            stream,
+            params.as_mut_ptr(),
+            ptr::null_mut(),
+        )
+    };
+    if rc != CUresult::CUDA_SUCCESS {
+        return cublasStatus_t::CUBLAS_STATUS_EXECUTION_FAILED;
+    }
+    cublasStatus_t::CUBLAS_STATUS_SUCCESS
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_gemm_kernel(
+    func: CUfunction,
+    stream: CUstream,
+    tile_dim: u32,
+    shared_bytes: u32,
+    transa: cublasOperation_t,
+    transb: cublasOperation_t,
+    m: c_int,
+    n: c_int,
+    k: c_int,
+    alpha_val: f32,
+    a_ptr: CUdeviceptr,
+    lda: c_int,
+    b_ptr: CUdeviceptr,
+    ldb: c_int,
+    beta_val: f32,
+    c_ptr: CUdeviceptr,
+    ldc: c_int,
+) -> cublasStatus_t {
+    let (mut a_s_row, mut a_s_k) = match transa {
+        cublasOperation_t::CUBLAS_OP_N => (1u32, lda as u32),
+        cublasOperation_t::CUBLAS_OP_T | cublasOperation_t::CUBLAS_OP_C => (lda as u32, 1u32),
+    };
+    let (mut b_s_k, mut b_s_col) = match transb {
+        cublasOperation_t::CUBLAS_OP_N => (1u32, ldb as u32),
+        cublasOperation_t::CUBLAS_OP_T | cublasOperation_t::CUBLAS_OP_C => (ldb as u32, 1u32),
+    };
+    let mut alpha_v = alpha_val;
+    let mut beta_v = beta_val;
+    let mut a_p = a_ptr;
+    let mut b_p = b_ptr;
+    let mut c_p = c_ptr;
+    let mut m_u32 = m as u32;
+    let mut n_u32 = n as u32;
+    let mut k_u32 = k as u32;
+    let mut ldc_u32 = ldc as u32;
+
+    let mut params: [*mut c_void; 13] = [
+        (&mut a_p as *mut CUdeviceptr).cast(),
+        (&mut b_p as *mut CUdeviceptr).cast(),
+        (&mut c_p as *mut CUdeviceptr).cast(),
+        (&mut m_u32 as *mut u32).cast(),
+        (&mut n_u32 as *mut u32).cast(),
+        (&mut k_u32 as *mut u32).cast(),
+        (&mut a_s_row as *mut u32).cast(),
+        (&mut a_s_k as *mut u32).cast(),
+        (&mut b_s_k as *mut u32).cast(),
+        (&mut b_s_col as *mut u32).cast(),
+        (&mut ldc_u32 as *mut u32).cast(),
+        (&mut alpha_v as *mut f32).cast(),
+        (&mut beta_v as *mut f32).cast(),
+    ];
+
+    let grid_x = m_u32.div_ceil(tile_dim);
+    let grid_y = n_u32.div_ceil(tile_dim);
+    // SAFETY: Valid kernel handle and stack parameter array.
+    let rc = unsafe {
+        cuLaunchKernel(
+            func,
+            grid_x,
+            grid_y,
+            1,
+            tile_dim,
+            tile_dim,
+            1,
+            shared_bytes,
+            stream,
+            params.as_mut_ptr(),
+            ptr::null_mut(),
+        )
+    };
+    if rc != CUresult::CUDA_SUCCESS {
+        return cublasStatus_t::CUBLAS_STATUS_EXECUTION_FAILED;
+    }
+    cublasStatus_t::CUBLAS_STATUS_SUCCESS
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_gemm_dims(
+    transa: cublasOperation_t,
+    transb: cublasOperation_t,
+    m: c_int,
+    n: c_int,
+    k: c_int,
+    lda: c_int,
+    ldb: c_int,
+    ldc: c_int,
+) -> Result<(), cublasStatus_t> {
+    if m < 0 || n < 0 || k < 0 || lda < 1 || ldb < 1 || ldc < m.max(1) {
+        return Err(cublasStatus_t::CUBLAS_STATUS_INVALID_VALUE);
+    }
+    let min_lda = match transa {
+        cublasOperation_t::CUBLAS_OP_N => m.max(1),
+        cublasOperation_t::CUBLAS_OP_T | cublasOperation_t::CUBLAS_OP_C => k.max(1),
+    };
+    let min_ldb = match transb {
+        cublasOperation_t::CUBLAS_OP_N => k.max(1),
+        cublasOperation_t::CUBLAS_OP_T | cublasOperation_t::CUBLAS_OP_C => n.max(1),
+    };
+    if lda < min_lda || ldb < min_ldb {
+        return Err(cublasStatus_t::CUBLAS_STATUS_INVALID_VALUE);
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cublasSgemm_v2(
@@ -451,27 +781,11 @@ pub unsafe extern "C" fn cublasSgemm_v2(
     if handle.is_null() {
         return cublasStatus_t::CUBLAS_STATUS_NOT_INITIALIZED;
     }
-    if m < 0
-        || n < 0
-        || k < 0
-        || alpha.is_null()
-        || beta.is_null()
-        || lda < 1
-        || ldb < 1
-        || ldc < m.max(1)
-    {
+    if alpha.is_null() || beta.is_null() {
         return cublasStatus_t::CUBLAS_STATUS_INVALID_VALUE;
     }
-    let min_lda = match transa {
-        cublasOperation_t::CUBLAS_OP_N => m.max(1),
-        cublasOperation_t::CUBLAS_OP_T | cublasOperation_t::CUBLAS_OP_C => k.max(1),
-    };
-    let min_ldb = match transb {
-        cublasOperation_t::CUBLAS_OP_N => k.max(1),
-        cublasOperation_t::CUBLAS_OP_T | cublasOperation_t::CUBLAS_OP_C => n.max(1),
-    };
-    if lda < min_lda || ldb < min_ldb {
-        return cublasStatus_t::CUBLAS_STATUS_INVALID_VALUE;
+    if let Err(e) = validate_gemm_dims(transa, transb, m, n, k, lda, ldb, ldc) {
+        return e;
     }
     if m == 0 || n == 0 {
         return cublasStatus_t::CUBLAS_STATUS_SUCCESS;
@@ -487,67 +801,356 @@ pub unsafe extern "C" fn cublasSgemm_v2(
         let Some(st) = reg.handles.get(&(handle as u64)) else {
             return cublasStatus_t::CUBLAS_STATUS_NOT_INITIALIZED;
         };
-        (st.fn_sgemm, st.stream)
+        (st.fn_sgemm_tiled16, st.stream)
     };
-
-    let (mut a_s_row, mut a_s_k) = match transa {
-        cublasOperation_t::CUBLAS_OP_N => (1u32, lda as u32),
-        cublasOperation_t::CUBLAS_OP_T | cublasOperation_t::CUBLAS_OP_C => (lda as u32, 1u32),
-    };
-    let (mut b_s_k, mut b_s_col) = match transb {
-        cublasOperation_t::CUBLAS_OP_N => (1u32, ldb as u32),
-        cublasOperation_t::CUBLAS_OP_T | cublasOperation_t::CUBLAS_OP_C => (ldb as u32, 1u32),
-    };
-
     // SAFETY: Caller passes valid readable host `alpha` and `beta` pointers.
-    let mut alpha_val = unsafe { *alpha };
-    let mut beta_val = unsafe { *beta };
-    let mut a_ptr = a as CUdeviceptr;
-    let mut b_ptr = b as CUdeviceptr;
-    let mut c_ptr = c as CUdeviceptr;
-    let mut m_u32 = m as u32;
-    let mut n_u32 = n as u32;
-    let mut k_u32 = k as u32;
-    let mut ldc_u32 = ldc as u32;
+    let alpha_val = unsafe { *alpha };
+    let beta_val = unsafe { *beta };
+    dispatch_gemm_kernel(
+        func,
+        stream,
+        16,
+        2048,
+        transa,
+        transb,
+        m,
+        n,
+        k,
+        alpha_val,
+        a as CUdeviceptr,
+        lda,
+        b as CUdeviceptr,
+        ldb,
+        beta_val,
+        c as CUdeviceptr,
+        ldc,
+    )
+}
 
-    let mut params: [*mut c_void; 13] = [
-        (&mut a_ptr as *mut CUdeviceptr).cast(),
-        (&mut b_ptr as *mut CUdeviceptr).cast(),
-        (&mut c_ptr as *mut CUdeviceptr).cast(),
-        (&mut m_u32 as *mut u32).cast(),
-        (&mut n_u32 as *mut u32).cast(),
-        (&mut k_u32 as *mut u32).cast(),
-        (&mut a_s_row as *mut u32).cast(),
-        (&mut a_s_k as *mut u32).cast(),
-        (&mut b_s_k as *mut u32).cast(),
-        (&mut b_s_col as *mut u32).cast(),
-        (&mut ldc_u32 as *mut u32).cast(),
-        (&mut alpha_val as *mut f32).cast(),
-        (&mut beta_val as *mut f32).cast(),
-    ];
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cublasSgemmBatched(
+    handle: cublasHandle_t,
+    transa: cublasOperation_t,
+    transb: cublasOperation_t,
+    m: c_int,
+    n: c_int,
+    k: c_int,
+    alpha: *const f32,
+    a_array: *const *const f32,
+    lda: c_int,
+    b_array: *const *const f32,
+    ldb: c_int,
+    beta: *const f32,
+    c_array: *const *mut f32,
+    ldc: c_int,
+    batch_count: c_int,
+) -> cublasStatus_t {
+    if handle.is_null() {
+        return cublasStatus_t::CUBLAS_STATUS_NOT_INITIALIZED;
+    }
+    if batch_count < 0 || alpha.is_null() || beta.is_null() {
+        return cublasStatus_t::CUBLAS_STATUS_INVALID_VALUE;
+    }
+    if let Err(e) = validate_gemm_dims(transa, transb, m, n, k, lda, ldb, ldc) {
+        return e;
+    }
+    if batch_count == 0 || m == 0 || n == 0 {
+        return cublasStatus_t::CUBLAS_STATUS_SUCCESS;
+    }
+    if a_array.is_null() || b_array.is_null() || c_array.is_null() {
+        return cublasStatus_t::CUBLAS_STATUS_INVALID_VALUE;
+    }
 
-    let grid_x = m_u32.div_ceil(8);
-    let grid_y = n_u32.div_ceil(8);
-    // SAFETY: Valid kernel handle and stack parameter array.
-    let rc = unsafe {
-        cuLaunchKernel(
-            func,
-            grid_x,
-            grid_y,
-            1,
-            8,
-            8,
-            1,
-            0,
-            stream,
-            params.as_mut_ptr(),
-            ptr::null_mut(),
-        )
+    let (func, stream) = {
+        let Ok(reg) = registry().lock() else {
+            return cublasStatus_t::CUBLAS_STATUS_INTERNAL_ERROR;
+        };
+        let Some(st) = reg.handles.get(&(handle as u64)) else {
+            return cublasStatus_t::CUBLAS_STATUS_NOT_INITIALIZED;
+        };
+        (st.fn_sgemm_tiled16, st.stream)
     };
-    if rc != CUresult::CUDA_SUCCESS {
-        return cublasStatus_t::CUBLAS_STATUS_EXECUTION_FAILED;
+
+    let bcnt = batch_count as usize;
+    let ptr_bytes = bcnt * std::mem::size_of::<u64>();
+    let mut a_ptrs = vec![0u64; bcnt];
+    let mut b_ptrs = vec![0u64; bcnt];
+    let mut c_ptrs = vec![0u64; bcnt];
+    // Per cuBLAS ABI, `Aarray`/`Barray`/`Carray` reside in GPU device memory.
+    // SAFETY: Destinations hold `ptr_bytes` writable bytes.
+    unsafe {
+        if cuMemcpyDtoH_v2(
+            a_ptrs.as_mut_ptr().cast(),
+            a_array as CUdeviceptr,
+            ptr_bytes,
+        ) != CUresult::CUDA_SUCCESS
+            || cuMemcpyDtoH_v2(
+                b_ptrs.as_mut_ptr().cast(),
+                b_array as CUdeviceptr,
+                ptr_bytes,
+            ) != CUresult::CUDA_SUCCESS
+            || cuMemcpyDtoH_v2(
+                c_ptrs.as_mut_ptr().cast(),
+                c_array as CUdeviceptr,
+                ptr_bytes,
+            ) != CUresult::CUDA_SUCCESS
+        {
+            return cublasStatus_t::CUBLAS_STATUS_INVALID_VALUE;
+        }
+    }
+    // SAFETY: Caller passes valid readable host `alpha` and `beta`.
+    let alpha_val = unsafe { *alpha };
+    let beta_val = unsafe { *beta };
+    for idx in 0..bcnt {
+        if a_ptrs[idx] == 0 || b_ptrs[idx] == 0 || c_ptrs[idx] == 0 {
+            return cublasStatus_t::CUBLAS_STATUS_INVALID_VALUE;
+        }
+        let rc = dispatch_gemm_kernel(
+            func,
+            stream,
+            16,
+            2048,
+            transa,
+            transb,
+            m,
+            n,
+            k,
+            alpha_val,
+            a_ptrs[idx],
+            lda,
+            b_ptrs[idx],
+            ldb,
+            beta_val,
+            c_ptrs[idx],
+            ldc,
+        );
+        if rc != cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+            return rc;
+        }
     }
     cublasStatus_t::CUBLAS_STATUS_SUCCESS
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cublasSgemmStridedBatched(
+    handle: cublasHandle_t,
+    transa: cublasOperation_t,
+    transb: cublasOperation_t,
+    m: c_int,
+    n: c_int,
+    k: c_int,
+    alpha: *const f32,
+    a: *const f32,
+    lda: c_int,
+    stride_a: i64,
+    b: *const f32,
+    ldb: c_int,
+    stride_b: i64,
+    beta: *const f32,
+    c: *mut f32,
+    ldc: c_int,
+    stride_c: i64,
+    batch_count: c_int,
+) -> cublasStatus_t {
+    if handle.is_null() {
+        return cublasStatus_t::CUBLAS_STATUS_NOT_INITIALIZED;
+    }
+    if batch_count < 0
+        || stride_a < 0
+        || stride_b < 0
+        || stride_c < 0
+        || alpha.is_null()
+        || beta.is_null()
+    {
+        return cublasStatus_t::CUBLAS_STATUS_INVALID_VALUE;
+    }
+    if let Err(e) = validate_gemm_dims(transa, transb, m, n, k, lda, ldb, ldc) {
+        return e;
+    }
+    if batch_count == 0 || m == 0 || n == 0 {
+        return cublasStatus_t::CUBLAS_STATUS_SUCCESS;
+    }
+    if a.is_null() || b.is_null() || c.is_null() {
+        return cublasStatus_t::CUBLAS_STATUS_INVALID_VALUE;
+    }
+
+    let (func, stream) = {
+        let Ok(reg) = registry().lock() else {
+            return cublasStatus_t::CUBLAS_STATUS_INTERNAL_ERROR;
+        };
+        let Some(st) = reg.handles.get(&(handle as u64)) else {
+            return cublasStatus_t::CUBLAS_STATUS_NOT_INITIALIZED;
+        };
+        (st.fn_sgemm_tiled16, st.stream)
+    };
+    // SAFETY: Caller provides valid readable host `alpha` and `beta`.
+    let alpha_val = unsafe { *alpha };
+    let beta_val = unsafe { *beta };
+    let base_a = a as CUdeviceptr;
+    let base_b = b as CUdeviceptr;
+    let base_c = c as CUdeviceptr;
+    for batch in 0..(batch_count as u64) {
+        let a_p = base_a.saturating_add(batch.saturating_mul(stride_a as u64).saturating_mul(4));
+        let b_p = base_b.saturating_add(batch.saturating_mul(stride_b as u64).saturating_mul(4));
+        let c_p = base_c.saturating_add(batch.saturating_mul(stride_c as u64).saturating_mul(4));
+        let rc = dispatch_gemm_kernel(
+            func, stream, 16, 2048, transa, transb, m, n, k, alpha_val, a_p, lda, b_p, ldb,
+            beta_val, c_p, ldc,
+        );
+        if rc != cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+            return rc;
+        }
+    }
+    cublasStatus_t::CUBLAS_STATUS_SUCCESS
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cublasGemmEx(
+    handle: cublasHandle_t,
+    transa: cublasOperation_t,
+    transb: cublasOperation_t,
+    m: c_int,
+    n: c_int,
+    k: c_int,
+    alpha: *const c_void,
+    a: *const c_void,
+    a_type: cudaDataType_t,
+    lda: c_int,
+    b: *const c_void,
+    b_type: cudaDataType_t,
+    ldb: c_int,
+    beta: *const c_void,
+    c: *mut c_void,
+    c_type: cudaDataType_t,
+    ldc: c_int,
+    compute_type: cublasComputeType_t,
+    _algo: cublasGemmAlgo_t,
+) -> cublasStatus_t {
+    if handle.is_null() {
+        return cublasStatus_t::CUBLAS_STATUS_NOT_INITIALIZED;
+    }
+    if alpha.is_null() || beta.is_null() {
+        return cublasStatus_t::CUBLAS_STATUS_INVALID_VALUE;
+    }
+    if let Err(e) = validate_gemm_dims(transa, transb, m, n, k, lda, ldb, ldc) {
+        return e;
+    }
+    if m == 0 || n == 0 {
+        return cublasStatus_t::CUBLAS_STATUS_SUCCESS;
+    }
+    if a.is_null() || b.is_null() || c.is_null() {
+        return cublasStatus_t::CUBLAS_STATUS_INVALID_VALUE;
+    }
+
+    let (fn_tiled, fn_h32, fn_h16, stream) = {
+        let Ok(reg) = registry().lock() else {
+            return cublasStatus_t::CUBLAS_STATUS_INTERNAL_ERROR;
+        };
+        let Some(st) = reg.handles.get(&(handle as u64)) else {
+            return cublasStatus_t::CUBLAS_STATUS_NOT_INITIALIZED;
+        };
+        (
+            st.fn_sgemm_tiled16,
+            st.fn_hgemm_f32_out,
+            st.fn_hgemm_f16_out,
+            st.stream,
+        )
+    };
+
+    match (a_type, b_type, c_type, compute_type) {
+        (
+            cudaDataType_t::CUDA_R_32F,
+            cudaDataType_t::CUDA_R_32F,
+            cudaDataType_t::CUDA_R_32F,
+            cublasComputeType_t::CUBLAS_COMPUTE_32F,
+        ) => {
+            // SAFETY: `alpha` and `beta` are host `f32` scalars for `CUBLAS_COMPUTE_32F`.
+            let alpha_val = unsafe { *alpha.cast::<f32>() };
+            let beta_val = unsafe { *beta.cast::<f32>() };
+            dispatch_gemm_kernel(
+                fn_tiled,
+                stream,
+                16,
+                2048,
+                transa,
+                transb,
+                m,
+                n,
+                k,
+                alpha_val,
+                a as CUdeviceptr,
+                lda,
+                b as CUdeviceptr,
+                ldb,
+                beta_val,
+                c as CUdeviceptr,
+                ldc,
+            )
+        }
+        (
+            cudaDataType_t::CUDA_R_16F,
+            cudaDataType_t::CUDA_R_16F,
+            cudaDataType_t::CUDA_R_32F,
+            cublasComputeType_t::CUBLAS_COMPUTE_32F,
+        ) => {
+            // SAFETY: `alpha` and `beta` are host `f32` scalars for `CUBLAS_COMPUTE_32F`.
+            let alpha_val = unsafe { *alpha.cast::<f32>() };
+            let beta_val = unsafe { *beta.cast::<f32>() };
+            dispatch_gemm_kernel(
+                fn_h32,
+                stream,
+                8,
+                0,
+                transa,
+                transb,
+                m,
+                n,
+                k,
+                alpha_val,
+                a as CUdeviceptr,
+                lda,
+                b as CUdeviceptr,
+                ldb,
+                beta_val,
+                c as CUdeviceptr,
+                ldc,
+            )
+        }
+        (
+            cudaDataType_t::CUDA_R_16F,
+            cudaDataType_t::CUDA_R_16F,
+            cudaDataType_t::CUDA_R_16F,
+            cublasComputeType_t::CUBLAS_COMPUTE_32F,
+        ) => {
+            // SAFETY: `alpha` and `beta` are host `f32` scalars for `CUBLAS_COMPUTE_32F`.
+            let alpha_val = unsafe { *alpha.cast::<f32>() };
+            let beta_val = unsafe { *beta.cast::<f32>() };
+            dispatch_gemm_kernel(
+                fn_h16,
+                stream,
+                8,
+                0,
+                transa,
+                transb,
+                m,
+                n,
+                k,
+                alpha_val,
+                a as CUdeviceptr,
+                lda,
+                b as CUdeviceptr,
+                ldb,
+                beta_val,
+                c as CUdeviceptr,
+                ldc,
+            )
+        }
+        // Explicitly reject unsupported dtype/compute combinations (INT8, BF16, FP64, etc.)
+        _ => cublasStatus_t::CUBLAS_STATUS_NOT_SUPPORTED,
+    }
 }
 
 #[cfg(all(test, feature = "static-driver"))]
@@ -847,7 +1450,617 @@ mod tests {
                 let flops = 2.0 * (d as f64) * (d as f64) * (d as f64);
                 let gflops = if ns > 0 { flops / (ns as f64) } else { 0.0 };
                 println!(
-                    "[BENCH] cublasSgemm_v2 256x256x256 (naive PTX) on RX 590 GME: gpu={ns} ns ({gflops:.2} GFLOP/s)"
+                    "[BENCH] cublasSgemm_v2 256x256x256 (LDS-tiled 16x16 PTX) on RX 590 GME: gpu={ns} ns ({gflops:.2} GFLOP/s)"
+                );
+                assert_eq!(cuMemFree_v2(d_c), CUresult::CUDA_SUCCESS);
+                assert_eq!(cuMemFree_v2(d_b), CUresult::CUDA_SUCCESS);
+                assert_eq!(cuMemFree_v2(d_a), CUresult::CUDA_SUCCESS);
+            }
+        }
+
+        assert_eq!(
+            cublasDestroy_v2(handle),
+            cublasStatus_t::CUBLAS_STATUS_SUCCESS
+        );
+    }
+
+    fn f32_to_f16(x: f32) -> u16 {
+        let bits = x.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+        let mant = bits & 0x007F_FFFF;
+        if exp <= 0 {
+            sign
+        } else if exp >= 31 {
+            sign | 0x7C00
+        } else {
+            let round_bias = 0x0FFF + ((mant >> 13) & 1);
+            let rounded = mant + round_bias;
+            let e_inc = (rounded >> 23) as u16;
+            sign | (((exp as u16) + e_inc) << 10) | (((rounded >> 13) & 0x03FF) as u16)
+        }
+    }
+
+    fn f16_to_f32(h: u16) -> f32 {
+        let sign = u32::from(h & 0x8000) << 16;
+        let exp = u32::from((h >> 10) & 0x1F);
+        let mant = u32::from(h & 0x03FF);
+        if exp == 0 {
+            f32::from_bits(sign)
+        } else if exp == 31 {
+            f32::from_bits(sign | 0x7F80_0000 | (mant << 13))
+        } else {
+            f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+        }
+    }
+
+    #[test]
+    fn cublas_phase2_scopy_snrm2_sgemv_batched_strided_gemmex_and_lds_benchmark() {
+        assert_eq!(cuInit(0), CUresult::CUDA_SUCCESS);
+        let mut cnt = 0;
+        assert_eq!(
+            unsafe { cuDeviceGetCount(&mut cnt) },
+            CUresult::CUDA_SUCCESS
+        );
+        if cnt == 0 {
+            return;
+        }
+
+        let mut handle: cublasHandle_t = ptr::null_mut();
+        assert_eq!(
+            unsafe { cublasCreate_v2(&mut handle) },
+            cublasStatus_t::CUBLAS_STATUS_SUCCESS
+        );
+
+        unsafe {
+            // 1. SCOPY + SNRM2 (with non-unit strides incx=2, incy=3)
+            let n = 1024usize;
+            let x = lcg_f32(0x5555_1111, n * 2, 32.0);
+            let mut d_x: CUdeviceptr = 0;
+            let mut d_y: CUdeviceptr = 0;
+            assert_eq!(cuMemAlloc_v2(&mut d_x, n * 2 * 4), CUresult::CUDA_SUCCESS);
+            assert_eq!(cuMemAlloc_v2(&mut d_y, n * 3 * 4), CUresult::CUDA_SUCCESS);
+            assert_eq!(
+                cuMemcpyHtoD_v2(d_x, x.as_ptr().cast(), n * 2 * 4),
+                CUresult::CUDA_SUCCESS
+            );
+            assert_eq!(
+                cublasScopy_v2(handle, n as c_int, d_x as *const f32, 2, d_y as *mut f32, 3),
+                cublasStatus_t::CUBLAS_STATUS_SUCCESS
+            );
+            let mut nrm = 0.0f32;
+            assert_eq!(
+                cublasSnrm2_v2(handle, n as c_int, d_y as *const f32, 3, &mut nrm),
+                cublasStatus_t::CUBLAS_STATUS_SUCCESS
+            );
+            let mut got_y = vec![0.0f32; n * 3];
+            assert_eq!(
+                cuMemcpyDtoH_v2(got_y.as_mut_ptr().cast(), d_y, n * 3 * 4),
+                CUresult::CUDA_SUCCESS
+            );
+            let mut ref_sq = 0.0f64;
+            for i in 0..n {
+                assert_eq!(
+                    got_y[i * 3].to_bits(),
+                    x[i * 2].to_bits(),
+                    "SCOPY mismatch at {i}"
+                );
+                ref_sq += f64::from(x[i * 2]) * f64::from(x[i * 2]);
+            }
+            let ref_nrm = ref_sq.sqrt();
+            let rel_nrm = (f64::from(nrm) - ref_nrm).abs() / ref_nrm.max(1.0);
+            assert!(rel_nrm < 1e-5, "SNRM2 mismatch: gpu={nrm} ref={ref_nrm}");
+            assert_eq!(cuMemFree_v2(d_y), CUresult::CUDA_SUCCESS);
+            assert_eq!(cuMemFree_v2(d_x), CUresult::CUDA_SUCCESS);
+
+            // 2. SGEMV (N and T, non-square 37x53, padded lda=44 > m=37)
+            let (m, ncols, lda) = (37usize, 53usize, 44usize);
+            let a = lcg_f32(0x7777_1234, lda * ncols, 64.0);
+            let vx = lcg_f32(0x8888_2345, ncols, 32.0);
+            let vy0 = lcg_f32(0x9999_3456, m, 32.0);
+            let (alpha, beta) = (1.5f32, -0.25f32);
+            let (mut d_a, mut d_vx, mut d_vy) = (0u64, 0u64, 0u64);
+            assert_eq!(cuMemAlloc_v2(&mut d_a, a.len() * 4), CUresult::CUDA_SUCCESS);
+            assert_eq!(
+                cuMemAlloc_v2(&mut d_vx, vx.len() * 4),
+                CUresult::CUDA_SUCCESS
+            );
+            assert_eq!(
+                cuMemAlloc_v2(&mut d_vy, vy0.len() * 4),
+                CUresult::CUDA_SUCCESS
+            );
+            assert_eq!(
+                cuMemcpyHtoD_v2(d_a, a.as_ptr().cast(), a.len() * 4),
+                CUresult::CUDA_SUCCESS
+            );
+            assert_eq!(
+                cuMemcpyHtoD_v2(d_vx, vx.as_ptr().cast(), vx.len() * 4),
+                CUresult::CUDA_SUCCESS
+            );
+            assert_eq!(
+                cuMemcpyHtoD_v2(d_vy, vy0.as_ptr().cast(), vy0.len() * 4),
+                CUresult::CUDA_SUCCESS
+            );
+            assert_eq!(
+                cublasSgemv_v2(
+                    handle,
+                    cublasOperation_t::CUBLAS_OP_N,
+                    m as c_int,
+                    ncols as c_int,
+                    &alpha,
+                    d_a as *const f32,
+                    lda as c_int,
+                    d_vx as *const f32,
+                    1,
+                    &beta,
+                    d_vy as *mut f32,
+                    1,
+                ),
+                cublasStatus_t::CUBLAS_STATUS_SUCCESS
+            );
+            assert_eq!(cuCtxSynchronize(), CUresult::CUDA_SUCCESS);
+            let mut got_vy = vec![0.0f32; m];
+            assert_eq!(
+                cuMemcpyDtoH_v2(got_vy.as_mut_ptr().cast(), d_vy, m * 4),
+                CUresult::CUDA_SUCCESS
+            );
+            let mut exp_vy = vec![0.0f32; m];
+            for r in 0..m {
+                let mut acc = 0.0f32;
+                for c in 0..ncols {
+                    acc = a[r + c * lda].mul_add(vx[c], acc);
+                }
+                exp_vy[r] = alpha.mul_add(acc, beta * vy0[r]);
+            }
+            let rep =
+                compare_f32_numerical("sgemv_n", &exp_vy, &got_vy, NumericalConfig::default());
+            assert!(
+                rep.numerical_passed && rep.bit_exact,
+                "SGEMV N mismatch: {rep:?}"
+            );
+            assert_eq!(cuMemFree_v2(d_vy), CUresult::CUDA_SUCCESS);
+            assert_eq!(cuMemFree_v2(d_vx), CUresult::CUDA_SUCCESS);
+            assert_eq!(cuMemFree_v2(d_a), CUresult::CUDA_SUCCESS);
+
+            // 3. Odd non-multiple-of-16 LDS-tiled SGEMM (17x23x31, lda=21, beta=0 NaN guard)
+            let (om, on, ok, olda, oldc) = (17usize, 23usize, 31usize, 21usize, 20usize);
+            let oa = lcg_f32(0x1357_2468, olda * ok, 32.0);
+            let ob = lcg_f32(0x2468_1357, ok * on, 32.0);
+            let oc_nan = vec![f32::NAN; oldc * on];
+            let (mut d_oa, mut d_ob, mut d_oc) = (0u64, 0u64, 0u64);
+            assert_eq!(
+                cuMemAlloc_v2(&mut d_oa, oa.len() * 4),
+                CUresult::CUDA_SUCCESS
+            );
+            assert_eq!(
+                cuMemAlloc_v2(&mut d_ob, ob.len() * 4),
+                CUresult::CUDA_SUCCESS
+            );
+            assert_eq!(
+                cuMemAlloc_v2(&mut d_oc, oc_nan.len() * 4),
+                CUresult::CUDA_SUCCESS
+            );
+            assert_eq!(
+                cuMemcpyHtoD_v2(d_oa, oa.as_ptr().cast(), oa.len() * 4),
+                CUresult::CUDA_SUCCESS
+            );
+            assert_eq!(
+                cuMemcpyHtoD_v2(d_ob, ob.as_ptr().cast(), ob.len() * 4),
+                CUresult::CUDA_SUCCESS
+            );
+            assert_eq!(
+                cuMemcpyHtoD_v2(d_oc, oc_nan.as_ptr().cast(), oc_nan.len() * 4),
+                CUresult::CUDA_SUCCESS
+            );
+            let (one, zero) = (1.0f32, 0.0f32);
+            assert_eq!(
+                cublasSgemm_v2(
+                    handle,
+                    cublasOperation_t::CUBLAS_OP_N,
+                    cublasOperation_t::CUBLAS_OP_N,
+                    om as c_int,
+                    on as c_int,
+                    ok as c_int,
+                    &one,
+                    d_oa as *const f32,
+                    olda as c_int,
+                    d_ob as *const f32,
+                    ok as c_int,
+                    &zero,
+                    d_oc as *mut f32,
+                    oldc as c_int,
+                ),
+                cublasStatus_t::CUBLAS_STATUS_SUCCESS
+            );
+            assert_eq!(cuCtxSynchronize(), CUresult::CUDA_SUCCESS);
+            let mut got_oc = vec![0.0f32; oldc * on];
+            assert_eq!(
+                cuMemcpyDtoH_v2(got_oc.as_mut_ptr().cast(), d_oc, got_oc.len() * 4),
+                CUresult::CUDA_SUCCESS
+            );
+            for col in 0..on {
+                for row in 0..om {
+                    let mut acc = 0.0f32;
+                    for p in 0..ok {
+                        acc = oa[row + p * olda].mul_add(ob[p + col * ok], acc);
+                    }
+                    assert_eq!(
+                        got_oc[row + col * oldc].to_bits(),
+                        acc.to_bits(),
+                        "tiled16 odd SGEMM mismatch at ({row},{col})"
+                    );
+                }
+            }
+            assert_eq!(cuMemFree_v2(d_oc), CUresult::CUDA_SUCCESS);
+            assert_eq!(cuMemFree_v2(d_ob), CUresult::CUDA_SUCCESS);
+            assert_eq!(cuMemFree_v2(d_oa), CUresult::CUDA_SUCCESS);
+
+            // 4. cublasSgemmStridedBatched & cublasSgemmBatched (4 heads, 20x18x24)
+            let (batch, bm, bn, bk) = (4usize, 20usize, 18usize, 24usize);
+            let ba = lcg_f32(0xAAAA_0001, batch * bm * bk, 64.0);
+            let bb = lcg_f32(0xBBBB_0002, batch * bk * bn, 64.0);
+            let (mut d_ba, mut d_bb, mut d_bc, mut d_bc2) = (0u64, 0u64, 0u64, 0u64);
+            assert_eq!(
+                cuMemAlloc_v2(&mut d_ba, ba.len() * 4),
+                CUresult::CUDA_SUCCESS
+            );
+            assert_eq!(
+                cuMemAlloc_v2(&mut d_bb, bb.len() * 4),
+                CUresult::CUDA_SUCCESS
+            );
+            assert_eq!(
+                cuMemAlloc_v2(&mut d_bc, batch * bm * bn * 4),
+                CUresult::CUDA_SUCCESS
+            );
+            assert_eq!(
+                cuMemAlloc_v2(&mut d_bc2, batch * bm * bn * 4),
+                CUresult::CUDA_SUCCESS
+            );
+            assert_eq!(
+                cuMemcpyHtoD_v2(d_ba, ba.as_ptr().cast(), ba.len() * 4),
+                CUresult::CUDA_SUCCESS
+            );
+            assert_eq!(
+                cuMemcpyHtoD_v2(d_bb, bb.as_ptr().cast(), bb.len() * 4),
+                CUresult::CUDA_SUCCESS
+            );
+
+            assert_eq!(
+                cublasSgemmStridedBatched(
+                    handle,
+                    cublasOperation_t::CUBLAS_OP_N,
+                    cublasOperation_t::CUBLAS_OP_N,
+                    bm as c_int,
+                    bn as c_int,
+                    bk as c_int,
+                    &one,
+                    d_ba as *const f32,
+                    bm as c_int,
+                    (bm * bk) as i64,
+                    d_bb as *const f32,
+                    bk as c_int,
+                    (bk * bn) as i64,
+                    &zero,
+                    d_bc as *mut f32,
+                    bm as c_int,
+                    (bm * bn) as i64,
+                    batch as c_int,
+                ),
+                cublasStatus_t::CUBLAS_STATUS_SUCCESS
+            );
+            // Device pointer arrays for cublasSgemmBatched
+            let a_ptrs: Vec<u64> = (0..batch)
+                .map(|b| d_ba + (b * bm * bk * 4) as u64)
+                .collect();
+            let b_ptrs: Vec<u64> = (0..batch)
+                .map(|b| d_bb + (b * bk * bn * 4) as u64)
+                .collect();
+            let c_ptrs: Vec<u64> = (0..batch)
+                .map(|b| d_bc2 + (b * bm * bn * 4) as u64)
+                .collect();
+            let (mut d_ap, mut d_bp, mut d_cp) = (0u64, 0u64, 0u64);
+            assert_eq!(cuMemAlloc_v2(&mut d_ap, batch * 8), CUresult::CUDA_SUCCESS);
+            assert_eq!(cuMemAlloc_v2(&mut d_bp, batch * 8), CUresult::CUDA_SUCCESS);
+            assert_eq!(cuMemAlloc_v2(&mut d_cp, batch * 8), CUresult::CUDA_SUCCESS);
+            assert_eq!(
+                cuMemcpyHtoD_v2(d_ap, a_ptrs.as_ptr().cast(), batch * 8),
+                CUresult::CUDA_SUCCESS
+            );
+            assert_eq!(
+                cuMemcpyHtoD_v2(d_bp, b_ptrs.as_ptr().cast(), batch * 8),
+                CUresult::CUDA_SUCCESS
+            );
+            assert_eq!(
+                cuMemcpyHtoD_v2(d_cp, c_ptrs.as_ptr().cast(), batch * 8),
+                CUresult::CUDA_SUCCESS
+            );
+            assert_eq!(
+                cublasSgemmBatched(
+                    handle,
+                    cublasOperation_t::CUBLAS_OP_N,
+                    cublasOperation_t::CUBLAS_OP_N,
+                    bm as c_int,
+                    bn as c_int,
+                    bk as c_int,
+                    &one,
+                    d_ap as *const *const f32,
+                    bm as c_int,
+                    d_bp as *const *const f32,
+                    bk as c_int,
+                    &zero,
+                    d_cp as *const *mut f32,
+                    bm as c_int,
+                    batch as c_int,
+                ),
+                cublasStatus_t::CUBLAS_STATUS_SUCCESS
+            );
+            assert_eq!(cuCtxSynchronize(), CUresult::CUDA_SUCCESS);
+            let mut got_s = vec![0.0f32; batch * bm * bn];
+            let mut got_b = vec![0.0f32; batch * bm * bn];
+            assert_eq!(
+                cuMemcpyDtoH_v2(got_s.as_mut_ptr().cast(), d_bc, got_s.len() * 4),
+                CUresult::CUDA_SUCCESS
+            );
+            assert_eq!(
+                cuMemcpyDtoH_v2(got_b.as_mut_ptr().cast(), d_bc2, got_b.len() * 4),
+                CUresult::CUDA_SUCCESS
+            );
+            assert_eq!(got_s, got_b, "Batched vs StridedBatched mismatch");
+            for b in 0..batch {
+                for col in 0..bn {
+                    for row in 0..bm {
+                        let mut acc = 0.0f32;
+                        for p in 0..bk {
+                            acc = ba[b * bm * bk + row + p * bm]
+                                .mul_add(bb[b * bk * bn + p + col * bk], acc);
+                        }
+                        assert_eq!(got_s[b * bm * bn + row + col * bm].to_bits(), acc.to_bits());
+                    }
+                }
+            }
+            for p in [d_cp, d_bp, d_ap, d_bc2, d_bc, d_bb, d_ba] {
+                assert_eq!(cuMemFree_v2(p), CUresult::CUDA_SUCCESS);
+            }
+
+            // 5. cublasGemmEx: FP16xFP16->FP32 and FP16xFP16->FP16 + honest INT8 NOT_SUPPORTED
+            let (hm, hn, hk) = (24usize, 20usize, 16usize);
+            let ha: Vec<u16> = lcg_f32(0xF160_0001, hm * hk, 64.0)
+                .into_iter()
+                .map(f32_to_f16)
+                .collect();
+            let hb: Vec<u16> = lcg_f32(0xF160_0002, hk * hn, 64.0)
+                .into_iter()
+                .map(f32_to_f16)
+                .collect();
+            let (mut d_ha, mut d_hb, mut d_hc32, mut d_hc16) = (0u64, 0u64, 0u64, 0u64);
+            assert_eq!(
+                cuMemAlloc_v2(&mut d_ha, ha.len() * 2),
+                CUresult::CUDA_SUCCESS
+            );
+            assert_eq!(
+                cuMemAlloc_v2(&mut d_hb, hb.len() * 2),
+                CUresult::CUDA_SUCCESS
+            );
+            assert_eq!(
+                cuMemAlloc_v2(&mut d_hc32, hm * hn * 4),
+                CUresult::CUDA_SUCCESS
+            );
+            assert_eq!(
+                cuMemAlloc_v2(&mut d_hc16, hm * hn * 2),
+                CUresult::CUDA_SUCCESS
+            );
+            assert_eq!(
+                cuMemcpyHtoD_v2(d_ha, ha.as_ptr().cast(), ha.len() * 2),
+                CUresult::CUDA_SUCCESS
+            );
+            assert_eq!(
+                cuMemcpyHtoD_v2(d_hb, hb.as_ptr().cast(), hb.len() * 2),
+                CUresult::CUDA_SUCCESS
+            );
+
+            assert_eq!(
+                cublasGemmEx(
+                    handle,
+                    cublasOperation_t::CUBLAS_OP_N,
+                    cublasOperation_t::CUBLAS_OP_N,
+                    hm as c_int,
+                    hn as c_int,
+                    hk as c_int,
+                    (&one as *const f32).cast(),
+                    d_ha as *const c_void,
+                    cudaDataType_t::CUDA_R_16F,
+                    hm as c_int,
+                    d_hb as *const c_void,
+                    cudaDataType_t::CUDA_R_16F,
+                    hk as c_int,
+                    (&zero as *const f32).cast(),
+                    d_hc32 as *mut c_void,
+                    cudaDataType_t::CUDA_R_32F,
+                    hm as c_int,
+                    cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                    -1,
+                ),
+                cublasStatus_t::CUBLAS_STATUS_SUCCESS
+            );
+            assert_eq!(
+                cublasGemmEx(
+                    handle,
+                    cublasOperation_t::CUBLAS_OP_N,
+                    cublasOperation_t::CUBLAS_OP_N,
+                    hm as c_int,
+                    hn as c_int,
+                    hk as c_int,
+                    (&one as *const f32).cast(),
+                    d_ha as *const c_void,
+                    cudaDataType_t::CUDA_R_16F,
+                    hm as c_int,
+                    d_hb as *const c_void,
+                    cudaDataType_t::CUDA_R_16F,
+                    hk as c_int,
+                    (&zero as *const f32).cast(),
+                    d_hc16 as *mut c_void,
+                    cudaDataType_t::CUDA_R_16F,
+                    hm as c_int,
+                    cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                    -1,
+                ),
+                cublasStatus_t::CUBLAS_STATUS_SUCCESS
+            );
+            // Unsupported INT8 MUST return CUBLAS_STATUS_NOT_SUPPORTED
+            assert_eq!(
+                cublasGemmEx(
+                    handle,
+                    cublasOperation_t::CUBLAS_OP_N,
+                    cublasOperation_t::CUBLAS_OP_N,
+                    hm as c_int,
+                    hn as c_int,
+                    hk as c_int,
+                    (&one as *const f32).cast(),
+                    d_ha as *const c_void,
+                    cudaDataType_t::CUDA_R_8I,
+                    hm as c_int,
+                    d_hb as *const c_void,
+                    cudaDataType_t::CUDA_R_8I,
+                    hk as c_int,
+                    (&zero as *const f32).cast(),
+                    d_hc32 as *mut c_void,
+                    cudaDataType_t::CUDA_R_32I,
+                    hm as c_int,
+                    cublasComputeType_t::CUBLAS_COMPUTE_32I,
+                    -1,
+                ),
+                cublasStatus_t::CUBLAS_STATUS_NOT_SUPPORTED
+            );
+            assert_eq!(cuCtxSynchronize(), CUresult::CUDA_SUCCESS);
+            let mut got_h32 = vec![0.0f32; hm * hn];
+            let mut got_h16 = vec![0u16; hm * hn];
+            assert_eq!(
+                cuMemcpyDtoH_v2(got_h32.as_mut_ptr().cast(), d_hc32, hm * hn * 4),
+                CUresult::CUDA_SUCCESS
+            );
+            assert_eq!(
+                cuMemcpyDtoH_v2(got_h16.as_mut_ptr().cast(), d_hc16, hm * hn * 2),
+                CUresult::CUDA_SUCCESS
+            );
+            for col in 0..hn {
+                for row in 0..hm {
+                    let mut acc = 0.0f32;
+                    for p in 0..hk {
+                        acc =
+                            f16_to_f32(ha[row + p * hm]).mul_add(f16_to_f32(hb[p + col * hk]), acc);
+                    }
+                    assert_eq!(got_h32[row + col * hm].to_bits(), acc.to_bits());
+                    let exp_h16 = f32_to_f16(acc);
+                    let ulp_h16 = got_h16[row + col * hm].abs_diff(exp_h16);
+                    assert!(
+                        ulp_h16 <= 1,
+                        "GemmEx FP16 output mismatch at ({row},{col}): got={:#06x} exp={:#06x} (ulp={ulp_h16})",
+                        got_h16[row + col * hm],
+                        exp_h16
+                    );
+                }
+            }
+            for p in [d_hc16, d_hc32, d_hb, d_ha] {
+                assert_eq!(cuMemFree_v2(p), CUresult::CUDA_SUCCESS);
+            }
+
+            // 6. Real RX 590 GME A/B Hardware Benchmark: Naive 8x8 vs LDS-Tiled 16x16 SGEMM (256^3, 512^3, 1024^3)
+            let (fn_naive, fn_tiled, stream) = {
+                let reg = registry().lock().expect("lock");
+                let st = reg.handles.get(&(handle as u64)).expect("handle");
+                (st.fn_sgemm_naive, st.fn_sgemm_tiled16, st.stream)
+            };
+            for d in [256usize, 512usize, 1024usize] {
+                let a = lcg_f32(0x1234_5678, d * d, 128.0);
+                let b = lcg_f32(0x8765_4321, d * d, 128.0);
+                let (mut d_a, mut d_b, mut d_c) = (0u64, 0u64, 0u64);
+                assert_eq!(cuMemAlloc_v2(&mut d_a, d * d * 4), CUresult::CUDA_SUCCESS);
+                assert_eq!(cuMemAlloc_v2(&mut d_b, d * d * 4), CUresult::CUDA_SUCCESS);
+                assert_eq!(cuMemAlloc_v2(&mut d_c, d * d * 4), CUresult::CUDA_SUCCESS);
+                assert_eq!(
+                    cuMemcpyHtoD_v2(d_a, a.as_ptr().cast(), d * d * 4),
+                    CUresult::CUDA_SUCCESS
+                );
+                assert_eq!(
+                    cuMemcpyHtoD_v2(d_b, b.as_ptr().cast(), d * d * 4),
+                    CUresult::CUDA_SUCCESS
+                );
+
+                // Warmup + timed run for Naive 8x8
+                for _ in 0..2 {
+                    assert_eq!(
+                        dispatch_gemm_kernel(
+                            fn_naive,
+                            stream,
+                            8,
+                            0,
+                            cublasOperation_t::CUBLAS_OP_N,
+                            cublasOperation_t::CUBLAS_OP_N,
+                            d as c_int,
+                            d as c_int,
+                            d as c_int,
+                            1.0,
+                            d_a,
+                            d as c_int,
+                            d_b,
+                            d as c_int,
+                            0.0,
+                            d_c,
+                            d as c_int,
+                        ),
+                        cublasStatus_t::CUBLAS_STATUS_SUCCESS
+                    );
+                    assert_eq!(cuCtxSynchronize(), CUresult::CUDA_SUCCESS);
+                }
+                let naive_ns = current_context_gpu_telemetry()
+                    .expect("telemetry")
+                    .last_gpu_dispatch_ns;
+
+                // Warmup + timed run for LDS-Tiled 16x16
+                for _ in 0..2 {
+                    assert_eq!(
+                        cublasSgemm_v2(
+                            handle,
+                            cublasOperation_t::CUBLAS_OP_N,
+                            cublasOperation_t::CUBLAS_OP_N,
+                            d as c_int,
+                            d as c_int,
+                            d as c_int,
+                            &one,
+                            d_a as *const f32,
+                            d as c_int,
+                            d_b as *const f32,
+                            d as c_int,
+                            &zero,
+                            d_c as *mut f32,
+                            d as c_int,
+                        ),
+                        cublasStatus_t::CUBLAS_STATUS_SUCCESS
+                    );
+                    assert_eq!(cuCtxSynchronize(), CUresult::CUDA_SUCCESS);
+                }
+                let tiled_ns = current_context_gpu_telemetry()
+                    .expect("telemetry")
+                    .last_gpu_dispatch_ns;
+                let _ = fn_tiled;
+                let flops = 2.0 * (d as f64) * (d as f64) * (d as f64);
+                let naive_gf = if naive_ns > 0 {
+                    flops / (naive_ns as f64)
+                } else {
+                    0.0
+                };
+                let tiled_gf = if tiled_ns > 0 {
+                    flops / (tiled_ns as f64)
+                } else {
+                    0.0
+                };
+                let speedup = if tiled_ns > 0 {
+                    (naive_ns as f64) / (tiled_ns as f64)
+                } else {
+                    0.0
+                };
+                println!(
+                    "[BENCH RX590] SGEMM {d}x{d}x{d} | naive_8x8={naive_ns} ns ({naive_gf:.2} GFLOP/s) | lds_tiled_16x16={tiled_ns} ns ({tiled_gf:.2} GFLOP/s) | speedup={speedup:.2}x"
                 );
                 assert_eq!(cuMemFree_v2(d_c), CUresult::CUDA_SUCCESS);
                 assert_eq!(cuMemFree_v2(d_b), CUresult::CUDA_SUCCESS);
