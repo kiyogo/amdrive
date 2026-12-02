@@ -52,6 +52,15 @@ def make_f32_inputs(n: int) -> tuple[bytes, bytes]:
     return struct.pack(f"<{n}f", *a), struct.pack(f"<{n}f", *b)
 
 
+def make_matmul_i32_inputs(dim: int = 64) -> tuple[bytes, bytes]:
+    count = dim * dim
+    raw_a = lcg_u32(SEED ^ 0x4D415441, count)
+    raw_b = lcg_u32(SEED ^ 0x4D415442, count)
+    a = [((v & 0xFF) - 128) for v in raw_a]
+    b = [(((v >> 8) & 0xFF) - 128) for v in raw_b]
+    return struct.pack(f"<{count}i", *a), struct.pack(f"<{count}i", *b)
+
+
 def cpu_oracle(op: str, a_bytes: bytes, b_bytes: bytes, n: int) -> bytes:
     if op in ("vector_add_i32", "vector_sub_i32", "vector_mul_i32"):
         a = struct.unpack(f"<{n}i", a_bytes)
@@ -68,6 +77,32 @@ def cpu_oracle(op: str, a_bytes: bytes, b_bytes: bytes, n: int) -> bytes:
         b = struct.unpack(f"<{n}f", b_bytes)
         res = [struct.unpack("<f", struct.pack("<f", x + y))[0] for x, y in zip(a, b)]
         return struct.pack(f"<{n}f", *res)
+    if op == "matmul_i32":
+        dim = 64
+        a = struct.unpack(f"<{dim*dim}i", a_bytes)
+        b = struct.unpack(f"<{dim*dim}i", b_bytes)
+        out = []
+        for row in range(dim):
+            for col in range(dim):
+                acc = 0
+                for k in range(dim):
+                    acc = (acc + a[row * dim + k] * b[k * dim + col]) & 0xFFFFFFFF
+                out.append(((acc + 0x80000000) & 0xFFFFFFFF) - 0x80000000)
+        return struct.pack(f"<{dim*dim}i", *out)
+    if op == "shared_reverse_i32":
+        a = struct.unpack(f"<{n}i", a_bytes)
+        out = []
+        for base in range(0, n, 64):
+            chunk = a[base:base + 64]
+            out.extend(reversed(chunk))
+        return struct.pack(f"<{n}i", *out)
+    if op == "reduce_sum_i32":
+        a = struct.unpack(f"<{n}i", a_bytes)
+        out = []
+        for base in range(0, n, 64):
+            s = sum(a[base:base + 64]) & 0xFFFFFFFF
+            out.append(((s + 0x80000000) & 0xFFFFFFFF) - 0x80000000)
+        return struct.pack(f"<{n // 64}i", *out)
     if op == "memcpy_d2d":
         return a_bytes
     if op == "memset_d32":
@@ -182,6 +217,340 @@ def build_spirv_binary_op(op: str) -> bytes:
     words += inst(62, ID_PTR_OUT, ID_RES)
     words += inst(253)  # OpReturn
     words += inst(56)  # OpFunctionEnd
+    return struct.pack(f"<{len(words)}I", *words)
+
+
+def build_spirv_matmul_i32(dim: int = 64) -> bytes:
+    """Reference SPIR-V 1.0 2D matmul_i32 compute shader (LocalSize 8x8x1)."""
+    def inst(opcode: int, *words: int) -> list[int]:
+        return [((len(words) + 1) << 16) | opcode, *words]
+
+    nid = [1]
+    def alloc() -> int:
+        v = nid[0]
+        nid[0] += 1
+        return v
+
+    id_void, id_fn_t, id_main = alloc(), alloc(), alloc()
+    id_bool, id_u32, id_i32, id_v3u32 = alloc(), alloc(), alloc(), alloc()
+    id_ptr_in_v3, id_ptr_in_u32, id_gid = alloc(), alloc(), alloc()
+    id_c0, id_c1, id_cdim, id_ci0 = alloc(), alloc(), alloc(), alloc()
+    id_arr, id_st, id_ptr_uni_st, id_ptr_uni_i32 = alloc(), alloc(), alloc(), alloc()
+    id_ba, id_bb, id_bc = alloc(), alloc(), alloc()
+    id_ptr_fn_u32, id_ptr_fn_i32 = alloc(), alloc()
+    id_vk, id_vacc = alloc(), alloc()
+    id_l_entry, id_l_hdr, id_l_body, id_l_cont, id_l_exit = alloc(), alloc(), alloc(), alloc(), alloc()
+    id_pcol, id_col, id_prow, id_row = alloc(), alloc(), alloc(), alloc()
+    id_k, id_cmp, id_rn, id_ia, id_pa, id_va = alloc(), alloc(), alloc(), alloc(), alloc(), alloc()
+    id_kn, id_ib, id_pb, id_vb, id_prod, id_acc_old, id_acc_new, id_k_next = (
+        alloc(), alloc(), alloc(), alloc(), alloc(), alloc(), alloc(), alloc()
+    )
+    id_rn2, id_ic, id_pc, id_acc_fin = alloc(), alloc(), alloc(), alloc()
+
+    words = [0x07230203, 0x00010000, 0, nid[0], 0]
+    words += inst(17, 1)  # Shader
+    words += inst(14, 0, 1)  # Logical GLSL450
+    words += inst(15, 5, id_main, 0x6E69616D, 0, id_gid)
+    words += inst(16, id_main, 17, 8, 8, 1)  # LocalSize 8 8 1
+
+    words += inst(71, id_gid, 11, 28)  # GlobalInvocationId
+    words += inst(71, id_arr, 6, 4)
+    words += inst(71, id_st, 3)  # BufferBlock
+    words += inst(72, id_st, 0, 35, 0)
+    for bid, bind in ((id_ba, 0), (id_bb, 1), (id_bc, 2)):
+        words += inst(71, bid, 34, 0)
+        words += inst(71, bid, 33, bind)
+
+    words += inst(19, id_void)
+    words += inst(33, id_fn_t, id_void)
+    words += inst(20, id_bool)
+    words += inst(21, id_u32, 32, 0)
+    words += inst(21, id_i32, 32, 1)
+    words += inst(23, id_v3u32, id_u32, 3)
+    words += inst(32, id_ptr_in_v3, 1, id_v3u32)
+    words += inst(32, id_ptr_in_u32, 1, id_u32)
+    words += inst(59, id_ptr_in_v3, id_gid, 1)
+    words += inst(43, id_u32, id_c0, 0)
+    words += inst(43, id_u32, id_c1, 1)
+    words += inst(43, id_u32, id_cdim, dim)
+    words += inst(43, id_i32, id_ci0, 0)
+    words += inst(29, id_arr, id_i32)
+    words += inst(30, id_st, id_arr)
+    words += inst(32, id_ptr_uni_st, 2, id_st)
+    words += inst(32, id_ptr_uni_i32, 2, id_i32)
+    words += inst(59, id_ptr_uni_st, id_ba, 2)
+    words += inst(59, id_ptr_uni_st, id_bb, 2)
+    words += inst(59, id_ptr_uni_st, id_bc, 2)
+    words += inst(32, id_ptr_fn_u32, 7, id_u32)
+    words += inst(32, id_ptr_fn_i32, 7, id_i32)
+
+    words += inst(54, id_void, id_main, 0, id_fn_t)
+    words += inst(248, id_l_entry)
+    words += inst(59, id_ptr_fn_u32, id_vk, 7)
+    words += inst(59, id_ptr_fn_i32, id_vacc, 7)
+    words += inst(65, id_ptr_in_u32, id_pcol, id_gid, id_c0)
+    words += inst(61, id_u32, id_col, id_pcol)
+    words += inst(65, id_ptr_in_u32, id_prow, id_gid, id_c1)
+    words += inst(61, id_u32, id_row, id_prow)
+    words += inst(62, id_vk, id_c0)
+    words += inst(62, id_vacc, id_ci0)
+    words += inst(249, id_l_hdr)
+
+    words += inst(248, id_l_hdr)
+    words += inst(61, id_u32, id_k, id_vk)
+    words += inst(176, id_bool, id_cmp, id_k, id_cdim)  # OpULessThan
+    words += inst(246, id_l_exit, id_l_cont, 0)  # OpLoopMerge immediately precedes branch!
+    words += inst(250, id_cmp, id_l_body, id_l_exit)
+
+    words += inst(248, id_l_body)
+    words += inst(132, id_u32, id_rn, id_row, id_cdim)
+    words += inst(128, id_u32, id_ia, id_rn, id_k)
+    words += inst(65, id_ptr_uni_i32, id_pa, id_ba, id_c0, id_ia)
+    words += inst(61, id_i32, id_va, id_pa)
+    words += inst(132, id_u32, id_kn, id_k, id_cdim)
+    words += inst(128, id_u32, id_ib, id_kn, id_col)
+    words += inst(65, id_ptr_uni_i32, id_pb, id_bb, id_c0, id_ib)
+    words += inst(61, id_i32, id_vb, id_pb)
+    words += inst(132, id_i32, id_prod, id_va, id_vb)
+    words += inst(61, id_i32, id_acc_old, id_vacc)
+    words += inst(128, id_i32, id_acc_new, id_acc_old, id_prod)
+    words += inst(62, id_vacc, id_acc_new)
+    words += inst(249, id_l_cont)
+
+    words += inst(248, id_l_cont)
+    words += inst(128, id_u32, id_k_next, id_k, id_c1)
+    words += inst(62, id_vk, id_k_next)
+    words += inst(249, id_l_hdr)
+
+    words += inst(248, id_l_exit)
+    words += inst(132, id_u32, id_rn2, id_row, id_cdim)
+    words += inst(128, id_u32, id_ic, id_rn2, id_col)
+    words += inst(65, id_ptr_uni_i32, id_pc, id_bc, id_c0, id_ic)
+    words += inst(61, id_i32, id_acc_fin, id_vacc)
+    words += inst(62, id_pc, id_acc_fin)
+    words += inst(253)
+    words += inst(56)
+    return struct.pack(f"<{len(words)}I", *words)
+
+
+def build_spirv_shared_reverse_i32() -> bytes:
+    """Reference SPIR-V 1.0 Workgroup LDS reverse compute shader (LocalSize 64x1x1)."""
+    def inst(opcode: int, *words: int) -> list[int]:
+        return [((len(words) + 1) << 16) | opcode, *words]
+
+    nid = [1]
+    def alloc() -> int:
+        v = nid[0]
+        nid[0] += 1
+        return v
+
+    id_void, id_fn_t, id_main = alloc(), alloc(), alloc()
+    id_u32, id_i32, id_v3u32 = alloc(), alloc(), alloc()
+    id_ptr_in_v3, id_ptr_in_u32, id_gid, id_lid = alloc(), alloc(), alloc(), alloc()
+    id_c0, id_c2, id_c63, id_c64, id_csem = alloc(), alloc(), alloc(), alloc(), alloc()
+    id_rtarr, id_st, id_ptr_uni_st, id_ptr_uni_i32 = alloc(), alloc(), alloc(), alloc()
+    id_bin, id_bout = alloc(), alloc()
+    id_wgarr, id_ptr_wg_arr, id_ptr_wg_i32, id_sdata = alloc(), alloc(), alloc(), alloc()
+    id_lbl = alloc()
+    id_pg, id_g, id_pl, id_l, id_pin, id_vin, id_ps1 = alloc(), alloc(), alloc(), alloc(), alloc(), alloc(), alloc()
+    id_rev, id_ps2, id_vrev, id_pout = alloc(), alloc(), alloc(), alloc()
+
+    words = [0x07230203, 0x00010000, 0, nid[0], 0]
+    words += inst(17, 1)
+    words += inst(14, 0, 1)
+    words += inst(15, 5, id_main, 0x6E69616D, 0, id_gid, id_lid)
+    words += inst(16, id_main, 17, 64, 1, 1)
+
+    words += inst(71, id_gid, 11, 28)  # GlobalInvocationId
+    words += inst(71, id_lid, 11, 27)  # LocalInvocationId
+    words += inst(71, id_rtarr, 6, 4)
+    words += inst(71, id_st, 3)
+    words += inst(72, id_st, 0, 35, 0)
+    for bid, bind in ((id_bin, 0), (id_bout, 1)):
+        words += inst(71, bid, 34, 0)
+        words += inst(71, bid, 33, bind)
+
+    words += inst(19, id_void)
+    words += inst(33, id_fn_t, id_void)
+    words += inst(21, id_u32, 32, 0)
+    words += inst(21, id_i32, 32, 1)
+    words += inst(23, id_v3u32, id_u32, 3)
+    words += inst(32, id_ptr_in_v3, 1, id_v3u32)
+    words += inst(32, id_ptr_in_u32, 1, id_u32)
+    words += inst(59, id_ptr_in_v3, id_gid, 1)
+    words += inst(59, id_ptr_in_v3, id_lid, 1)
+    words += inst(43, id_u32, id_c0, 0)
+    words += inst(43, id_u32, id_c2, 2)
+    words += inst(43, id_u32, id_c63, 63)
+    words += inst(43, id_u32, id_c64, 64)
+    words += inst(43, id_u32, id_csem, 0x108)  # AcqRel | WorkgroupMemory
+    words += inst(29, id_rtarr, id_i32)
+    words += inst(30, id_st, id_rtarr)
+    words += inst(32, id_ptr_uni_st, 2, id_st)
+    words += inst(32, id_ptr_uni_i32, 2, id_i32)
+    words += inst(59, id_ptr_uni_st, id_bin, 2)
+    words += inst(59, id_ptr_uni_st, id_bout, 2)
+    words += inst(28, id_wgarr, id_i32, id_c64)  # OpTypeArray i32[64]
+    words += inst(32, id_ptr_wg_arr, 4, id_wgarr)  # Workgroup
+    words += inst(32, id_ptr_wg_i32, 4, id_i32)
+    words += inst(59, id_ptr_wg_arr, id_sdata, 4)
+
+    words += inst(54, id_void, id_main, 0, id_fn_t)
+    words += inst(248, id_lbl)
+    words += inst(65, id_ptr_in_u32, id_pg, id_gid, id_c0)
+    words += inst(61, id_u32, id_g, id_pg)
+    words += inst(65, id_ptr_in_u32, id_pl, id_lid, id_c0)
+    words += inst(61, id_u32, id_l, id_pl)
+    words += inst(65, id_ptr_uni_i32, id_pin, id_bin, id_c0, id_g)
+    words += inst(61, id_i32, id_vin, id_pin)
+    words += inst(65, id_ptr_wg_i32, id_ps1, id_sdata, id_l)
+    words += inst(62, id_ps1, id_vin)
+    words += inst(224, id_c2, id_c2, id_csem)  # OpControlBarrier
+    words += inst(130, id_u32, id_rev, id_c63, id_l)
+    words += inst(65, id_ptr_wg_i32, id_ps2, id_sdata, id_rev)
+    words += inst(61, id_i32, id_vrev, id_ps2)
+    words += inst(65, id_ptr_uni_i32, id_pout, id_bout, id_c0, id_g)
+    words += inst(62, id_pout, id_vrev)
+    words += inst(253)
+    words += inst(56)
+    return struct.pack(f"<{len(words)}I", *words)
+
+
+def build_spirv_reduce_sum_i32() -> bytes:
+    """Reference SPIR-V 1.0 Workgroup LDS 64-lane parallel tree reduction."""
+    def inst(opcode: int, *words: int) -> list[int]:
+        return [((len(words) + 1) << 16) | opcode, *words]
+
+    nid = [1]
+    def alloc() -> int:
+        v = nid[0]
+        nid[0] += 1
+        return v
+
+    id_void, id_fn_t, id_main = alloc(), alloc(), alloc()
+    id_bool, id_u32, id_i32, id_v3u32 = alloc(), alloc(), alloc(), alloc()
+    id_ptr_in_v3, id_ptr_in_u32, id_gid, id_lid, id_wgid = alloc(), alloc(), alloc(), alloc(), alloc()
+    id_c0, id_c1, id_c2, id_c32, id_c64, id_csem = alloc(), alloc(), alloc(), alloc(), alloc(), alloc()
+    id_rtarr, id_st, id_ptr_uni_st, id_ptr_uni_i32 = alloc(), alloc(), alloc(), alloc()
+    id_bin, id_bout = alloc(), alloc()
+    id_wgarr, id_ptr_wg_arr, id_ptr_wg_i32, id_sdata = alloc(), alloc(), alloc(), alloc()
+    id_ptr_fn_u32, id_vs = alloc(), alloc()
+    id_l_entry, id_l_hdr, id_l_body, id_l_then, id_l_merge, id_l_cont, id_l_exit, id_l_w0, id_l_end = (
+        alloc(), alloc(), alloc(), alloc(), alloc(), alloc(), alloc(), alloc(), alloc()
+    )
+    id_pg, id_g, id_pl, id_l, id_pw, id_w = alloc(), alloc(), alloc(), alloc(), alloc(), alloc()
+    id_pin, id_vin, id_ps_l = alloc(), alloc(), alloc()
+    id_s, id_cmp_s, id_cmp_l, id_ls, id_ps_ls, id_v1, id_v2, id_sum, id_s_next = (
+        alloc(), alloc(), alloc(), alloc(), alloc(), alloc(), alloc(), alloc(), alloc()
+    )
+    id_cmp_0, id_ps0, id_v0, id_pout = alloc(), alloc(), alloc(), alloc()
+
+    words = [0x07230203, 0x00010000, 0, nid[0], 0]
+    words += inst(17, 1)
+    words += inst(14, 0, 1)
+    words += inst(15, 5, id_main, 0x6E69616D, 0, id_gid, id_lid, id_wgid)
+    words += inst(16, id_main, 17, 64, 1, 1)
+
+    words += inst(71, id_gid, 11, 28)
+    words += inst(71, id_lid, 11, 27)
+    words += inst(71, id_wgid, 11, 26)
+    words += inst(71, id_rtarr, 6, 4)
+    words += inst(71, id_st, 3)
+    words += inst(72, id_st, 0, 35, 0)
+    for bid, bind in ((id_bin, 0), (id_bout, 1)):
+        words += inst(71, bid, 34, 0)
+        words += inst(71, bid, 33, bind)
+
+    words += inst(19, id_void)
+    words += inst(33, id_fn_t, id_void)
+    words += inst(20, id_bool)
+    words += inst(21, id_u32, 32, 0)
+    words += inst(21, id_i32, 32, 1)
+    words += inst(23, id_v3u32, id_u32, 3)
+    words += inst(32, id_ptr_in_v3, 1, id_v3u32)
+    words += inst(32, id_ptr_in_u32, 1, id_u32)
+    words += inst(59, id_ptr_in_v3, id_gid, 1)
+    words += inst(59, id_ptr_in_v3, id_lid, 1)
+    words += inst(59, id_ptr_in_v3, id_wgid, 1)
+    words += inst(43, id_u32, id_c0, 0)
+    words += inst(43, id_u32, id_c1, 1)
+    words += inst(43, id_u32, id_c2, 2)
+    words += inst(43, id_u32, id_c32, 32)
+    words += inst(43, id_u32, id_c64, 64)
+    words += inst(43, id_u32, id_csem, 0x108)
+    words += inst(29, id_rtarr, id_i32)
+    words += inst(30, id_st, id_rtarr)
+    words += inst(32, id_ptr_uni_st, 2, id_st)
+    words += inst(32, id_ptr_uni_i32, 2, id_i32)
+    words += inst(59, id_ptr_uni_st, id_bin, 2)
+    words += inst(59, id_ptr_uni_st, id_bout, 2)
+    words += inst(28, id_wgarr, id_i32, id_c64)
+    words += inst(32, id_ptr_wg_arr, 4, id_wgarr)
+    words += inst(32, id_ptr_wg_i32, 4, id_i32)
+    words += inst(59, id_ptr_wg_arr, id_sdata, 4)
+    words += inst(32, id_ptr_fn_u32, 7, id_u32)
+
+    words += inst(54, id_void, id_main, 0, id_fn_t)
+    words += inst(248, id_l_entry)
+    words += inst(59, id_ptr_fn_u32, id_vs, 7)
+    words += inst(65, id_ptr_in_u32, id_pg, id_gid, id_c0)
+    words += inst(61, id_u32, id_g, id_pg)
+    words += inst(65, id_ptr_in_u32, id_pl, id_lid, id_c0)
+    words += inst(61, id_u32, id_l, id_pl)
+    words += inst(65, id_ptr_in_u32, id_pw, id_wgid, id_c0)
+    words += inst(61, id_u32, id_w, id_pw)
+    words += inst(65, id_ptr_uni_i32, id_pin, id_bin, id_c0, id_g)
+    words += inst(61, id_i32, id_vin, id_pin)
+    words += inst(65, id_ptr_wg_i32, id_ps_l, id_sdata, id_l)
+    words += inst(62, id_ps_l, id_vin)
+    words += inst(224, id_c2, id_c2, id_csem)
+    words += inst(62, id_vs, id_c32)
+    words += inst(249, id_l_hdr)
+
+    words += inst(248, id_l_hdr)
+    words += inst(61, id_u32, id_s, id_vs)
+    words += inst(172, id_bool, id_cmp_s, id_s, id_c0)  # s > 0
+    words += inst(246, id_l_exit, id_l_cont, 0)  # OpLoopMerge immediately precedes branch!
+    words += inst(250, id_cmp_s, id_l_body, id_l_exit)
+
+    words += inst(248, id_l_body)
+    words += inst(176, id_bool, id_cmp_l, id_l, id_s)  # l < s
+    words += inst(247, id_l_merge, 0)
+    words += inst(250, id_cmp_l, id_l_then, id_l_merge)
+
+    words += inst(248, id_l_then)
+    words += inst(128, id_u32, id_ls, id_l, id_s)
+    words += inst(65, id_ptr_wg_i32, id_ps_ls, id_sdata, id_ls)
+    words += inst(61, id_i32, id_v1, id_ps_l)
+    words += inst(61, id_i32, id_v2, id_ps_ls)
+    words += inst(128, id_i32, id_sum, id_v1, id_v2)
+    words += inst(62, id_ps_l, id_sum)
+    words += inst(249, id_l_merge)
+
+    words += inst(248, id_l_merge)
+    words += inst(224, id_c2, id_c2, id_csem)
+    words += inst(249, id_l_cont)
+
+    words += inst(248, id_l_cont)
+    words += inst(194, id_u32, id_s_next, id_s, id_c1)  # s >> 1
+    words += inst(62, id_vs, id_s_next)
+    words += inst(249, id_l_hdr)
+
+    words += inst(248, id_l_exit)
+    words += inst(170, id_bool, id_cmp_0, id_l, id_c0)
+    words += inst(247, id_l_end, 0)
+    words += inst(250, id_cmp_0, id_l_w0, id_l_end)
+
+    words += inst(248, id_l_w0)
+    words += inst(65, id_ptr_wg_i32, id_ps0, id_sdata, id_c0)
+    words += inst(61, id_i32, id_v0, id_ps0)
+    words += inst(65, id_ptr_uni_i32, id_pout, id_bout, id_c0, id_w)
+    words += inst(62, id_pout, id_v0)
+    words += inst(249, id_l_end)
+
+    words += inst(248, id_l_end)
+    words += inst(253)
+    words += inst(56)
     return struct.pack(f"<{len(words)}I", *words)
 
 
@@ -688,6 +1057,87 @@ class RadvComputeDevice:
             self.vk.vkFreeMemory(self.device, m, None)
         return result
 
+    def run_custom_spirv(
+        self,
+        spv: bytes,
+        in_buffers: list[bytes],
+        out_size: int,
+        dispatch: tuple[int, int, int],
+    ) -> bytes:
+        HOST_COHERENT = 0x2 | 0x4
+        STORAGE = 0x20
+        all_bufs: list[tuple[ctypes.c_uint64, ctypes.c_uint64, int]] = []
+        for data in in_buffers:
+            b, m = self._alloc_buffer(len(data), STORAGE, HOST_COHERENT)
+            self._upload(m, data)
+            all_bufs.append((b, m, len(data)))
+        bo, mo = self._alloc_buffer(out_size, STORAGE, HOST_COHERENT)
+        self._upload(mo, b"\x00" * out_size)
+        all_bufs.append((bo, mo, out_size))
+
+        nb = len(all_bufs)
+        spv_buf = ctypes.create_string_buffer(spv)
+        sm_ci = VkShaderModuleCreateInfo(16, None, 0, len(spv), ctypes.addressof(spv_buf))
+        shader = ctypes.c_uint64()
+        vk_check(self.vk.vkCreateShaderModule(self.device, ctypes.byref(sm_ci), None, ctypes.byref(shader)), "vkCreateShaderModule")
+
+        bindings = (VkDescriptorSetLayoutBinding * nb)(
+            *[VkDescriptorSetLayoutBinding(i, 7, 1, 0x20, None) for i in range(nb)]
+        )
+        dsl_ci = VkDescriptorSetLayoutCreateInfo(32, None, 0, nb, bindings)
+        dsl = ctypes.c_uint64()
+        vk_check(self.vk.vkCreateDescriptorSetLayout(self.device, ctypes.byref(dsl_ci), None, ctypes.byref(dsl)), "vkCreateDescriptorSetLayout")
+
+        pl_ci = VkPipelineLayoutCreateInfo(30, None, 0, 1, ctypes.pointer(dsl), 0, None)
+        pl = ctypes.c_uint64()
+        vk_check(self.vk.vkCreatePipelineLayout(self.device, ctypes.byref(pl_ci), None, ctypes.byref(pl)), "vkCreatePipelineLayout")
+
+        stage = VkPipelineShaderStageCreateInfo(18, None, 0, 0x20, shader, b"main", None)
+        cp_ci = VkComputePipelineCreateInfo(29, None, 0, stage, pl, 0, -1)
+        pipe = ctypes.c_uint64()
+        vk_check(self.vk.vkCreateComputePipelines(self.device, 0, 1, ctypes.byref(cp_ci), None, ctypes.byref(pipe)), "vkCreateComputePipelines")
+
+        pool_size = VkDescriptorPoolSize(7, nb)
+        dp_ci = VkDescriptorPoolCreateInfo(33, None, 0, 1, 1, ctypes.pointer(pool_size))
+        dpool = ctypes.c_uint64()
+        vk_check(self.vk.vkCreateDescriptorPool(self.device, ctypes.byref(dp_ci), None, ctypes.byref(dpool)), "vkCreateDescriptorPool")
+
+        ds_ai = VkDescriptorSetAllocateInfo(34, None, dpool, 1, ctypes.pointer(dsl))
+        dset = ctypes.c_uint64()
+        vk_check(self.vk.vkAllocateDescriptorSets(self.device, ctypes.byref(ds_ai), ctypes.byref(dset)), "vkAllocateDescriptorSets")
+
+        binfos = [VkDescriptorBufferInfo(b, 0, sz) for (b, _, sz) in all_bufs]
+        writes = (VkWriteDescriptorSet * nb)(
+            *[VkWriteDescriptorSet(35, None, dset, i, 0, 1, 7, None, ctypes.pointer(binfos[i]), None) for i in range(nb)]
+        )
+        self.vk.vkUpdateDescriptorSets(self.device, nb, writes, 0, None)
+
+        cb_ai = VkCommandBufferAllocateInfo(40, None, self.cmd_pool, 0, 1)
+        cmd = ctypes.c_void_p()
+        vk_check(self.vk.vkAllocateCommandBuffers(self.device, ctypes.byref(cb_ai), ctypes.byref(cmd)), "vkAllocateCommandBuffers")
+        bi = VkCommandBufferBeginInfo(42, None, 1, None)
+        vk_check(self.vk.vkBeginCommandBuffer(cmd, ctypes.byref(bi)), "vkBeginCommandBuffer")
+        self.vk.vkCmdBindPipeline(cmd, 1, pipe)
+        self.vk.vkCmdBindDescriptorSets(cmd, 1, pl, 0, 1, ctypes.byref(dset), 0, None)
+        self.vk.vkCmdDispatch(cmd, dispatch[0], dispatch[1], dispatch[2])
+        vk_check(self.vk.vkEndCommandBuffer(cmd), "vkEndCommandBuffer")
+
+        si = VkSubmitInfo(4, None, 0, None, None, 1, ctypes.pointer(cmd), 0, None)
+        vk_check(self.vk.vkQueueSubmit(self.queue, 1, ctypes.byref(si), 0), "vkQueueSubmit")
+        vk_check(self.vk.vkQueueWaitIdle(self.queue), "vkQueueWaitIdle")
+
+        result = self._download(mo, out_size)
+        self.vk.vkFreeCommandBuffers(self.device, self.cmd_pool, 1, ctypes.byref(cmd))
+        self.vk.vkDestroyDescriptorPool(self.device, dpool, None)
+        self.vk.vkDestroyPipeline(self.device, pipe, None)
+        self.vk.vkDestroyPipelineLayout(self.device, pl, None)
+        self.vk.vkDestroyDescriptorSetLayout(self.device, dsl, None)
+        self.vk.vkDestroyShaderModule(self.device, shader, None)
+        for b, m, _ in all_bufs:
+            self.vk.vkDestroyBuffer(self.device, b, None)
+            self.vk.vkFreeMemory(self.device, m, None)
+        return result
+
     def close(self) -> None:
         self.vk.vkDestroyCommandPool(self.device, self.cmd_pool, None)
         self.vk.vkDestroyDevice(self.device, None)
@@ -711,18 +1161,22 @@ def main() -> int:
 
     a_i32, b_i32 = make_i32_inputs(n)
     a_f32, b_f32 = make_f32_inputs(n)
+    mat_a, mat_b = make_matmul_i32_inputs(64)
 
     workloads = [
-        ("vector_add_i32", "compute", a_i32, b_i32),
-        ("vector_sub_i32", "compute", a_i32, b_i32),
-        ("vector_mul_i32", "compute", a_i32, b_i32),
-        ("vector_add_f32", "compute", a_f32, b_f32),
-        ("memcpy_d2d", "dma", a_i32, b""),
-        ("memset_d32", "dma", a_i32, b""),
+        ("vector_add_i32", "compute", a_i32, b_i32, f"n={n},seed=0x{SEED:08x},local_size=64"),
+        ("vector_sub_i32", "compute", a_i32, b_i32, f"n={n},seed=0x{SEED:08x},local_size=64"),
+        ("vector_mul_i32", "compute", a_i32, b_i32, f"n={n},seed=0x{SEED:08x},local_size=64"),
+        ("vector_add_f32", "compute", a_f32, b_f32, f"n={n},seed=0x{SEED:08x},local_size=64"),
+        ("matmul_i32", "matmul", mat_a, mat_b, f"dim=64,seed=0x{SEED:08x},local_size=8x8"),
+        ("shared_reverse_i32", "shared_reverse", a_i32, b"", f"n={n},seed=0x{SEED:08x},local_size=64"),
+        ("reduce_sum_i32", "reduce_sum", a_i32, b"", f"n={n},blocks={n//64},seed=0x{SEED:08x},local_size=64"),
+        ("memcpy_d2d", "dma", a_i32, b"", f"n={n},seed=0x{SEED:08x},local_size=64"),
+        ("memset_d32", "dma", a_i32, b"", f"n={n},seed=0x{SEED:08x},local_size=64"),
     ]
 
     try:
-        for name, kind, in_a, in_b in workloads:
+        for name, kind, in_a, in_b, cfg in workloads:
             out_dir = ref_root / name
             out_bin = out_dir / "output.bin"
             if out_bin.exists() and not args.force:
@@ -731,6 +1185,12 @@ def main() -> int:
 
             if kind == "compute":
                 gpu_out = dev.run_binary_kernel(name, in_a, in_b, n)
+            elif kind == "matmul":
+                gpu_out = dev.run_custom_spirv(build_spirv_matmul_i32(64), [in_a, in_b], 64 * 64 * 4, (8, 8, 1))
+            elif kind == "shared_reverse":
+                gpu_out = dev.run_custom_spirv(build_spirv_shared_reverse_i32(), [in_a], len(in_a), (n // 64, 1, 1))
+            elif kind == "reduce_sum":
+                gpu_out = dev.run_custom_spirv(build_spirv_reduce_sum_i32(), [in_a], (n // 64) * 4, (n // 64, 1, 1))
             else:
                 gpu_out = dev.run_dma_op(name, in_a)
 
@@ -759,7 +1219,7 @@ def main() -> int:
                 "status": "OK",
                 "cpu_oracle_diff_bytes": diff_bytes,
                 "timestamp": now,
-                "config": f"n={n},seed=0x{SEED:08x},local_size=64",
+                "config": cfg,
             }
             (out_dir / "metadata.json").write_text(json.dumps(meta, indent=2) + "\n")
             print(f"[CAPTURED] {name}: {len(gpu_out)} bytes | sha256={out_hash[:16]}... | oracle_diff={diff_bytes}")
