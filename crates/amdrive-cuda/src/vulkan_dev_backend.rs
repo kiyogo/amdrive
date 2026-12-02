@@ -38,6 +38,7 @@ const VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO: u32 = 39;
 const VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40;
 const VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
 const VK_STRUCTURE_TYPE_MEMORY_BARRIER: u32 = 46;
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES: u32 = 49;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: u32 = 51;
 const VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO: u32 = 1_000_060_000;
 const VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO: u32 = 1_000_244_001;
@@ -73,9 +74,14 @@ const VK_QUERY_TYPE_TIMESTAMP: u32 = 2;
 const VK_QUERY_RESULT_64_BIT: u32 = 0x1;
 const VK_QUERY_RESULT_WAIT_BIT: u32 = 0x2;
 
-// Verified live on RX 590 GME (`VkPhysicalDeviceFeatures` indices & `limits.timestampPeriod`)
+// Verified live on RX 590 GME (`vkGetPhysicalDeviceFeatures2` on Polaris 10 RADV):
 const FEAT_IDX_SHADER_FLOAT64: usize = 39;
 const FEAT_IDX_SHADER_INT64: usize = 40;
+const FEAT_IDX_SHADER_INT16: usize = 41;
+const V11_FEAT_IDX_STORAGE_BUFFER_16BIT_ACCESS: usize = 0;
+const V12_FEAT_IDX_STORAGE_BUFFER_8BIT_ACCESS: usize = 2;
+const V12_FEAT_IDX_SHADER_BUFFER_INT64_ATOMICS: usize = 5;
+const V12_FEAT_IDX_SHADER_INT8: usize = 8;
 const V12_FEAT_IDX_BUFFER_DEVICE_ADDRESS: usize = 38;
 const LIMITS_OFFSET_TIMESTAMP_PERIOD: usize = 428;
 
@@ -144,6 +150,13 @@ struct VkQueueFamilyProperties {
 #[repr(C)]
 struct VkPhysicalDeviceFeatures {
     f: [u32; 55],
+}
+
+#[repr(C)]
+struct VkPhysicalDeviceVulkan11Features {
+    s_type: u32,
+    p_next: *mut c_void,
+    f: [u32; 12],
 }
 
 #[repr(C)]
@@ -785,12 +798,22 @@ impl DevelopmentVulkanComputeBackend {
         let mut feats = VkPhysicalDeviceFeatures { f: [0; 55] };
         feats.f[FEAT_IDX_SHADER_INT64] = 1;
         feats.f[FEAT_IDX_SHADER_FLOAT64] = 1;
+        feats.f[FEAT_IDX_SHADER_INT16] = 1;
         let mut v12_feats = VkPhysicalDeviceVulkan12Features {
             s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
             p_next: ptr::null_mut(),
             f: [0; 47],
         };
+        v12_feats.f[V12_FEAT_IDX_STORAGE_BUFFER_8BIT_ACCESS] = 1;
+        v12_feats.f[V12_FEAT_IDX_SHADER_BUFFER_INT64_ATOMICS] = 1;
+        v12_feats.f[V12_FEAT_IDX_SHADER_INT8] = 1;
         v12_feats.f[V12_FEAT_IDX_BUFFER_DEVICE_ADDRESS] = 1;
+        let mut v11_feats = VkPhysicalDeviceVulkan11Features {
+            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
+            p_next: (&mut v12_feats as *mut VkPhysicalDeviceVulkan12Features).cast(),
+            f: [0; 12],
+        };
+        v11_feats.f[V11_FEAT_IDX_STORAGE_BUFFER_16BIT_ACCESS] = 1;
 
         let prio = 1.0f32;
         let qci = VkDeviceQueueCreateInfo {
@@ -803,7 +826,7 @@ impl DevelopmentVulkanComputeBackend {
         };
         let dci = VkDeviceCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-            p_next: (&v12_feats as *const VkPhysicalDeviceVulkan12Features).cast(),
+            p_next: (&v11_feats as *const VkPhysicalDeviceVulkan11Features).cast(),
             flags: 0,
             queue_create_info_count: 1,
             p_queue_create_infos: &qci,

@@ -9,6 +9,7 @@ pub enum PtxType {
     U16,
     S16,
     B16,
+    F16,
     U32,
     S32,
     B32,
@@ -29,6 +30,7 @@ impl PtxType {
             ".u16" => Some(Self::U16),
             ".s16" => Some(Self::S16),
             ".b16" => Some(Self::B16),
+            ".f16" => Some(Self::F16),
             ".u32" => Some(Self::U32),
             ".s32" => Some(Self::S32),
             ".b32" => Some(Self::B32),
@@ -46,6 +48,7 @@ impl PtxType {
             Self::Pred => "i1",
             Self::U8 | Self::S8 | Self::B8 => "i8",
             Self::U16 | Self::S16 | Self::B16 => "i16",
+            Self::F16 => "half",
             Self::U32 | Self::S32 | Self::B32 => "i32",
             Self::U64 | Self::S64 | Self::B64 => "i64",
             Self::F32 => "float",
@@ -54,7 +57,7 @@ impl PtxType {
     }
 
     pub fn is_float(self) -> bool {
-        matches!(self, Self::F32 | Self::F64)
+        matches!(self, Self::F16 | Self::F32 | Self::F64)
     }
 
     pub fn is_signed_int(self) -> bool {
@@ -65,7 +68,7 @@ impl PtxType {
         match self {
             Self::Pred => 1,
             Self::U8 | Self::S8 | Self::B8 => 8,
-            Self::U16 | Self::S16 | Self::B16 => 16,
+            Self::U16 | Self::S16 | Self::B16 | Self::F16 => 16,
             Self::U32 | Self::S32 | Self::B32 | Self::F32 => 32,
             Self::U64 | Self::S64 | Self::B64 | Self::F64 => 64,
         }
@@ -104,6 +107,20 @@ impl SharedDecl {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalDecl {
+    pub align: u32,
+    pub ty: PtxType,
+    pub name: String,
+    pub count: u32,
+}
+
+impl LocalDecl {
+    pub fn total_bytes(&self) -> u32 {
+        self.count.saturating_mul(self.ty.byte_size())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GuardPred {
     pub negated: bool,
     pub reg: String,
@@ -115,6 +132,7 @@ pub enum Operand {
     SpecialReg(String),
     Symbol(String),
     Address { base: String, offset: i64 },
+    Vector(Vec<Operand>),
     IntLit(i64),
     FloatLit(f64),
 }
@@ -129,11 +147,30 @@ pub struct Instruction {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct CallStmt {
+    pub line: usize,
+    pub guard: Option<GuardPred>,
+    pub ret_regs: Vec<String>,
+    pub callee: String,
+    pub args: Vec<Operand>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Statement {
     RegDecl(RegDecl),
     SharedDecl(SharedDecl),
+    LocalDecl(LocalDecl),
     Label(String),
     Inst(Instruction),
+    Call(CallStmt),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeviceFunc {
+    pub name: String,
+    pub ret_params: Vec<KernelParam>,
+    pub params: Vec<KernelParam>,
+    pub body: Vec<Statement>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -149,5 +186,6 @@ pub struct PtxModule {
     pub version_minor: u32,
     pub target: String,
     pub address_size: u32,
+    pub functions: Vec<DeviceFunc>,
     pub kernels: Vec<KernelEntry>,
 }

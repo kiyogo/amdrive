@@ -50,6 +50,8 @@ const OP_STORE: u16 = 62;
 const OP_ACCESS_CHAIN: u16 = 65;
 const OP_DECORATE: u16 = 71;
 const OP_MEMBER_DECORATE: u16 = 72;
+const OP_COMPOSITE_CONSTRUCT: u16 = 80;
+const OP_COMPOSITE_EXTRACT: u16 = 81;
 const OP_CONVERT_F_TO_U: u16 = 109;
 const OP_CONVERT_F_TO_S: u16 = 110;
 const OP_CONVERT_S_TO_F: u16 = 111;
@@ -72,6 +74,7 @@ const OP_SDIV: u16 = 135;
 const OP_FDIV: u16 = 136;
 const OP_UMOD: u16 = 137;
 const OP_SREM: u16 = 138;
+const OP_LOGICAL_NOT: u16 = 168;
 const OP_SELECT: u16 = 169;
 const OP_IEQUAL: u16 = 170;
 const OP_INOT_EQUAL: u16 = 171;
@@ -95,7 +98,9 @@ const OP_SHIFT_LEFT_LOGICAL: u16 = 196;
 const OP_BITWISE_OR: u16 = 197;
 const OP_BITWISE_XOR: u16 = 198;
 const OP_BITWISE_AND: u16 = 199;
+const OP_NOT: u16 = 200;
 const OP_CONTROL_BARRIER: u16 = 224;
+const OP_MEMORY_BARRIER: u16 = 225;
 const OP_ATOMIC_EXCHANGE: u16 = 229;
 const OP_ATOMIC_IADD: u16 = 234;
 const OP_ATOMIC_SMIN: u16 = 237;
@@ -112,7 +117,10 @@ const OP_RETURN: u16 = 253;
 // GLSL.std.450 extended instruction IDs
 const GLSL_FABS: u32 = 4;
 const GLSL_SABS: u32 = 5;
+const GLSL_SIN: u32 = 13;
+const GLSL_COS: u32 = 14;
 const GLSL_EXP2: u32 = 28;
+const GLSL_LOG2: u32 = 30;
 const GLSL_SQRT: u32 = 31;
 const GLSL_INVERSE_SQRT: u32 = 32;
 const GLSL_FMIN: u32 = 37;
@@ -122,6 +130,8 @@ const GLSL_FMAX: u32 = 40;
 const GLSL_UMAX: u32 = 41;
 const GLSL_SMAX: u32 = 42;
 const GLSL_FMA: u32 = 50;
+const GLSL_PACK_HALF_2X16: u32 = 58;
+const GLSL_UNPACK_HALF_2X16: u32 = 62;
 
 // Atomic scopes & semantics
 const SCOPE_DEVICE: u32 = 1;
@@ -131,6 +141,10 @@ const SEMANTICS_NONE: u32 = 0;
 const CAP_SHADER: u32 = 1;
 const CAP_FLOAT64: u32 = 10;
 const CAP_INT64: u32 = 11;
+const CAP_INT16: u32 = 22;
+const CAP_INT8: u32 = 39;
+const CAP_STORAGE_BUFFER_16BIT_ACCESS: u32 = 4433;
+const CAP_STORAGE_BUFFER_8BIT_ACCESS: u32 = 4448;
 const CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES: u32 = 5347;
 
 // Addressing / Memory models / Execution model / Execution mode
@@ -158,6 +172,7 @@ const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
 const MEM_OPERAND_ALIGNED: u32 = 0x2;
 const SCOPE_WORKGROUP: u32 = 2;
 const SEMANTICS_ACQ_REL_WORKGROUP: u32 = 0x8 | 0x100;
+const SEMANTICS_ACQ_REL_UNIFORM_WORKGROUP: u32 = 0x8 | 0x40 | 0x100;
 
 const WARP32_OPCODES: &[&str] = &["shfl", "vote", "match", "redux", "activemask", "bar.warp"];
 
@@ -200,13 +215,19 @@ impl ValClass {
     fn from_ptx(ty: PtxType) -> PtxResult<Self> {
         match ty {
             PtxType::Pred => Ok(Self::Bool),
-            PtxType::U32 | PtxType::S32 | PtxType::B32 => Ok(Self::U32),
+            PtxType::U8
+            | PtxType::S8
+            | PtxType::B8
+            | PtxType::U16
+            | PtxType::S16
+            | PtxType::B16
+            | PtxType::F16
+            | PtxType::U32
+            | PtxType::S32
+            | PtxType::B32 => Ok(Self::U32),
             PtxType::U64 | PtxType::S64 | PtxType::B64 => Ok(Self::U64),
             PtxType::F32 => Ok(Self::F32),
             PtxType::F64 => Ok(Self::F64),
-            other => Err(PtxError::SemanticError {
-                msg: format!("SPIR-V backend does not yet support scalar register type {other:?}"),
-            }),
         }
     }
 
@@ -229,16 +250,21 @@ struct LoopContext {
 struct SpirvBuilder {
     next_id: u32,
     uses_f64: bool,
+    uses_16bit: bool,
+    uses_8bit: bool,
     glsl_ext_id: u32,
 
     // Fixed type IDs
     ty_void: u32,
     ty_fn: u32,
     ty_bool: u32,
+    ty_u8: Option<u32>,
+    ty_u16: Option<u32>,
     ty_u32: u32,
     ty_u64: u32,
     ty_f32: u32,
     ty_f64: Option<u32>,
+    ty_v2f32: u32,
     ty_v3u32: u32,
 
     // Pointer types
@@ -251,6 +277,8 @@ struct SpirvBuilder {
     ptr_fn_f64: Option<u32>,
 
     // PhysicalStorageBuffer block struct + pointer types
+    psb_u8_blk: Option<(u32, u32, u32)>,
+    psb_u16_blk: Option<(u32, u32, u32)>,
     psb_u32_blk: u32,
     ptr_psb_u32_blk: u32,
     ptr_psb_u32: u32,
@@ -281,6 +309,11 @@ struct SpirvBuilder {
     ptr_wg_u32: Option<u32>,
     shared_byte_offsets: BTreeMap<String, u32>,
     total_shared_bytes: u32,
+
+    // Local memory (Function-scope array of u32)
+    var_local: Option<u32>,
+    local_byte_offsets: BTreeMap<String, u32>,
+    total_local_bytes: u32,
 
     // Sections emitted in strict SPIR-V order
     decorations: Vec<u32>,
@@ -331,21 +364,52 @@ impl SpirvBuilder {
             || kernel.body.iter().any(|s| match s {
                 Statement::RegDecl(r) => r.ty == PtxType::F64,
                 Statement::SharedDecl(sd) => sd.ty == PtxType::F64,
+                Statement::LocalDecl(ld) => ld.ty == PtxType::F64,
                 Statement::Inst(inst) => inst.modifiers.iter().any(|m| m == ".f64"),
-                Statement::Label(_) => false,
+                Statement::Label(_) | Statement::Call(_) => false,
+            });
+        let is_16 =
+            |t: PtxType| matches!(t, PtxType::U16 | PtxType::S16 | PtxType::B16 | PtxType::F16);
+        let uses_16bit = kernel.params.iter().any(|p| is_16(p.ty))
+            || kernel.body.iter().any(|s| match s {
+                Statement::RegDecl(r) => is_16(r.ty),
+                Statement::SharedDecl(sd) => is_16(sd.ty),
+                Statement::LocalDecl(ld) => is_16(ld.ty),
+                Statement::Inst(inst) => inst
+                    .modifiers
+                    .iter()
+                    .any(|m| matches!(m.as_str(), ".u16" | ".s16" | ".b16" | ".f16")),
+                Statement::Label(_) | Statement::Call(_) => false,
+            });
+        let is_8 = |t: PtxType| matches!(t, PtxType::U8 | PtxType::S8 | PtxType::B8);
+        let uses_8bit = kernel.params.iter().any(|p| is_8(p.ty))
+            || kernel.body.iter().any(|s| match s {
+                Statement::RegDecl(r) => is_8(r.ty),
+                Statement::SharedDecl(sd) => is_8(sd.ty),
+                Statement::LocalDecl(ld) => is_8(ld.ty),
+                Statement::Inst(inst) => inst
+                    .modifiers
+                    .iter()
+                    .any(|m| matches!(m.as_str(), ".u8" | ".s8" | ".b8")),
+                Statement::Label(_) | Statement::Call(_) => false,
             });
 
         let mut b = Self {
             next_id: 1,
             uses_f64,
+            uses_16bit,
+            uses_8bit,
             glsl_ext_id: 0,
             ty_void: 0,
             ty_fn: 0,
             ty_bool: 0,
+            ty_u8: None,
+            ty_u16: None,
             ty_u32: 0,
             ty_u64: 0,
             ty_f32: 0,
             ty_f64: None,
+            ty_v2f32: 0,
             ty_v3u32: 0,
             ptr_in_v3u32: 0,
             ptr_in_u32: 0,
@@ -354,6 +418,8 @@ impl SpirvBuilder {
             ptr_fn_u64: 0,
             ptr_fn_f32: 0,
             ptr_fn_f64: None,
+            psb_u8_blk: None,
+            psb_u16_blk: None,
             psb_u32_blk: 0,
             ptr_psb_u32_blk: 0,
             ptr_psb_u32: 0,
@@ -378,6 +444,9 @@ impl SpirvBuilder {
             ptr_wg_u32: None,
             shared_byte_offsets: BTreeMap::new(),
             total_shared_bytes: 0,
+            var_local: None,
+            local_byte_offsets: BTreeMap::new(),
+            total_local_bytes: 0,
             decorations: Vec::new(),
             types_and_globals: Vec::new(),
             constants: Vec::new(),
@@ -406,6 +475,16 @@ impl SpirvBuilder {
         );
         b.ty_bool = b.alloc_id();
         push_inst(&mut b.types_and_globals, OP_TYPE_BOOL, &[b.ty_bool]);
+        if uses_8bit {
+            let u8_id = b.alloc_id();
+            push_inst(&mut b.types_and_globals, OP_TYPE_INT, &[u8_id, 8, 0]);
+            b.ty_u8 = Some(u8_id);
+        }
+        if uses_16bit {
+            let u16_id = b.alloc_id();
+            push_inst(&mut b.types_and_globals, OP_TYPE_INT, &[u16_id, 16, 0]);
+            b.ty_u16 = Some(u16_id);
+        }
         b.ty_u32 = b.alloc_id();
         push_inst(&mut b.types_and_globals, OP_TYPE_INT, &[b.ty_u32, 32, 0]);
         b.ty_u64 = b.alloc_id();
@@ -417,6 +496,12 @@ impl SpirvBuilder {
             push_inst(&mut b.types_and_globals, OP_TYPE_FLOAT, &[f64_id, 64]);
             b.ty_f64 = Some(f64_id);
         }
+        b.ty_v2f32 = b.alloc_id();
+        push_inst(
+            &mut b.types_and_globals,
+            OP_TYPE_VECTOR,
+            &[b.ty_v2f32, b.ty_f32, 2],
+        );
         b.ty_v3u32 = b.alloc_id();
         push_inst(
             &mut b.types_and_globals,
@@ -510,6 +595,12 @@ impl SpirvBuilder {
         }
 
         // 4. PhysicalStorageBuffer Block-decorated scalar structs (Vulkan VUID-04708)
+        if let Some(u8_id) = b.ty_u8 {
+            b.psb_u8_blk = Some(b.define_psb_scalar(u8_id));
+        }
+        if let Some(u16_id) = b.ty_u16 {
+            b.psb_u16_blk = Some(b.define_psb_scalar(u16_id));
+        }
         let (blk, pblk, pelem) = b.define_psb_scalar(b.ty_u32);
         b.psb_u32_blk = blk;
         b.ptr_psb_u32_blk = pblk;
@@ -671,6 +762,46 @@ impl SpirvBuilder {
             );
             b.var_lds = Some(var_lds);
             b.ptr_wg_u32 = Some(ptr_elem);
+        }
+
+        // 6b. Collect .local declarations -> single Function-scope u32[] array
+        let mut local_cursor = 0u32;
+        for stmt in &kernel.body {
+            if let Statement::LocalDecl(ld) = stmt {
+                let align = ld.align.max(4);
+                local_cursor = (local_cursor + align - 1) & !(align - 1);
+                b.local_byte_offsets.insert(ld.name.clone(), local_cursor);
+                local_cursor = local_cursor.saturating_add(ld.total_bytes());
+            }
+        }
+        b.total_local_bytes = local_cursor;
+        if b.total_local_bytes > 0 {
+            let loc_dwords = b.total_local_bytes.div_ceil(4);
+            let len_id = b.alloc_id();
+            let ty_arr = b.alloc_id();
+            push_inst(
+                &mut b.types_and_globals,
+                OP_CONSTANT,
+                &[b.ty_u32, len_id, loc_dwords],
+            );
+            push_inst(
+                &mut b.types_and_globals,
+                OP_TYPE_ARRAY,
+                &[ty_arr, b.ty_u32, len_id],
+            );
+            let ptr_arr = b.alloc_id();
+            push_inst(
+                &mut b.types_and_globals,
+                OP_TYPE_POINTER,
+                &[ptr_arr, SC_FUNCTION, ty_arr],
+            );
+            let var_local = b.alloc_id();
+            push_inst(
+                &mut b.fn_vars,
+                OP_VARIABLE,
+                &[ptr_arr, var_local, SC_FUNCTION],
+            );
+            b.var_local = Some(var_local);
         }
 
         // 7. Collect register declarations (Function-scope OpVariables) and label indices
@@ -914,6 +1045,16 @@ impl SpirvBuilder {
                             ),
                         }),
                     }
+                } else if let Some(&byte_off) = self.local_byte_offsets.get(sym) {
+                    match expected {
+                        ValClass::U32 => Ok(self.const_u32(byte_off)),
+                        ValClass::U64 => Ok(self.const_u64(byte_off as u64)),
+                        _ => Err(PtxError::SemanticError {
+                            msg: format!(
+                                "invalid local address target type {expected:?} at line {line}"
+                            ),
+                        }),
+                    }
                 } else {
                     Err(PtxError::SemanticError {
                         msg: format!("unknown symbol `{sym}` at line {line}"),
@@ -1002,6 +1143,361 @@ impl SpirvBuilder {
             &[ptr_wg_u32, elem_ptr, var_lds, word_idx],
         );
         Ok(elem_ptr)
+    }
+
+    /// Unpacks a low-16-bit IEEE-754 half in `u32` to `f32` via hardware `UnpackHalf2x16`.
+    fn f16_bits_to_f32(&mut self, half_u32: u32) -> u32 {
+        let mask = self.const_u32(0xFFFF);
+        let masked = self.alloc_id();
+        push_inst(
+            &mut self.fn_body,
+            OP_BITWISE_AND,
+            &[self.ty_u32, masked, half_u32, mask],
+        );
+        let vec2 = self.alloc_id();
+        push_inst(
+            &mut self.fn_body,
+            OP_EXT_INST,
+            &[
+                self.ty_v2f32,
+                vec2,
+                self.glsl_ext_id,
+                GLSL_UNPACK_HALF_2X16,
+                masked,
+            ],
+        );
+        let f = self.alloc_id();
+        push_inst(
+            &mut self.fn_body,
+            OP_COMPOSITE_EXTRACT,
+            &[self.ty_f32, f, vec2, 0],
+        );
+        f
+    }
+
+    /// Packs `f32` into low 16 bits of `u32` (IEEE-754 half) via hardware `PackHalf2x16`.
+    fn f32_to_f16_bits(&mut self, f_val: u32) -> u32 {
+        let zero = self.const_f32(0.0);
+        let vec2 = self.alloc_id();
+        push_inst(
+            &mut self.fn_body,
+            OP_COMPOSITE_CONSTRUCT,
+            &[self.ty_v2f32, vec2, f_val, zero],
+        );
+        let packed = self.alloc_id();
+        push_inst(
+            &mut self.fn_body,
+            OP_EXT_INST,
+            &[
+                self.ty_u32,
+                packed,
+                self.glsl_ext_id,
+                GLSL_PACK_HALF_2X16,
+                vec2,
+            ],
+        );
+        let mask = self.const_u32(0xFFFF);
+        let res = self.alloc_id();
+        push_inst(
+            &mut self.fn_body,
+            OP_BITWISE_AND,
+            &[self.ty_u32, res, packed, mask],
+        );
+        res
+    }
+
+    fn resolve_local_word_ptr(&mut self, base: &str, offset: i64, line: usize) -> PtxResult<u32> {
+        let Some(var_local) = self.var_local else {
+            return Err(PtxError::SemanticError {
+                msg: format!("local memory access without .local declaration at line {line}"),
+            });
+        };
+        let byte_off32 = if let Some(&sym_off) = self.local_byte_offsets.get(base) {
+            self.const_u32(sym_off)
+        } else {
+            let &(_, rty) = self
+                .reg_vars
+                .get(base)
+                .ok_or_else(|| PtxError::SemanticError {
+                    msg: format!("unknown local address base `{base}` at line {line}"),
+                })?;
+            if rty.bit_width() == 32 {
+                self.load_reg(base, ValClass::U32, line)?
+            } else if rty.bit_width() == 64 {
+                let raw64 = self.load_reg(base, ValClass::U64, line)?;
+                let trunc = self.alloc_id();
+                push_inst(&mut self.fn_body, OP_UCONVERT, &[self.ty_u32, trunc, raw64]);
+                trunc
+            } else {
+                return Err(PtxError::SemanticError {
+                    msg: format!("invalid local address register `{base}` at line {line}"),
+                });
+            }
+        };
+        let eff_byte = if offset != 0 {
+            let off_c = self.const_u32(offset as u32);
+            let sum = self.alloc_id();
+            push_inst(
+                &mut self.fn_body,
+                OP_IADD,
+                &[self.ty_u32, sum, byte_off32, off_c],
+            );
+            sum
+        } else {
+            byte_off32
+        };
+        let c2 = self.const_u32(2);
+        let word_idx = self.alloc_id();
+        push_inst(
+            &mut self.fn_body,
+            OP_SHIFT_RIGHT_LOGICAL,
+            &[self.ty_u32, word_idx, eff_byte, c2],
+        );
+        let elem_ptr = self.alloc_id();
+        push_inst(
+            &mut self.fn_body,
+            OP_ACCESS_CHAIN,
+            &[self.ptr_fn_u32, elem_ptr, var_local, word_idx],
+        );
+        Ok(elem_ptr)
+    }
+
+    fn load_global_typed(
+        &mut self,
+        base: &str,
+        offset: i64,
+        ty: PtxType,
+        line: usize,
+    ) -> PtxResult<(u32, ValClass)> {
+        let base64 = self.load_reg(base, ValClass::U64, line)?;
+        let eff64 = if offset != 0 {
+            let off_c = self.const_u64(offset as u64);
+            let sum = self.alloc_id();
+            push_inst(
+                &mut self.fn_body,
+                OP_IADD,
+                &[self.ty_u64, sum, base64, off_c],
+            );
+            sum
+        } else {
+            base64
+        };
+        if matches!(ty, PtxType::U8 | PtxType::S8 | PtxType::B8) {
+            let ty_u8 = self.ty_u8.ok_or_else(|| PtxError::SemanticError {
+                msg: format!("internal missing u8 type at line {line}"),
+            })?;
+            let (_, pblk, pelem) = self.psb_u8_blk.ok_or_else(|| PtxError::SemanticError {
+                msg: format!("internal missing u8 PSB type at line {line}"),
+            })?;
+            let blk_ptr = self.alloc_id();
+            push_inst(
+                &mut self.fn_body,
+                OP_CONVERT_U_TO_PTR,
+                &[pblk, blk_ptr, eff64],
+            );
+            let c0 = self.const_u32(0);
+            let elem_ptr = self.alloc_id();
+            push_inst(
+                &mut self.fn_body,
+                OP_ACCESS_CHAIN,
+                &[pelem, elem_ptr, blk_ptr, c0],
+            );
+            let raw8 = self.alloc_id();
+            push_inst(
+                &mut self.fn_body,
+                OP_LOAD,
+                &[ty_u8, raw8, elem_ptr, MEM_OPERAND_ALIGNED, 1],
+            );
+            let conv_op = if ty.is_signed_int() {
+                OP_SCONVERT
+            } else {
+                OP_UCONVERT
+            };
+            let val32 = self.alloc_id();
+            push_inst(&mut self.fn_body, conv_op, &[self.ty_u32, val32, raw8]);
+            return Ok((val32, ValClass::U32));
+        }
+        if matches!(
+            ty,
+            PtxType::U16 | PtxType::S16 | PtxType::B16 | PtxType::F16
+        ) {
+            let ty_u16 = self.ty_u16.ok_or_else(|| PtxError::SemanticError {
+                msg: format!("internal missing u16 type at line {line}"),
+            })?;
+            let (_, pblk, pelem) = self.psb_u16_blk.ok_or_else(|| PtxError::SemanticError {
+                msg: format!("internal missing u16 PSB type at line {line}"),
+            })?;
+            let blk_ptr = self.alloc_id();
+            push_inst(
+                &mut self.fn_body,
+                OP_CONVERT_U_TO_PTR,
+                &[pblk, blk_ptr, eff64],
+            );
+            let c0 = self.const_u32(0);
+            let elem_ptr = self.alloc_id();
+            push_inst(
+                &mut self.fn_body,
+                OP_ACCESS_CHAIN,
+                &[pelem, elem_ptr, blk_ptr, c0],
+            );
+            let raw16 = self.alloc_id();
+            push_inst(
+                &mut self.fn_body,
+                OP_LOAD,
+                &[ty_u16, raw16, elem_ptr, MEM_OPERAND_ALIGNED, 2],
+            );
+            let conv_op = if ty.is_signed_int() {
+                OP_SCONVERT
+            } else {
+                OP_UCONVERT
+            };
+            let val32 = self.alloc_id();
+            push_inst(&mut self.fn_body, conv_op, &[self.ty_u32, val32, raw16]);
+            return Ok((val32, ValClass::U32));
+        }
+        let vc = ValClass::from_ptx(ty)?;
+        let (elem_ptr, align) = self.resolve_global_psb_ptr(base, offset, vc, line)?;
+        let val = self.alloc_id();
+        let spv_ty = self.spirv_type(vc);
+        push_inst(
+            &mut self.fn_body,
+            OP_LOAD,
+            &[spv_ty, val, elem_ptr, MEM_OPERAND_ALIGNED, align],
+        );
+        Ok((val, vc))
+    }
+
+    fn store_global_typed(
+        &mut self,
+        base: &str,
+        offset: i64,
+        ty: PtxType,
+        val: u32,
+        line: usize,
+    ) -> PtxResult<()> {
+        let base64 = self.load_reg(base, ValClass::U64, line)?;
+        let eff64 = if offset != 0 {
+            let off_c = self.const_u64(offset as u64);
+            let sum = self.alloc_id();
+            push_inst(
+                &mut self.fn_body,
+                OP_IADD,
+                &[self.ty_u64, sum, base64, off_c],
+            );
+            sum
+        } else {
+            base64
+        };
+        if matches!(ty, PtxType::U8 | PtxType::S8 | PtxType::B8) {
+            let ty_u8 = self.ty_u8.ok_or_else(|| PtxError::SemanticError {
+                msg: format!("internal missing u8 type at line {line}"),
+            })?;
+            let (_, pblk, pelem) = self.psb_u8_blk.ok_or_else(|| PtxError::SemanticError {
+                msg: format!("internal missing u8 PSB type at line {line}"),
+            })?;
+            let blk_ptr = self.alloc_id();
+            push_inst(
+                &mut self.fn_body,
+                OP_CONVERT_U_TO_PTR,
+                &[pblk, blk_ptr, eff64],
+            );
+            let c0 = self.const_u32(0);
+            let elem_ptr = self.alloc_id();
+            push_inst(
+                &mut self.fn_body,
+                OP_ACCESS_CHAIN,
+                &[pelem, elem_ptr, blk_ptr, c0],
+            );
+            let v8 = self.alloc_id();
+            push_inst(&mut self.fn_body, OP_UCONVERT, &[ty_u8, v8, val]);
+            push_inst(
+                &mut self.fn_body,
+                OP_STORE,
+                &[elem_ptr, v8, MEM_OPERAND_ALIGNED, 1],
+            );
+            return Ok(());
+        }
+        if matches!(
+            ty,
+            PtxType::U16 | PtxType::S16 | PtxType::B16 | PtxType::F16
+        ) {
+            let ty_u16 = self.ty_u16.ok_or_else(|| PtxError::SemanticError {
+                msg: format!("internal missing u16 type at line {line}"),
+            })?;
+            let (_, pblk, pelem) = self.psb_u16_blk.ok_or_else(|| PtxError::SemanticError {
+                msg: format!("internal missing u16 PSB type at line {line}"),
+            })?;
+            let blk_ptr = self.alloc_id();
+            push_inst(
+                &mut self.fn_body,
+                OP_CONVERT_U_TO_PTR,
+                &[pblk, blk_ptr, eff64],
+            );
+            let c0 = self.const_u32(0);
+            let elem_ptr = self.alloc_id();
+            push_inst(
+                &mut self.fn_body,
+                OP_ACCESS_CHAIN,
+                &[pelem, elem_ptr, blk_ptr, c0],
+            );
+            let v16 = self.alloc_id();
+            push_inst(&mut self.fn_body, OP_UCONVERT, &[ty_u16, v16, val]);
+            push_inst(
+                &mut self.fn_body,
+                OP_STORE,
+                &[elem_ptr, v16, MEM_OPERAND_ALIGNED, 2],
+            );
+            return Ok(());
+        }
+        let vc = ValClass::from_ptx(ty)?;
+        let (elem_ptr, align) = self.resolve_global_psb_ptr(base, offset, vc, line)?;
+        push_inst(
+            &mut self.fn_body,
+            OP_STORE,
+            &[elem_ptr, val, MEM_OPERAND_ALIGNED, align],
+        );
+        Ok(())
+    }
+
+    fn load_shift_amount(
+        &mut self,
+        op: &Operand,
+        target_vc: ValClass,
+        line: usize,
+    ) -> PtxResult<u32> {
+        match op {
+            Operand::IntLit(v) => match target_vc {
+                ValClass::U32 => Ok(self.const_u32(*v as u32)),
+                ValClass::U64 => Ok(self.const_u64(*v as u64)),
+                _ => self.load_operand(op, target_vc, line),
+            },
+            Operand::Reg(r) => {
+                let &(_, rty) = self
+                    .reg_vars
+                    .get(r)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("undeclared shift register `{r}` at line {line}"),
+                    })?;
+                let rvc = ValClass::from_ptx(rty)?;
+                let raw = self.load_reg(r, rvc, line)?;
+                if rvc == target_vc {
+                    Ok(raw)
+                } else if rvc == ValClass::U32 && target_vc == ValClass::U64 {
+                    let ext = self.alloc_id();
+                    push_inst(&mut self.fn_body, OP_UCONVERT, &[self.ty_u64, ext, raw]);
+                    Ok(ext)
+                } else if rvc == ValClass::U64 && target_vc == ValClass::U32 {
+                    let tr = self.alloc_id();
+                    push_inst(&mut self.fn_body, OP_UCONVERT, &[self.ty_u32, tr, raw]);
+                    Ok(tr)
+                } else {
+                    Err(PtxError::SemanticError {
+                        msg: format!("incompatible shift amount type {rty:?} at line {line}"),
+                    })
+                }
+            }
+            _ => self.load_operand(op, target_vc, line),
+        }
     }
 
     fn resolve_global_psb_ptr(
@@ -1117,8 +1613,13 @@ impl SpirvBuilder {
                 continue;
             }
             match &stmts[i] {
-                Statement::RegDecl(_) | Statement::SharedDecl(_) => {
+                Statement::RegDecl(_) | Statement::SharedDecl(_) | Statement::LocalDecl(_) => {
                     i += 1;
+                }
+                Statement::Call(c) => {
+                    return Err(PtxError::SemanticError {
+                        msg: format!("uninlined call to `{}` at line {}", c.callee, c.line),
+                    });
                 }
                 Statement::Label(_) => {
                     if let Some(back_j) = self.find_back_edge(stmts, i, end) {
@@ -1276,11 +1777,42 @@ impl SpirvBuilder {
                 opcode: inst.opcode.clone(),
             });
         }
-        if inst.guard.is_some() {
-            return Err(PtxError::UnsupportedInstruction {
+        // Full structured predication for non-branch instructions (`@%p <inst>` / `@!%p <inst>`).
+        if let Some(guard) = &inst.guard {
+            let cond = self.load_reg(&guard.reg, ValClass::Bool, inst.line)?;
+            let then_lbl = self.alloc_id();
+            let merge_lbl = self.alloc_id();
+            push_inst(&mut self.fn_body, OP_SELECTION_MERGE, &[merge_lbl, 0]);
+            if guard.negated {
+                push_inst(
+                    &mut self.fn_body,
+                    OP_BRANCH_CONDITIONAL,
+                    &[cond, merge_lbl, then_lbl],
+                );
+            } else {
+                push_inst(
+                    &mut self.fn_body,
+                    OP_BRANCH_CONDITIONAL,
+                    &[cond, then_lbl, merge_lbl],
+                );
+            }
+            push_inst(&mut self.fn_body, OP_LABEL, &[then_lbl]);
+            let unguarded = Instruction {
                 line: inst.line,
-                opcode: format!("@pred {}", inst.opcode),
-            });
+                guard: None,
+                opcode: inst.opcode.clone(),
+                modifiers: inst.modifiers.clone(),
+                operands: inst.operands.clone(),
+            };
+            let prev_term = self.terminated;
+            self.terminated = false;
+            self.lower_plain_inst(&unguarded)?;
+            if !self.terminated {
+                push_inst(&mut self.fn_body, OP_BRANCH, &[merge_lbl]);
+            }
+            push_inst(&mut self.fn_body, OP_LABEL, &[merge_lbl]);
+            self.terminated = prev_term;
+            return Ok(());
         }
 
         match inst.opcode.as_str() {
@@ -1297,13 +1829,39 @@ impl SpirvBuilder {
                             inst.opcode, inst.line
                         ),
                     })?;
-                let val = self.load_operand(src, vc, inst.line)?;
+                let val = if ty == PtxType::F16
+                    && let Operand::FloatLit(fv) = src
+                {
+                    let f32_c = self.const_f32(*fv as f32);
+                    self.f32_to_f16_bits(f32_c)
+                } else {
+                    self.load_operand(src, vc, inst.line)?
+                };
                 self.store_reg(&dst, val, vc, inst.line)?;
             }
             "ld" => {
                 let ty = Self::inst_type(inst)?;
                 let vc = ValClass::from_ptx(ty)?;
-                let dst = Self::expect_dst_reg(inst)?.to_string();
+                let dst_regs: Vec<String> = match inst.operands.first() {
+                    Some(Operand::Reg(r)) => vec![r.clone()],
+                    Some(Operand::Vector(elems)) => elems
+                        .iter()
+                        .map(|e| match e {
+                            Operand::Reg(r) => Ok(r.clone()),
+                            _ => Err(PtxError::SemanticError {
+                                msg: format!(
+                                    "ld vector destination requires registers at line {}",
+                                    inst.line
+                                ),
+                            }),
+                        })
+                        .collect::<PtxResult<Vec<_>>>()?,
+                    _ => {
+                        return Err(PtxError::SemanticError {
+                            msg: format!("ld requires destination register at line {}", inst.line),
+                        });
+                    }
+                };
                 let addr = inst
                     .operands
                     .get(1)
@@ -1316,7 +1874,7 @@ impl SpirvBuilder {
                             msg: format!("ld.param expects [param_name] at line {}", inst.line),
                         });
                     };
-                    if *offset != 0 {
+                    if *offset != 0 || dst_regs.len() != 1 {
                         return Err(PtxError::UnsupportedInstruction {
                             line: inst.line,
                             opcode: "ld.param+offset".to_string(),
@@ -1355,23 +1913,20 @@ impl SpirvBuilder {
                     let val = self.alloc_id();
                     let spv_ty = self.spirv_type(pvc);
                     push_inst(&mut self.fn_body, OP_LOAD, &[spv_ty, val, ptr]);
-                    self.store_reg(&dst, val, pvc, inst.line)?;
+                    self.store_reg(&dst_regs[0], val, pvc, inst.line)?;
                 } else if inst.modifiers.iter().any(|m| m == ".global") {
                     let Operand::Address { base, offset } = addr else {
                         return Err(PtxError::SemanticError {
                             msg: format!("ld.global expects [%rd] at line {}", inst.line),
                         });
                     };
-                    let (elem_ptr, align) =
-                        self.resolve_global_psb_ptr(base, *offset, vc, inst.line)?;
-                    let val = self.alloc_id();
-                    let spv_ty = self.spirv_type(vc);
-                    push_inst(
-                        &mut self.fn_body,
-                        OP_LOAD,
-                        &[spv_ty, val, elem_ptr, MEM_OPERAND_ALIGNED, align],
-                    );
-                    self.store_reg(&dst, val, vc, inst.line)?;
+                    let stride = i64::from(ty.byte_size());
+                    for (lane, dst_r) in dst_regs.iter().enumerate() {
+                        let lane_off = *offset + (lane as i64) * stride;
+                        let (val, loaded_vc) =
+                            self.load_global_typed(base, lane_off, ty, inst.line)?;
+                        self.store_reg(dst_r, val, loaded_vc, inst.line)?;
+                    }
                 } else if inst.modifiers.iter().any(|m| m == ".shared") {
                     let Operand::Address { base, offset } = addr else {
                         return Err(PtxError::SemanticError {
@@ -1384,11 +1939,36 @@ impl SpirvBuilder {
                             opcode: format!("ld.shared{ty:?}"),
                         });
                     }
-                    let elem_ptr = self.resolve_shared_word_ptr(base, *offset, inst.line)?;
-                    let raw = self.alloc_id();
-                    push_inst(&mut self.fn_body, OP_LOAD, &[self.ty_u32, raw, elem_ptr]);
-                    let val = self.convert_value(raw, ValClass::U32, vc, inst.line)?;
-                    self.store_reg(&dst, val, vc, inst.line)?;
+                    let stride = i64::from(ty.byte_size());
+                    for (lane, dst_r) in dst_regs.iter().enumerate() {
+                        let lane_off = *offset + (lane as i64) * stride;
+                        let elem_ptr = self.resolve_shared_word_ptr(base, lane_off, inst.line)?;
+                        let raw = self.alloc_id();
+                        push_inst(&mut self.fn_body, OP_LOAD, &[self.ty_u32, raw, elem_ptr]);
+                        let val = self.convert_value(raw, ValClass::U32, vc, inst.line)?;
+                        self.store_reg(dst_r, val, vc, inst.line)?;
+                    }
+                } else if inst.modifiers.iter().any(|m| m == ".local") {
+                    let Operand::Address { base, offset } = addr else {
+                        return Err(PtxError::SemanticError {
+                            msg: format!("ld.local expects [addr] at line {}", inst.line),
+                        });
+                    };
+                    if vc != ValClass::U32 && vc != ValClass::F32 {
+                        return Err(PtxError::UnsupportedInstruction {
+                            line: inst.line,
+                            opcode: format!("ld.local{ty:?}"),
+                        });
+                    }
+                    let stride = i64::from(ty.byte_size());
+                    for (lane, dst_r) in dst_regs.iter().enumerate() {
+                        let lane_off = *offset + (lane as i64) * stride;
+                        let elem_ptr = self.resolve_local_word_ptr(base, lane_off, inst.line)?;
+                        let raw = self.alloc_id();
+                        push_inst(&mut self.fn_body, OP_LOAD, &[self.ty_u32, raw, elem_ptr]);
+                        let val = self.convert_value(raw, ValClass::U32, vc, inst.line)?;
+                        self.store_reg(dst_r, val, vc, inst.line)?;
+                    }
                 } else {
                     return Err(PtxError::UnsupportedInstruction {
                         line: inst.line,
@@ -1401,7 +1981,8 @@ impl SpirvBuilder {
                 let vc = ValClass::from_ptx(ty)?;
                 let is_global = inst.modifiers.iter().any(|m| m == ".global");
                 let is_shared = inst.modifiers.iter().any(|m| m == ".shared");
-                if !is_global && !is_shared {
+                let is_local = inst.modifiers.iter().any(|m| m == ".local");
+                if !is_global && !is_shared && !is_local {
                     return Err(PtxError::UnsupportedInstruction {
                         line: inst.line,
                         opcode: format!("st{}", inst.modifiers.concat()),
@@ -1412,13 +1993,16 @@ impl SpirvBuilder {
                         msg: format!("st expects [addr] at line {}", inst.line),
                     });
                 };
-                let src = inst
-                    .operands
-                    .get(1)
-                    .ok_or_else(|| PtxError::SemanticError {
-                        msg: format!("st missing value operand at line {}", inst.line),
-                    })?;
-                let val = self.load_operand(src, vc, inst.line)?;
+                let src_ops: Vec<Operand> = match inst.operands.get(1) {
+                    Some(Operand::Vector(elems)) => elems.clone(),
+                    Some(single) => vec![single.clone()],
+                    None => {
+                        return Err(PtxError::SemanticError {
+                            msg: format!("st missing value operand at line {}", inst.line),
+                        });
+                    }
+                };
+                let stride = i64::from(ty.byte_size());
                 if is_shared {
                     if vc != ValClass::U32 && vc != ValClass::F32 {
                         return Err(PtxError::UnsupportedInstruction {
@@ -1426,17 +2010,33 @@ impl SpirvBuilder {
                             opcode: format!("st.shared{ty:?}"),
                         });
                     }
-                    let elem_ptr = self.resolve_shared_word_ptr(base, *offset, inst.line)?;
-                    let raw = self.convert_value(val, vc, ValClass::U32, inst.line)?;
-                    push_inst(&mut self.fn_body, OP_STORE, &[elem_ptr, raw]);
+                    for (lane, src) in src_ops.iter().enumerate() {
+                        let val = self.load_operand(src, vc, inst.line)?;
+                        let lane_off = *offset + (lane as i64) * stride;
+                        let elem_ptr = self.resolve_shared_word_ptr(base, lane_off, inst.line)?;
+                        let raw = self.convert_value(val, vc, ValClass::U32, inst.line)?;
+                        push_inst(&mut self.fn_body, OP_STORE, &[elem_ptr, raw]);
+                    }
+                } else if is_local {
+                    if vc != ValClass::U32 && vc != ValClass::F32 {
+                        return Err(PtxError::UnsupportedInstruction {
+                            line: inst.line,
+                            opcode: format!("st.local{ty:?}"),
+                        });
+                    }
+                    for (lane, src) in src_ops.iter().enumerate() {
+                        let val = self.load_operand(src, vc, inst.line)?;
+                        let lane_off = *offset + (lane as i64) * stride;
+                        let elem_ptr = self.resolve_local_word_ptr(base, lane_off, inst.line)?;
+                        let raw = self.convert_value(val, vc, ValClass::U32, inst.line)?;
+                        push_inst(&mut self.fn_body, OP_STORE, &[elem_ptr, raw]);
+                    }
                 } else {
-                    let (elem_ptr, align) =
-                        self.resolve_global_psb_ptr(base, *offset, vc, inst.line)?;
-                    push_inst(
-                        &mut self.fn_body,
-                        OP_STORE,
-                        &[elem_ptr, val, MEM_OPERAND_ALIGNED, align],
-                    );
+                    for (lane, src) in src_ops.iter().enumerate() {
+                        let val = self.load_operand(src, vc, inst.line)?;
+                        let lane_off = *offset + (lane as i64) * stride;
+                        self.store_global_typed(base, lane_off, ty, val, inst.line)?;
+                    }
                 }
             }
             "add" | "sub" | "and" | "or" | "xor" | "shl" | "shr" => {
@@ -1456,29 +2056,47 @@ impl SpirvBuilder {
                         msg: format!("{} missing rhs at line {}", inst.opcode, inst.line),
                     })?;
                 let va = self.load_operand(a, vc, inst.line)?;
-                let vb = self.load_operand(b, vc, inst.line)?;
-                let op = match (inst.opcode.as_str(), ty.is_float(), ty.is_signed_int()) {
-                    ("add", true, _) => OP_FADD,
-                    ("add", false, _) => OP_IADD,
-                    ("sub", true, _) => OP_FSUB,
-                    ("sub", false, _) => OP_ISUB,
-                    ("and", false, _) => OP_BITWISE_AND,
-                    ("or", false, _) => OP_BITWISE_OR,
-                    ("xor", false, _) => OP_BITWISE_XOR,
-                    ("shl", false, _) => OP_SHIFT_LEFT_LOGICAL,
-                    ("shr", false, true) => OP_SHIFT_RIGHT_ARITHMETIC,
-                    ("shr", false, false) => OP_SHIFT_RIGHT_LOGICAL,
-                    _ => {
-                        return Err(PtxError::UnsupportedInstruction {
-                            line: inst.line,
-                            opcode: format!("{}{}", inst.opcode, inst.modifiers.concat()),
-                        });
-                    }
+                let vb = if matches!(inst.opcode.as_str(), "shl" | "shr") {
+                    self.load_shift_amount(b, vc, inst.line)?
+                } else {
+                    self.load_operand(b, vc, inst.line)?
                 };
-                let res = self.alloc_id();
-                let spv_ty = self.spirv_type(vc);
-                push_inst(&mut self.fn_body, op, &[spv_ty, res, va, vb]);
-                self.store_reg(&dst, res, vc, inst.line)?;
+                if ty == PtxType::F16 && matches!(inst.opcode.as_str(), "add" | "sub") {
+                    let fa = self.f16_bits_to_f32(va);
+                    let fb = self.f16_bits_to_f32(vb);
+                    let fres = self.alloc_id();
+                    let op = if inst.opcode == "add" {
+                        OP_FADD
+                    } else {
+                        OP_FSUB
+                    };
+                    push_inst(&mut self.fn_body, op, &[self.ty_f32, fres, fa, fb]);
+                    let hres = self.f32_to_f16_bits(fres);
+                    self.store_reg(&dst, hres, ValClass::U32, inst.line)?;
+                } else {
+                    let op = match (inst.opcode.as_str(), ty.is_float(), ty.is_signed_int()) {
+                        ("add", true, _) => OP_FADD,
+                        ("add", false, _) => OP_IADD,
+                        ("sub", true, _) => OP_FSUB,
+                        ("sub", false, _) => OP_ISUB,
+                        ("and", false, _) => OP_BITWISE_AND,
+                        ("or", false, _) => OP_BITWISE_OR,
+                        ("xor", false, _) => OP_BITWISE_XOR,
+                        ("shl", false, _) => OP_SHIFT_LEFT_LOGICAL,
+                        ("shr", false, true) => OP_SHIFT_RIGHT_ARITHMETIC,
+                        ("shr", false, false) => OP_SHIFT_RIGHT_LOGICAL,
+                        _ => {
+                            return Err(PtxError::UnsupportedInstruction {
+                                line: inst.line,
+                                opcode: format!("{}{}", inst.opcode, inst.modifiers.concat()),
+                            });
+                        }
+                    };
+                    let res = self.alloc_id();
+                    let spv_ty = self.spirv_type(vc);
+                    push_inst(&mut self.fn_body, op, &[spv_ty, res, va, vb]);
+                    self.store_reg(&dst, res, vc, inst.line)?;
+                }
             }
             "mul" => {
                 let ty = Self::inst_type(inst)?;
@@ -1516,6 +2134,13 @@ impl SpirvBuilder {
                     push_inst(&mut self.fn_body, conv_op, &[self.ty_u64, eb, vb]);
                     push_inst(&mut self.fn_body, OP_IMUL, &[self.ty_u64, res, ea, eb]);
                     self.store_reg(&dst, res, ValClass::U64, inst.line)?;
+                } else if ty == PtxType::F16 {
+                    let fa = self.f16_bits_to_f32(va);
+                    let fb = self.f16_bits_to_f32(vb);
+                    let fres = self.alloc_id();
+                    push_inst(&mut self.fn_body, OP_FMUL, &[self.ty_f32, fres, fa, fb]);
+                    let hres = self.f32_to_f16_bits(fres);
+                    self.store_reg(&dst, hres, ValClass::U32, inst.line)?;
                 } else {
                     let op = if ty.is_float() { OP_FMUL } else { OP_IMUL };
                     let res = self.alloc_id();
@@ -1548,18 +2173,41 @@ impl SpirvBuilder {
                     })?;
                 let va = self.load_operand(a, vc, inst.line)?;
                 let vb = self.load_operand(b, vc, inst.line)?;
-                let vc_id = self.load_operand(c, vc, inst.line)?;
-                let spv_ty = self.spirv_type(vc);
-                let prod = self.alloc_id();
-                let res = self.alloc_id();
-                let (mul_op, add_op) = if ty.is_float() {
-                    (OP_FMUL, OP_FADD)
+                if inst.modifiers.iter().any(|m| m == ".wide") {
+                    let conv_op = match ty {
+                        PtxType::U32 => OP_UCONVERT,
+                        PtxType::S32 => OP_SCONVERT,
+                        _ => {
+                            return Err(PtxError::UnsupportedInstruction {
+                                line: inst.line,
+                                opcode: format!("mad{}", inst.modifiers.concat()),
+                            });
+                        }
+                    };
+                    let vc64 = self.load_operand(c, ValClass::U64, inst.line)?;
+                    let ea = self.alloc_id();
+                    let eb = self.alloc_id();
+                    let prod = self.alloc_id();
+                    let res = self.alloc_id();
+                    push_inst(&mut self.fn_body, conv_op, &[self.ty_u64, ea, va]);
+                    push_inst(&mut self.fn_body, conv_op, &[self.ty_u64, eb, vb]);
+                    push_inst(&mut self.fn_body, OP_IMUL, &[self.ty_u64, prod, ea, eb]);
+                    push_inst(&mut self.fn_body, OP_IADD, &[self.ty_u64, res, prod, vc64]);
+                    self.store_reg(&dst, res, ValClass::U64, inst.line)?;
                 } else {
-                    (OP_IMUL, OP_IADD)
-                };
-                push_inst(&mut self.fn_body, mul_op, &[spv_ty, prod, va, vb]);
-                push_inst(&mut self.fn_body, add_op, &[spv_ty, res, prod, vc_id]);
-                self.store_reg(&dst, res, vc, inst.line)?;
+                    let vc_id = self.load_operand(c, vc, inst.line)?;
+                    let spv_ty = self.spirv_type(vc);
+                    let prod = self.alloc_id();
+                    let res = self.alloc_id();
+                    let (mul_op, add_op) = if ty.is_float() {
+                        (OP_FMUL, OP_FADD)
+                    } else {
+                        (OP_IMUL, OP_IADD)
+                    };
+                    push_inst(&mut self.fn_body, mul_op, &[spv_ty, prod, va, vb]);
+                    push_inst(&mut self.fn_body, add_op, &[spv_ty, res, prod, vc_id]);
+                    self.store_reg(&dst, res, vc, inst.line)?;
+                }
             }
             "fma" => {
                 let ty = Self::inst_type(inst)?;
@@ -1592,14 +2240,28 @@ impl SpirvBuilder {
                 let va = self.load_operand(a, vc, inst.line)?;
                 let vb = self.load_operand(b, vc, inst.line)?;
                 let vc_id = self.load_operand(c, vc, inst.line)?;
-                let spv_ty = self.spirv_type(vc);
-                let res = self.alloc_id();
-                push_inst(
-                    &mut self.fn_body,
-                    OP_EXT_INST,
-                    &[spv_ty, res, self.glsl_ext_id, GLSL_FMA, va, vb, vc_id],
-                );
-                self.store_reg(&dst, res, vc, inst.line)?;
+                if ty == PtxType::F16 {
+                    let fa = self.f16_bits_to_f32(va);
+                    let fb = self.f16_bits_to_f32(vb);
+                    let fc = self.f16_bits_to_f32(vc_id);
+                    let fres = self.alloc_id();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_EXT_INST,
+                        &[self.ty_f32, fres, self.glsl_ext_id, GLSL_FMA, fa, fb, fc],
+                    );
+                    let hres = self.f32_to_f16_bits(fres);
+                    self.store_reg(&dst, hres, ValClass::U32, inst.line)?;
+                } else {
+                    let spv_ty = self.spirv_type(vc);
+                    let res = self.alloc_id();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_EXT_INST,
+                        &[spv_ty, res, self.glsl_ext_id, GLSL_FMA, va, vb, vc_id],
+                    );
+                    self.store_reg(&dst, res, vc, inst.line)?;
+                }
             }
             "div" | "rem" => {
                 let ty = Self::inst_type(inst)?;
@@ -1714,7 +2376,7 @@ impl SpirvBuilder {
                 );
                 self.store_reg(&dst, res, vc, inst.line)?;
             }
-            "sqrt" | "rsqrt" | "ex2" => {
+            "sqrt" | "rsqrt" | "ex2" | "rcp" | "lg2" | "sin" | "cos" => {
                 let ty = Self::inst_type(inst)?;
                 if ty != PtxType::F32 {
                     return Err(PtxError::UnsupportedInstruction {
@@ -1730,18 +2392,47 @@ impl SpirvBuilder {
                         msg: format!("{} missing operand at line {}", inst.opcode, inst.line),
                     })?;
                 let va = self.load_operand(a, ValClass::F32, inst.line)?;
-                let ext_op = match inst.opcode.as_str() {
-                    "sqrt" => GLSL_SQRT,
-                    "rsqrt" => GLSL_INVERSE_SQRT,
-                    _ => GLSL_EXP2,
-                };
                 let res = self.alloc_id();
-                push_inst(
-                    &mut self.fn_body,
-                    OP_EXT_INST,
-                    &[self.ty_f32, res, self.glsl_ext_id, ext_op, va],
-                );
+                if inst.opcode == "rcp" {
+                    let one = self.const_f32(1.0);
+                    push_inst(&mut self.fn_body, OP_FDIV, &[self.ty_f32, res, one, va]);
+                } else {
+                    let ext_op = match inst.opcode.as_str() {
+                        "sqrt" => GLSL_SQRT,
+                        "rsqrt" => GLSL_INVERSE_SQRT,
+                        "lg2" => GLSL_LOG2,
+                        "sin" => GLSL_SIN,
+                        "cos" => GLSL_COS,
+                        _ => GLSL_EXP2,
+                    };
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_EXT_INST,
+                        &[self.ty_f32, res, self.glsl_ext_id, ext_op, va],
+                    );
+                }
                 self.store_reg(&dst, res, ValClass::F32, inst.line)?;
+            }
+            "not" => {
+                let ty = Self::inst_type(inst)?;
+                let vc = ValClass::from_ptx(ty)?;
+                let dst = Self::expect_dst_reg(inst)?.to_string();
+                let a = inst
+                    .operands
+                    .get(1)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("not missing operand at line {}", inst.line),
+                    })?;
+                let va = self.load_operand(a, vc, inst.line)?;
+                let res = self.alloc_id();
+                let spv_ty = self.spirv_type(vc);
+                let op = if vc == ValClass::Bool {
+                    OP_LOGICAL_NOT
+                } else {
+                    OP_NOT
+                };
+                push_inst(&mut self.fn_body, op, &[spv_ty, res, va]);
+                self.store_reg(&dst, res, vc, inst.line)?;
             }
             "selp" => {
                 let ty = Self::inst_type(inst)?;
@@ -1795,7 +2486,21 @@ impl SpirvBuilder {
                         msg: format!("cvt missing source at line {}", inst.line),
                     })?;
                 let vs = self.load_operand(src, svc, inst.line)?;
-                let res = if dvc == svc {
+                let res = if src_ty == PtxType::F16 && dst_ty == PtxType::F32 {
+                    self.f16_bits_to_f32(vs)
+                } else if src_ty == PtxType::F32 && dst_ty == PtxType::F16 {
+                    self.f32_to_f16_bits(vs)
+                } else if src_ty == PtxType::F16 && dst_ty == PtxType::F64 {
+                    let f32_v = self.f16_bits_to_f32(vs);
+                    let tmp = self.alloc_id();
+                    let dst_spv = self.spirv_type(dvc);
+                    push_inst(&mut self.fn_body, OP_FCONVERT, &[dst_spv, tmp, f32_v]);
+                    tmp
+                } else if src_ty == PtxType::F64 && dst_ty == PtxType::F16 {
+                    let f32_v = self.alloc_id();
+                    push_inst(&mut self.fn_body, OP_FCONVERT, &[self.ty_f32, f32_v, vs]);
+                    self.f32_to_f16_bits(f32_v)
+                } else if dvc == svc {
                     vs
                 } else {
                     let op = match (src_ty.is_float(), dst_ty.is_float()) {
@@ -1964,6 +2669,15 @@ impl SpirvBuilder {
                     });
                 }
             }
+            "membar" => {
+                let scope = if inst.modifiers.iter().any(|m| m == ".cta") {
+                    self.const_u32(SCOPE_WORKGROUP)
+                } else {
+                    self.const_u32(SCOPE_DEVICE)
+                };
+                let sem = self.const_u32(SEMANTICS_ACQ_REL_UNIFORM_WORKGROUP);
+                push_inst(&mut self.fn_body, OP_MEMORY_BARRIER, &[scope, sem]);
+            }
             "ret" => {
                 push_inst(&mut self.fn_body, OP_RETURN, &[]);
                 self.terminated = true;
@@ -2004,6 +2718,14 @@ impl SpirvBuilder {
         push_inst(&mut out, OP_CAPABILITY, &[CAP_INT64]);
         if self.uses_f64 {
             push_inst(&mut out, OP_CAPABILITY, &[CAP_FLOAT64]);
+        }
+        if self.uses_16bit {
+            push_inst(&mut out, OP_CAPABILITY, &[CAP_INT16]);
+            push_inst(&mut out, OP_CAPABILITY, &[CAP_STORAGE_BUFFER_16BIT_ACCESS]);
+        }
+        if self.uses_8bit {
+            push_inst(&mut out, OP_CAPABILITY, &[CAP_INT8]);
+            push_inst(&mut out, OP_CAPABILITY, &[CAP_STORAGE_BUFFER_8BIT_ACCESS]);
         }
         push_inst(
             &mut out,
