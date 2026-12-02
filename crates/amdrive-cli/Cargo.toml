@@ -1,0 +1,20 @@
+[package]
+name = "amdrive-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Automated diagnostic, golden comparison, and verification CLI for amdrive"
+
+[[bin]]
+name = "amdrive"
+path = "src/main.rs"
+
+[dependencies]
+amdrive-core = { path = "../amdrive-core" }
+amdrive-polaris = { path = "../amdrive-polaris" }
+amdrive-validation = { path = "../amdrive-validation" }
+
+[lints]
+workspace = true

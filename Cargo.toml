@@ -4,6 +4,8 @@ members = [
     "crates/amdrive-core",
     "crates/amdrive-polaris",
     "crates/amdrive-memory",
+    "crates/amdrive-validation",
+    "crates/amdrive-cli",
 ]
 
 [workspace.package]

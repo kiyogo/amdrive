@@ -1,0 +1,11 @@
+[package]
+name = "amdrive-validation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Golden reference capture, SHA-256 verification, and strict/numerical differential testing engine"
+
+[lints]
+workspace = true
