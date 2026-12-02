@@ -53,6 +53,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "amdrive-kmod"
+version = "0.1.0"
+dependencies = [
+ "amdrive-core",
+ "amdrive-polaris",
+]
+
+[[package]]
 name = "amdrive-llvm"
 version = "0.1.0"
 dependencies = [

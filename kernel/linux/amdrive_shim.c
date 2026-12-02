@@ -1,0 +1,103 @@
+/*
+ * Minimal Linux Kbuild PCI glue shim for `amdrive.ko` (Phase 4 Offline Kernel Build).
+ *
+ * SAFETY GUARD (Rule #6 & #24):
+ * - All Polaris 10 (`gfx803`) driver logic lives in `#![no_std]` Rust (`amdrive-kmod`).
+ * - `allow_unsafe_bind` defaults to `false`: even if loaded inside a VM, `amdrive_probe()`
+ *   will NOT bind to any GPU unless explicitly opted in via `allow_unsafe_bind=1`.
+ * - NEVER load this module on a host where `amdgpu` drives the primary display GPU.
+ */
+
+#include <linux/errno.h>
+#include <linux/init.h>
+#include <linux/kernel.h>
+#include <linux/module.h>
+#include <linux/pci.h>
+#include <linux/types.h>
+
+/* Rust `#![no_std]` driver logic imported from `crates/amdrive-kmod` */
+extern int amdrive_rust_classify_polaris10(u16 vendor_id, u16 device_id, u8 revision_id);
+extern u64 amdrive_rust_encode_gmc8_pte(u64 phys_addr, u8 readable, u8 writable, u8 executable,
+                                        u8 system_mem);
+extern int amdrive_rust_validate_polaris_va(u64 va, u64 len);
+extern int amdrive_rust_wavefronts_per_block(u32 bx, u32 by, u32 bz);
+extern int amdrive_rust_validate_compute_ib(const u32 *words, size_t len);
+
+static bool allow_unsafe_bind = false;
+module_param(allow_unsafe_bind, bool, 0444);
+MODULE_PARM_DESC(allow_unsafe_bind,
+                 "Safety gate: must be set to 1 in an isolated secondary-GPU/VFIO VM to permit PCI probe");
+
+static int amdrive_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+{
+    int variant;
+    (void)id;
+
+    if (!allow_unsafe_bind) {
+        dev_info(&pdev->dev,
+                 "amdrive: refusing live PCI bind because allow_unsafe_bind=0 (host safety gate)\n");
+        return -ENODEV;
+    }
+
+    variant = amdrive_rust_classify_polaris10(pdev->vendor, pdev->device, pdev->revision);
+    if (variant <= 0) {
+        return -ENODEV;
+    }
+
+    dev_info(&pdev->dev,
+             "amdrive: Rust Polaris10 HAL matched %04x:%04x rev 0x%02x (variant=%d) in safe read-only stub\n",
+             pdev->vendor, pdev->device, pdev->revision, variant);
+    return -ENODEV; /* Phase 4 skeleton: never claim ownership from stock amdgpu yet */
+}
+
+static void amdrive_pci_remove(struct pci_dev *pdev)
+{
+    dev_info(&pdev->dev, "amdrive: pci_remove\n");
+}
+
+static const struct pci_device_id amdrive_pci_ids[] = {
+    { PCI_DEVICE(0x1002, 0x67df) }, /* Polaris 10 (RX 480/580/590) */
+    { PCI_DEVICE(0x1002, 0x6fdf) }, /* Polaris 20 XL / RX 590 GME */
+    { PCI_DEVICE(0x1002, 0x67ff) }, /* Revision-gated Polaris 10/11 */
+    { 0, }
+};
+/* Intentionally omit MODULE_DEVICE_TABLE(pci, ...) so udev never auto-loads amdrive.ko over amdgpu. */
+
+static struct pci_driver amdrive_pci_driver = {
+    .name = "amdrive",
+    .id_table = amdrive_pci_ids,
+    .probe = amdrive_pci_probe,
+    .remove = amdrive_pci_remove,
+};
+
+static int __init amdrive_init(void)
+{
+    int cls = amdrive_rust_classify_polaris10(0x1002, 0x6fdf, 0xe7);
+    u64 pte = amdrive_rust_encode_gmc8_pte(0x100000000ULL, 1, 1, 1, 0);
+    int va_ok = amdrive_rust_validate_polaris_va(0x10000ULL, 4096ULL);
+    int waves = amdrive_rust_wavefronts_per_block(256, 1, 1);
+
+    if (cls != 2 || pte == 0 || va_ok != 0 || waves != 4) {
+        pr_err("amdrive: Rust no_std HAL self-check failed (cls=%d pte=%#llx va=%d waves=%d)\n",
+               cls, (unsigned long long)pte, va_ok, waves);
+        return -EINVAL;
+    }
+
+    pr_info("amdrive: Rust Polaris10 (gfx803) kernel core initialized (waves256=%d, allow_unsafe_bind=%d)\n",
+            waves, allow_unsafe_bind ? 1 : 0);
+    return pci_register_driver(&amdrive_pci_driver);
+}
+
+static void __exit amdrive_exit(void)
+{
+    pci_unregister_driver(&amdrive_pci_driver);
+    pr_info("amdrive: unloaded\n");
+}
+
+module_init(amdrive_init);
+module_exit(amdrive_exit);
+
+MODULE_LICENSE("Dual MIT/GPL");
+MODULE_AUTHOR("amdrive contributors");
+MODULE_DESCRIPTION("amdrive — Native Rust AMD Polaris (gfx803) GPU Driver (Phase 4 Offline Kernel Build)");
+MODULE_VERSION("0.1.0");

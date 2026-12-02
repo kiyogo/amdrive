@@ -1,0 +1,19 @@
+[package]
+name = "amdrive-kmod"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "no_std Rust kernel module core exporting Polaris 10 (gfx803) HAL & PM4 validator to Linux Kbuild"
+
+[features]
+default = []
+kernel-panic-handler = []
+
+[dependencies]
+amdrive-core = { path = "../amdrive-core" }
+amdrive-polaris = { path = "../amdrive-polaris" }
+
+[lints]
+workspace = true

@@ -1,0 +1,10 @@
+obj-m += amdrive.o
+amdrive-y := amdrive_shim.o amdrive_kmod_rust.o
+
+quiet_cmd_copy_rust = COPY    $@
+      cmd_copy_rust = cp $< $@
+
+$(obj)/amdrive_kmod_rust.o: $(src)/amdrive_kmod_rust.o_shipped FORCE
+	$(call if_changed,copy_rust)
+
+targets += amdrive_kmod_rust.o

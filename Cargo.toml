@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/amdrive-core",
     "crates/amdrive-polaris",
+    "crates/amdrive-kmod",
     "crates/amdrive-memory",
     "crates/amdrive-validation",
     "crates/amdrive-ptx",
