@@ -11,9 +11,11 @@
 use amdrive_core::{GpuVa, PciId, PhysAddr};
 use amdrive_polaris::PolarisHal;
 use amdrive_polaris::ih::decode_vi_ih_iv;
+use amdrive_polaris::mmio::{Gmc8FaultAccess, decode_gmc8_fault_status};
 use amdrive_polaris::pci::{PolarisVariant, classify_polaris10};
 use amdrive_polaris::pm4_validator::validate_polaris_compute_ib;
 use amdrive_polaris::recovery::{RecoveryController, RecoveryEvent, RecoveryState};
+use amdrive_polaris::sdma::validate_sdma_v3_ib;
 use amdrive_polaris::ucode::parse_and_validate_common_header;
 use amdrive_polaris::vm::{POLARIS_MAX_VA_BITS, PteFlags, encode_pte, validate_va_range};
 
@@ -156,6 +158,60 @@ pub unsafe extern "C" fn amdrive_rust_validate_ucode_common_hdr(
     }
 }
 
+/// Validates a Polaris 10 SDMA v3.0 Indirect Buffer offline/in-kernel.
+/// Returns `0` if valid, `-22` (`-EINVAL`) on structural, count, alignment, or 40-bit VA violation.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn amdrive_rust_validate_sdma_v3_ib(words: *const u32, len: usize) -> i32 {
+    if words.is_null() || len == 0 {
+        return -22;
+    }
+    // SAFETY: Caller passes a valid readable slice of `len` `u32` SDMA v3.0 DWORDs.
+    let slice = unsafe { core::slice::from_raw_parts(words, len) };
+    match validate_sdma_v3_ib(slice) {
+        Ok(_) => 0,
+        Err(_) => -22,
+    }
+}
+
+/// Decodes Polaris 10 GMC v8 `MM_VM_CONTEXT1_PROTECTION_FAULT_{ADDR,STATUS}` into a packed word:
+/// - bits `[7:0]`   = `protections`
+/// - bits `[16:8]`  = `memory_client_id`
+/// - bits `[20:17]` = `vmid`
+/// - bit  `21`      = `rw` (`1` = write, `0` = read)
+/// - bit  `22`      = `atomic`
+/// - bit  `23`      = `prot_valid`
+/// - bit  `24`      = `prot_read`
+/// - bit  `25`      = `prot_write`
+/// - bit  `26`      = `prot_exec`
+/// - bits `[63:32]` = `addr_reg` (4 KiB page frame number; `fault_va = (packed >> 32) << 12`)
+#[unsafe(no_mangle)]
+pub extern "C" fn amdrive_rust_decode_gmc8_fault_status(addr_reg: u32, status_reg: u32) -> u64 {
+    let info = decode_gmc8_fault_status(addr_reg, status_reg);
+    let mut packed = u64::from(info.protections)
+        | (u64::from(info.memory_client_id & 0x1FF) << 8)
+        | (u64::from(info.vmid & 0xF) << 17)
+        | (u64::from(info.raw_addr) << 32);
+    if info.rw == Gmc8FaultAccess::Write {
+        packed |= 1u64 << 21;
+    }
+    if info.atomic {
+        packed |= 1u64 << 22;
+    }
+    if info.prot_valid {
+        packed |= 1u64 << 23;
+    }
+    if info.prot_read {
+        packed |= 1u64 << 24;
+    }
+    if info.prot_write {
+        packed |= 1u64 << 25;
+    }
+    if info.prot_exec {
+        packed |= 1u64 << 26;
+    }
+    packed
+}
+
 /// Executes an offline self-check of the `#![no_std]` Polaris 10 VM-fault -> Reset -> VRAM-lost
 /// -> Recovered state machine. Returns `0` iff all transitions and guards hold.
 #[unsafe(no_mangle)]
@@ -254,5 +310,34 @@ mod tests {
             unsafe { amdrive_rust_validate_ucode_common_hdr(core::ptr::null(), 0) },
             -22
         );
+
+        // Verify SDMA v3.0 IB validator & GMC8 VM fault decoder FFI entry points
+        let sdma_ib = [
+            0x0000_0001u32,
+            4096,
+            0,
+            0x0001_0000,
+            0x0000_0001,
+            0x0002_0000,
+            0x0000_0001,
+            0,
+        ];
+        assert_eq!(
+            unsafe { amdrive_rust_validate_sdma_v3_ib(sdma_ib.as_ptr(), sdma_ib.len()) },
+            0
+        );
+        assert_eq!(
+            unsafe { amdrive_rust_validate_sdma_v3_ib(core::ptr::null(), 0) },
+            -22
+        );
+
+        let fault_packed = amdrive_rust_decode_gmc8_fault_status(0x005D_EAD0, 0x0504_8011);
+        assert_eq!(fault_packed & 0xFF, 0x11);
+        assert_eq!((fault_packed >> 8) & 0x1FF, 0x48);
+        assert_eq!((fault_packed >> 17) & 0xF, 2);
+        assert_ne!(fault_packed & (1u64 << 21), 0); // Write
+        assert_ne!(fault_packed & (1u64 << 23), 0); // prot_valid
+        assert_ne!(fault_packed & (1u64 << 25), 0); // prot_write
+        assert_eq!(fault_packed >> 32, 0x005D_EAD0);
     }
 }

@@ -1,5 +1,6 @@
 #![no_std]
 #![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used)]
 
 //! AMD Polaris 10 / 20 (`gfx803`, GCN 4.0) Hardware Abstraction Layer.
 //!
@@ -9,13 +10,16 @@
 //! - `llvm/llvm-project@2158560a`: `ELF.h` (`EF_AMDGPU_MACH_AMDGCN_GFX803 = 0x2a`)
 
 pub mod fence;
+pub mod gpuvm;
 pub mod ih;
+pub mod mmio;
 pub mod pci;
 pub mod pm4;
 pub mod pm4_validator;
 pub mod recovery;
 pub mod ring;
 pub mod scheduler;
+pub mod sdma;
 pub mod ucode;
 pub mod vm;
 

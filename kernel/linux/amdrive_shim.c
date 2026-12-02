@@ -22,7 +22,9 @@ extern u64 amdrive_rust_encode_gmc8_pte(u64 phys_addr, u8 readable, u8 writable,
 extern int amdrive_rust_validate_polaris_va(u64 va, u64 len);
 extern int amdrive_rust_wavefronts_per_block(u32 bx, u32 by, u32 bz);
 extern int amdrive_rust_validate_compute_ib(const u32 *words, size_t len);
+extern int amdrive_rust_validate_sdma_v3_ib(const u32 *words, size_t len);
 extern u64 amdrive_rust_decode_ih_iv(u32 dw0, u32 dw1, u32 dw2, u32 dw3);
+extern u64 amdrive_rust_decode_gmc8_fault_status(u32 addr_reg, u32 status_reg);
 extern int amdrive_rust_validate_ucode_common_hdr(const u8 *data, size_t len);
 extern int amdrive_rust_recovery_self_test(void);
 
@@ -75,17 +77,30 @@ static struct pci_driver amdrive_pci_driver = {
 
 static int __init amdrive_init(void)
 {
+    static const u32 sdma_copy_ib[8] = {
+        0x00000001U, /* SDMA_OP_COPY | SDMA_SUBOP_COPY_LINEAR */
+        4096U,       /* SDMA v3.0 raw byte_count */
+        0U,
+        0x00010000U, 0x00000001U,
+        0x00020000U, 0x00000001U,
+        0x00000000U,
+    };
     int cls = amdrive_rust_classify_polaris10(0x1002, 0x6fdf, 0xe7);
     u64 pte = amdrive_rust_encode_gmc8_pte(0x100000000ULL, 1, 1, 1, 0);
     int va_ok = amdrive_rust_validate_polaris_va(0x10000ULL, 4096ULL);
     int waves = amdrive_rust_wavefronts_per_block(256, 1, 1);
     u64 iv_eop = amdrive_rust_decode_ih_iv(181U, 0x1U, 0x00010203U, 0U);
+    int sdma_ok = amdrive_rust_validate_sdma_v3_ib(sdma_copy_ib, ARRAY_SIZE(sdma_copy_ib));
+    u64 gmc_fault = amdrive_rust_decode_gmc8_fault_status(0x005DEAD0U, 0x05048011U);
     int rec_ok = amdrive_rust_recovery_self_test();
 
     if (cls != 2 || pte == 0 || va_ok != 0 || waves != 4 || (iv_eop & (1ULL << 33)) == 0 ||
+        sdma_ok != 0 || (gmc_fault >> 32) != 0x005DEAD0ULL ||
+        ((gmc_fault >> 17) & 0xFULL) != 2ULL || (gmc_fault & (1ULL << 21)) == 0 ||
         rec_ok != 0) {
-        pr_err("amdrive: Rust no_std HAL self-check failed (cls=%d pte=%#llx va=%d waves=%d iv=%#llx rec=%d)\n",
-               cls, (unsigned long long)pte, va_ok, waves, (unsigned long long)iv_eop, rec_ok);
+        pr_err("amdrive: Rust no_std HAL self-check failed (cls=%d pte=%#llx va=%d waves=%d iv=%#llx sdma=%d fault=%#llx rec=%d)\n",
+               cls, (unsigned long long)pte, va_ok, waves, (unsigned long long)iv_eop,
+               sdma_ok, (unsigned long long)gmc_fault, rec_ok);
         return -EINVAL;
     }
 
