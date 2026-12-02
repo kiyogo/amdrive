@@ -1,0 +1,16 @@
+{
+  "test_id": "vector_add_f32",
+  "backend": "vulkan-radv-amdgpu",
+  "device_name": "AMD Radeon RX 590 GME (RADV POLARIS10)",
+  "pci_id": "1002:6fdf",
+  "driver_version": "Mesa RADV Vulkan 1.4.335 (raw=109051912) over Linux amdgpu 3.64.0",
+  "workload_version": "0.1.0",
+  "input_sha256": "17400e17a2ebe58070f97551f5a5468b667140cd919d8cd17915b1a96f97c122",
+  "output_sha256": "f3c6a16f65bff2385d0f1f624e122af4487cdb4eadebc803689f00445b440d12",
+  "output_bytes": 262144,
+  "return_code": 0,
+  "status": "OK",
+  "cpu_oracle_diff_bytes": 0,
+  "timestamp": "2026-12-02T16:58:46.911446+00:00",
+  "config": "n=65536,seed=0x20260590,local_size=64"
+}
