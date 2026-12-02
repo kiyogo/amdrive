@@ -37,6 +37,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "amdrive-cudart"
+version = "0.1.0"
+dependencies = [
+ "amdrive-cuda",
+ "amdrive-validation",
+]
+
+[[package]]
 name = "amdrive-llvm"
 version = "0.1.0"
 dependencies = [
