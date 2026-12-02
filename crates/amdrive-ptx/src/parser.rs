@@ -2,7 +2,7 @@
 
 use crate::ast::{
     GuardPred, Instruction, KernelEntry, KernelParam, Operand, PtxModule, PtxType, RegDecl,
-    Statement,
+    SharedDecl, Statement,
 };
 use crate::error::{PtxError, PtxResult};
 use crate::lexer::{Token, TokenKind, tokenize};
@@ -337,6 +337,85 @@ impl Parser {
                 };
                 self.expect(&TokenKind::Semicolon)?;
                 return Ok(Statement::RegDecl(RegDecl { ty, prefix, count }));
+            }
+            if d == ".shared" {
+                self.next();
+                let mut align = 4u32;
+                if matches!(
+                    self.peek().map(|t| &t.kind),
+                    Some(TokenKind::Directive(ad)) if ad == ".align"
+                ) {
+                    self.next();
+                    match self.next() {
+                        Some(Token {
+                            kind: TokenKind::Int(v),
+                            ..
+                        }) if v > 0 && (v as u32).is_power_of_two() => align = v as u32,
+                        Some(other) => {
+                            return Err(PtxError::ParseError {
+                                line: other.line,
+                                msg: format!("invalid .shared .align value {:?}", other.kind),
+                            });
+                        }
+                        None => {
+                            return Err(PtxError::ParseError {
+                                line: tok.line,
+                                msg: "missing value after .align".to_string(),
+                            });
+                        }
+                    }
+                }
+                let ty_tok = self.next().ok_or_else(|| PtxError::ParseError {
+                    line: tok.line,
+                    msg: "missing type in .shared declaration".to_string(),
+                })?;
+                let ty = match &ty_tok.kind {
+                    TokenKind::Directive(td) => {
+                        PtxType::from_directive(td).ok_or_else(|| PtxError::ParseError {
+                            line: ty_tok.line,
+                            msg: format!("unsupported .shared type `{td}`"),
+                        })?
+                    }
+                    other => {
+                        return Err(PtxError::ParseError {
+                            line: ty_tok.line,
+                            msg: format!("expected type directive in .shared, found {other:?}"),
+                        });
+                    }
+                };
+                let (name, _) = self.expect_ident()?;
+                let count = if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LBracket)) {
+                    self.next();
+                    let n = match self.next() {
+                        Some(Token {
+                            kind: TokenKind::Int(v),
+                            ..
+                        }) if v > 0 => v as u32,
+                        Some(other) => {
+                            return Err(PtxError::ParseError {
+                                line: other.line,
+                                msg: format!("invalid .shared array length {:?}", other.kind),
+                            });
+                        }
+                        None => {
+                            return Err(PtxError::ParseError {
+                                line: tok.line,
+                                msg: "missing .shared array length".to_string(),
+                            });
+                        }
+                    };
+                    self.expect(&TokenKind::RBracket)?;
+                    n
+                } else {
+                    1
+                };
+                self.expect(&TokenKind::Semicolon)?;
+                return Ok(Statement::SharedDecl(SharedDecl {
+                    align: align.max(ty.byte_size()),
+                    ty,
+                    name,
+                    count,
+                }));
             }
             return Err(PtxError::UnsupportedInstruction {
                 line: tok.line,

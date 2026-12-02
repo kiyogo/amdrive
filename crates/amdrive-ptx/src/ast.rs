@@ -3,6 +3,9 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PtxType {
     Pred,
+    U8,
+    S8,
+    B8,
     U16,
     S16,
     B16,
@@ -20,6 +23,9 @@ impl PtxType {
     pub fn from_directive(s: &str) -> Option<Self> {
         match s {
             ".pred" => Some(Self::Pred),
+            ".u8" => Some(Self::U8),
+            ".s8" => Some(Self::S8),
+            ".b8" => Some(Self::B8),
             ".u16" => Some(Self::U16),
             ".s16" => Some(Self::S16),
             ".b16" => Some(Self::B16),
@@ -38,6 +44,7 @@ impl PtxType {
     pub fn llvm_type(self) -> &'static str {
         match self {
             Self::Pred => "i1",
+            Self::U8 | Self::S8 | Self::B8 => "i8",
             Self::U16 | Self::S16 | Self::B16 => "i16",
             Self::U32 | Self::S32 | Self::B32 => "i32",
             Self::U64 | Self::S64 | Self::B64 => "i64",
@@ -51,16 +58,21 @@ impl PtxType {
     }
 
     pub fn is_signed_int(self) -> bool {
-        matches!(self, Self::S16 | Self::S32 | Self::S64)
+        matches!(self, Self::S8 | Self::S16 | Self::S32 | Self::S64)
     }
 
     pub fn bit_width(self) -> u32 {
         match self {
             Self::Pred => 1,
+            Self::U8 | Self::S8 | Self::B8 => 8,
             Self::U16 | Self::S16 | Self::B16 => 16,
             Self::U32 | Self::S32 | Self::B32 | Self::F32 => 32,
             Self::U64 | Self::S64 | Self::B64 | Self::F64 => 64,
         }
+    }
+
+    pub fn byte_size(self) -> u32 {
+        (self.bit_width() / 8).max(1)
     }
 }
 
@@ -75,6 +87,20 @@ pub struct RegDecl {
     pub ty: PtxType,
     pub prefix: String,
     pub count: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedDecl {
+    pub align: u32,
+    pub ty: PtxType,
+    pub name: String,
+    pub count: u32,
+}
+
+impl SharedDecl {
+    pub fn total_bytes(&self) -> u32 {
+        self.count.saturating_mul(self.ty.byte_size())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,6 +131,7 @@ pub struct Instruction {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Statement {
     RegDecl(RegDecl),
+    SharedDecl(SharedDecl),
     Label(String),
     Inst(Instruction),
 }

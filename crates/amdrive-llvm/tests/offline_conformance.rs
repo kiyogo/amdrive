@@ -197,3 +197,71 @@ fn all_ptx_fixtures_compile_to_valid_gfx803_elf_and_conformant_polaris_pm4_ib() 
     assert_eq!(mem.used_bytes(), 0);
     assert_eq!(mem.live_allocation_count(), 0);
 }
+
+#[test]
+fn shared_memory_lds_ptx_kernels_compile_to_gfx803_ds_ops_and_valid_pm4_ib() {
+    let lds_fixtures = [
+        ("shared_reverse_i32.ptx", "shared_reverse_i32"),
+        ("reduce_sum_i32.ptx", "reduce_sum_i32"),
+    ];
+    for (file, kernel_name) in lds_fixtures {
+        let src = std::fs::read_to_string(fixture_path(file))
+            .unwrap_or_else(|e| panic!("failed reading {file}: {e}"));
+        let compiled = compile_ptx_to_gfx803(&src)
+            .unwrap_or_else(|e| panic!("failed compiling {file} to gfx803: {e}"));
+
+        assert!(
+            compiled.gcn_asm.contains("ds_write_b32"),
+            "{kernel_name} must emit real GCN ds_write_b32:\n{}",
+            compiled.gcn_asm
+        );
+        assert!(
+            compiled.gcn_asm.contains("ds_read_b32"),
+            "{kernel_name} must emit real GCN ds_read_b32:\n{}",
+            compiled.gcn_asm
+        );
+        assert!(
+            compiled.gcn_asm.contains("s_barrier"),
+            "{kernel_name} must emit real GCN s_barrier:\n{}",
+            compiled.gcn_asm
+        );
+
+        let loaded = compiled
+            .code_object
+            .kernels
+            .get(kernel_name)
+            .expect("parsed LDS kernel");
+        assert_eq!(
+            loaded.descriptor.group_segment_fixed_size, 256,
+            "{kernel_name} must declare 256B static LDS (64 x u32)"
+        );
+        assert_eq!(
+            loaded.descriptor.private_segment_fixed_size, 0,
+            "{kernel_name} must require 0 scratch bytes"
+        );
+        assert_eq!(loaded.descriptor.compute_pgm_rsrc2 & 1, 0);
+
+        let user_sgprs = loaded.descriptor.pack_user_sgprs(UserSgprInputs {
+            dispatch_ptr: GpuVa::new(0x0001_0001_0000),
+            queue_ptr: GpuVa::NULL,
+            kernarg_ptr: GpuVa::new(0x0001_0002_0000),
+            dispatch_id: 2,
+        });
+        let mut ib_storage = [0u32; 128];
+        let mut pm4 = Pm4Builder::new(&mut ib_storage);
+        pm4.emit_compute_dispatch_ib(&ComputeDispatchDesc {
+            code_va: GpuVa::new(0x0001_0000_0100),
+            pgm_rsrc1: loaded.descriptor.compute_pgm_rsrc1,
+            pgm_rsrc2: loaded.descriptor.compute_pgm_rsrc2,
+            total_lds_bytes: loaded.descriptor.group_segment_fixed_size,
+            user_sgprs: &user_sgprs,
+            grid_dim: [1024, 1, 1],
+            block_dim: [64, 1, 1],
+        })
+        .expect("emit LDS compute IB");
+
+        let decoded = validate_polaris_compute_ib(pm4.as_dwords()).expect("validate LDS PM4 IB");
+        assert_eq!(decoded.lds_bytes, 512); // ceil(256 / 512) * 512 = 1 Polaris LDS granule
+        assert_eq!(decoded.written_user_sgprs, decoded.declared_user_sgprs);
+    }
+}

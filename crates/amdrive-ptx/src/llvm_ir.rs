@@ -34,13 +34,18 @@ pub fn lower_module_to_amdgpu_llvm_ir(module: &PtxModule) -> PtxResult<String> {
     out.push_str("target triple = \"amdgcn-amd-amdhsa\"\n\n");
 
     let mut used_intrinsics = BTreeSet::new();
+    let mut shared_globals_ir = String::new();
     let mut kernels_ir = String::new();
     for kernel in &module.kernels {
-        let kir = lower_kernel(kernel, &mut used_intrinsics)?;
+        let kir = lower_kernel(kernel, &mut used_intrinsics, &mut shared_globals_ir)?;
         kernels_ir.push_str(&kir);
         kernels_ir.push('\n');
     }
 
+    if !shared_globals_ir.is_empty() {
+        out.push_str(&shared_globals_ir);
+        out.push('\n');
+    }
     for intr in &used_intrinsics {
         out.push_str(intr);
         out.push('\n');
@@ -60,6 +65,7 @@ fn sanitize_ident(raw: &str) -> String {
 struct KernelLowerer<'a> {
     reg_types: BTreeMap<String, PtxType>,
     param_types: BTreeMap<String, PtxType>,
+    shared_globals: BTreeMap<String, String>,
     tmp_counter: u32,
     used_intrinsics: &'a mut BTreeSet<&'static str>,
     ir: String,
@@ -124,6 +130,32 @@ impl<'a> KernelLowerer<'a> {
                 }
             }
             Operand::SpecialReg(sr) => self.load_special_reg(sr, line),
+            Operand::Symbol(sym) => {
+                if let Some(gname) = self.shared_globals.get(sym).cloned() {
+                    let p32 = self.next_tmp();
+                    self.ir.push_str(&format!(
+                        "  {p32} = ptrtoint ptr addrspace(3) {gname} to i32\n"
+                    ));
+                    if expected_ty.bit_width() == 32 {
+                        Ok(p32)
+                    } else if expected_ty.bit_width() == 64 {
+                        let p64 = self.next_tmp();
+                        self.ir
+                            .push_str(&format!("  {p64} = zext i32 {p32} to i64\n"));
+                        Ok(p64)
+                    } else {
+                        Err(PtxError::SemanticError {
+                            msg: format!(
+                                "cannot load shared address `{sym}` into {expected_ty:?} at line {line}"
+                            ),
+                        })
+                    }
+                } else {
+                    Err(PtxError::SemanticError {
+                        msg: format!("unknown symbol `{sym}` at line {line}"),
+                    })
+                }
+            }
             Operand::IntLit(v) => Ok(format!("{v}")),
             Operand::FloatLit(v) => Ok(format!("{v:.8e}")),
             other => Err(PtxError::SemanticError {
@@ -269,6 +301,45 @@ impl<'a> KernelLowerer<'a> {
         }
     }
 
+    fn resolve_shared_ptr(&mut self, base: &str, offset: i64, line: usize) -> PtxResult<String> {
+        let addr32 = if let Some(gname) = self.shared_globals.get(base).cloned() {
+            let p32 = self.next_tmp();
+            self.ir.push_str(&format!(
+                "  {p32} = ptrtoint ptr addrspace(3) {gname} to i32\n"
+            ));
+            p32
+        } else {
+            let rty = self.reg_ty(base, line)?;
+            if rty.bit_width() == 32 {
+                self.load_operand(&Operand::Reg(base.to_string()), PtxType::U32, line)?
+            } else if rty.bit_width() == 64 {
+                let raw64 =
+                    self.load_operand(&Operand::Reg(base.to_string()), PtxType::U64, line)?;
+                let t32 = self.next_tmp();
+                self.ir
+                    .push_str(&format!("  {t32} = trunc i64 {raw64} to i32\n"));
+                t32
+            } else {
+                return Err(PtxError::SemanticError {
+                    msg: format!("invalid shared address register `{base}` at line {line}"),
+                });
+            }
+        };
+        let eff32 = if offset != 0 {
+            let a = self.next_tmp();
+            self.ir
+                .push_str(&format!("  {a} = add i32 {addr32}, {offset}\n"));
+            a
+        } else {
+            addr32
+        };
+        let ptr = self.next_tmp();
+        self.ir.push_str(&format!(
+            "  {ptr} = inttoptr i32 {eff32} to ptr addrspace(3)\n"
+        ));
+        Ok(ptr)
+    }
+
     fn lower_inst(&mut self, inst: &Instruction) -> PtxResult<()> {
         if WARP32_OPCODES.contains(&inst.opcode.as_str()) {
             return Err(PtxError::UnsupportedWarpOperation {
@@ -356,6 +427,20 @@ impl<'a> KernelLowerer<'a> {
                         (ty.bit_width() / 8).max(1)
                     ));
                     self.store_reg(&dst, &val, ty, inst.line)?;
+                } else if inst.modifiers.iter().any(|m| m == ".shared") {
+                    let Operand::Address { base, offset } = addr else {
+                        return Err(PtxError::SemanticError {
+                            msg: format!("ld.shared expects [addr] at line {}", inst.line),
+                        });
+                    };
+                    let ptr = self.resolve_shared_ptr(base, *offset, inst.line)?;
+                    let val = self.next_tmp();
+                    self.ir.push_str(&format!(
+                        "  {val} = load {}, ptr addrspace(3) {ptr}, align {}\n",
+                        ty.llvm_type(),
+                        ty.byte_size()
+                    ));
+                    self.store_reg(&dst, &val, ty, inst.line)?;
                 } else {
                     return Err(PtxError::UnsupportedInstruction {
                         line: inst.line,
@@ -365,7 +450,9 @@ impl<'a> KernelLowerer<'a> {
             }
             "st" => {
                 let ty = Self::inst_type(inst)?;
-                if !inst.modifiers.iter().any(|m| m == ".global") {
+                let is_global = inst.modifiers.iter().any(|m| m == ".global");
+                let is_shared = inst.modifiers.iter().any(|m| m == ".shared");
+                if !is_global && !is_shared {
                     return Err(PtxError::UnsupportedInstruction {
                         line: inst.line,
                         opcode: format!("st{}", inst.modifiers.concat()),
@@ -373,33 +460,42 @@ impl<'a> KernelLowerer<'a> {
                 }
                 let Some(Operand::Address { base, offset }) = inst.operands.first() else {
                     return Err(PtxError::SemanticError {
-                        msg: format!("st.global expects [%rd] destination at line {}", inst.line),
+                        msg: format!("st expects [addr] destination at line {}", inst.line),
                     });
                 };
                 let src = inst
                     .operands
                     .get(1)
                     .ok_or_else(|| PtxError::SemanticError {
-                        msg: format!("st.global missing value operand at line {}", inst.line),
+                        msg: format!("st missing value operand at line {}", inst.line),
                     })?;
-                let base_val =
-                    self.load_operand(&Operand::Reg(base.clone()), PtxType::U64, inst.line)?;
-                let eff_addr = if *offset != 0 {
-                    let a = self.next_tmp();
-                    self.ir
-                        .push_str(&format!("  {a} = add i64 {base_val}, {offset}\n"));
-                    a
-                } else {
-                    base_val
-                };
                 let val = self.load_operand(src, ty, inst.line)?;
-                let ptr = self.next_tmp();
-                self.ir.push_str(&format!(
-                    "  {ptr} = inttoptr i64 {eff_addr} to ptr addrspace(1)\n\
-                     \x20 store {} {val}, ptr addrspace(1) {ptr}, align {}\n",
-                    ty.llvm_type(),
-                    (ty.bit_width() / 8).max(1)
-                ));
+                if is_shared {
+                    let ptr = self.resolve_shared_ptr(base, *offset, inst.line)?;
+                    self.ir.push_str(&format!(
+                        "  store {} {val}, ptr addrspace(3) {ptr}, align {}\n",
+                        ty.llvm_type(),
+                        ty.byte_size()
+                    ));
+                } else {
+                    let base_val =
+                        self.load_operand(&Operand::Reg(base.clone()), PtxType::U64, inst.line)?;
+                    let eff_addr = if *offset != 0 {
+                        let a = self.next_tmp();
+                        self.ir
+                            .push_str(&format!("  {a} = add i64 {base_val}, {offset}\n"));
+                        a
+                    } else {
+                        base_val
+                    };
+                    let ptr = self.next_tmp();
+                    self.ir.push_str(&format!(
+                        "  {ptr} = inttoptr i64 {eff_addr} to ptr addrspace(1)\n\
+                         \x20 store {} {val}, ptr addrspace(1) {ptr}, align {}\n",
+                        ty.llvm_type(),
+                        ty.byte_size()
+                    ));
+                }
             }
             "cvta" => {
                 // On 64-bit AMDGCN HSA flat addressing, global pointers already carry flat 64-bit addresses.
@@ -672,6 +768,7 @@ impl<'a> KernelLowerer<'a> {
 fn lower_kernel(
     kernel: &KernelEntry,
     used_intrinsics: &mut BTreeSet<&'static str>,
+    shared_globals_ir: &mut String,
 ) -> PtxResult<String> {
     let mut param_types = BTreeMap::new();
     let mut sig_params = Vec::new();
@@ -685,9 +782,10 @@ fn lower_kernel(
     }
 
     let mut reg_types = BTreeMap::new();
+    let mut shared_globals = BTreeMap::new();
     for stmt in &kernel.body {
-        if let Statement::RegDecl(decl) = stmt {
-            match decl.count {
+        match stmt {
+            Statement::RegDecl(decl) => match decl.count {
                 Some(n) => {
                     for idx in 0..n {
                         reg_types.insert(format!("{}{idx}", decl.prefix), decl.ty);
@@ -696,7 +794,22 @@ fn lower_kernel(
                 None => {
                     reg_types.insert(decl.prefix.clone(), decl.ty);
                 }
+            },
+            Statement::SharedDecl(sdecl) => {
+                let gname = format!(
+                    "@__amdrive_lds_{}_{}",
+                    sanitize_ident(&kernel.name),
+                    sanitize_ident(&sdecl.name)
+                );
+                shared_globals_ir.push_str(&format!(
+                    "{gname} = internal addrspace(3) global [{} x {}] undef, align {}\n",
+                    sdecl.count,
+                    sdecl.ty.llvm_type(),
+                    sdecl.align
+                ));
+                shared_globals.insert(sdecl.name.clone(), gname);
             }
+            _ => {}
         }
     }
 
@@ -712,13 +825,14 @@ fn lower_kernel(
             "  {} = alloca {}, align {}, addrspace(5)\n",
             KernelLowerer::slot_name(rname),
             rty.llvm_type(),
-            (rty.bit_width() / 8).max(1)
+            rty.byte_size()
         ));
     }
 
     let mut lowerer = KernelLowerer {
         reg_types,
         param_types,
+        shared_globals,
         tmp_counter: 0,
         used_intrinsics,
         ir,
@@ -727,7 +841,7 @@ fn lower_kernel(
 
     for stmt in &kernel.body {
         match stmt {
-            Statement::RegDecl(_) => {}
+            Statement::RegDecl(_) | Statement::SharedDecl(_) => {}
             Statement::Label(lbl) => {
                 let san = sanitize_ident(lbl);
                 if !lowerer.terminated {
