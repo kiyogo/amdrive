@@ -36,6 +36,7 @@
 | `cvta.to.global` / `cvta.to.shared` / `cvta.to.local` | `.u64` / `.u32` | Pass-through / ptr | Pass-through | `VULKAN_HARDWARE_PASS` |
 | `atom.{global,shared}.{add,min,max,exch}` | `.u32/.s32/.b32` | `atomicrmw` | `OpAtomic{IAdd,SMin,UMin,SMax,UMax,Exchange}` | `VULKAN_HARDWARE_PASS` |
 | `bar.sync 0` | Workgroup barrier | `@llvm.amdgcn.s.barrier` | `OpControlBarrier(Workgroup)` | `VULKAN_HARDWARE_PASS` |
+| `bar.warp.sync` | Sub-warp (32-lane) barrier | `fence("wavefront")` + `@llvm.amdgcn.wave.barrier` | `OpControlBarrier(Subgroup)` | `VULKAN_HARDWARE_PASS` |
 | `membar.cta` / `membar.gl` / `membar.sys` | Memory ordering | `fence syncscope("workgroup"/"agent") seq_cst` | `OpMemoryBarrier` | `VULKAN_HARDWARE_PASS` |
 | `ld.const`, `tex.*`, `surf.*`, `cp.async`, `atom.add.f32`, `atom.cas` | — | `REJECTED` (`UnsupportedInstruction`) | `REJECTED` | `NOT_IMPLEMENTED` |
 
@@ -45,14 +46,16 @@
 
 | PTX Opcode | Types / Modifiers | LLVM 21 `gfx803` | SPIR-V 1.5 RADV | Status |
 |---|---|---|---|---|
-| `mov` | All scalar types & special regs (`%tid`, `%ntid`, `%ctaid`, `%nctaid`) | `load/store/bitcast` | `OpLoad/OpStore/OpBitcast` | `VULKAN_HARDWARE_PASS` |
+| `mov` | All scalar types & special regs (`%tid`, `%ntid`, `%ctaid`, `%nctaid`, `%laneid`, `%lanemask_{eq,lt,le,gt,ge}`) | `load/store/bitcast` / `mbcnt.{lo,hi} & 31` | `OpLoad/OpStore/OpBitcast` / `SubgroupLocalInvocationId & 31` | `VULKAN_HARDWARE_PASS` |
 | `add`, `sub` | `32/64`-bit int/float, `.f16` (promoted via `v_cvt_f32_f16`/`v_cvt_f16_f32`) | `add/sub/fadd/fsub` | `OpIAdd/OpISub/OpFAdd/OpFSub` | `VULKAN_HARDWARE_PASS` |
 | `mul` | `.lo`/`.rn` `32/64`-bit int/float, `.f16`, `mul.wide.{u32,s32}` | `mul/fmul/zext+mul` | `OpIMul/OpFMul/OpUConvert+OpIMul` | `VULKAN_HARDWARE_PASS` |
 | `mad` | `.lo`/`.rn` `32/64`-bit int/float, `mad.wide.{u32,s32}` | `mul+add/fmul+fadd` | `OpIMul+OpIAdd/OpFMul+OpFAdd` | `VULKAN_HARDWARE_PASS` |
+| `dp4a` | `.s32.s32`, `.u32.u32`, `.s32.u32`, `.u32.s32` (software emulated on `gfx803`) | 4× byte extract (`sext`/`zext`) + `mul` + `add` | 4× byte extract (`<<`/`>>a`/`>>u`/`&`) + `OpIMul` + `OpIAdd` | `VULKAN_HARDWARE_PASS` |
 | `fma` | `.rn` `.f16`, `.f32`, `.f64` | `@llvm.fma.{f32,f64}` | `GLSL.std.450 Fma` | `VULKAN_HARDWARE_PASS` |
 | `div`, `rem` | `32/64`-bit int (signed/unsigned), `div` float | `sdiv/udiv/fdiv/srem/urem` | `OpSDiv/OpUDiv/OpFDiv/OpSRem/OpUMod` | `VULKAN_HARDWARE_PASS` |
 | `neg`, `abs`, `min`, `max` | `32/64`-bit int/float | `fneg/sub/@llvm.fabs/select` | `OpFNegate/OpSNegate/GLSL.{FAbs,SAbs,Min,Max}` | `VULKAN_HARDWARE_PASS` |
 | `and`, `or`, `xor`, `not`, `shl`, `shr` | `.b32/.u32/.s32/.b64/.u64/.s64` (incl. 32-bit shift count on 64-bit value!), `not.pred` | `and/or/xor/shl/lshr/ashr` | `OpBitwise*/OpNot/OpLogicalNot/OpShift*` | `VULKAN_HARDWARE_PASS` |
+| `popc`, `clz`, `brev`, `bfe`, `bfi`, `prmt` | `popc`/`clz`/`brev` `.b32`/`.b64`, `bfe` `.{u,s}{32,64}`, `bfi` `.b32`/`.b64`, `prmt.b32` | `@llvm.{ctpop,ctlz,bitreverse}` / bitfield & byte-perm lowering | `OpBitCount`/`GLSL FindUMsb`/`OpBitReverse`/bitfield & byte-perm | `VULKAN_HARDWARE_PASS` |
 | `sqrt`, `rsqrt`, `rcp`, `ex2`, `lg2`, `sin`, `cos` | `.f32` | `@llvm.{sqrt,exp2,log2,sin,cos}.f32` / `fdiv 1.0` | `GLSL.std.450` / `OpFDiv 1.0` | `VULKAN_HARDWARE_PASS` |
 | `cvt` | Int<->Int, Int<->Float, `f32`<->`f64`, **`f16`<->`f32`**, **`f16`<->`f64`** | `sext/zext/trunc/sitofp/uitofp/fptosi/fptoui/fpext/fptrunc` | `Op*Convert` + `UnpackHalf2x16`/`PackHalf2x16` | `VULKAN_HARDWARE_PASS` |
 | `selp` | All scalar types | `select i1` | `OpSelect` | `VULKAN_HARDWARE_PASS` |
@@ -67,6 +70,9 @@
 | Unconditional `bra` / `bra.uni` & structured loops | Direct CFG | Structured `OpLoopMerge` + `OpBranch` | `VULKAN_HARDWARE_PASS` |
 | Conditional `@%p bra` / `@!%p bra` | `br i1` | Structured `OpSelectionMerge` + `OpBranchConditional` | `VULKAN_HARDWARE_PASS` |
 | **Predicated non-branch instructions** (`@%p <inst>`, `@!%p <inst>`) | Per-inst guarded BB | Per-inst structured `OpSelectionMerge` | `VULKAN_HARDWARE_PASS` |
-| `ret` / `@%p ret` | `ret void` | `OpReturn` | `VULKAN_HARDWARE_PASS` |
+| `ret` / `@%p ret` / `exit` | `ret void` | `OpReturn` | `VULKAN_HARDWARE_PASS` |
 | Irreducible unstructured CFG | Supported in LLVM | Explicitly rejected (`UnsupportedInstruction`) | `SAFE_REJECT` |
-| Warp-32 ops (`shfl`, `vote`, `match`, `redux`, `activemask`, `bar.warp`, `%laneid`, `%warpid`, `%lanemask_*`) | Explicitly rejected (`UnsupportedWarpOperation`) | Explicitly rejected (`UnsupportedWarpOperation`) | `SAFE_REJECT` (see `warp32-vs-wave64.md`) |
+| `shfl.sync.{idx,up,down,bfly}.b32` (incl. `d\|p`, clamp/segmask `c`, `.f32`) | Virtual 32-lane half-wave (`mbcnt` + `ds_bpermute`) | `GroupNonUniformShuffle` (`(hw_lane & 32) \| lane32`) | `VULKAN_HARDWARE_PASS` (see `warp32-dp4a-spec.md`) |
+| `vote.sync.{ballot,any,all,uni}` + `vote.*.sync` aliases, `activemask.b32` | `@llvm.amdgcn.ballot.i64` half-selected + masked | `OpGroupNonUniformBallot` half-selected + masked | `VULKAN_HARDWARE_PASS` |
+| `%laneid`, `%lanemask_{eq,lt,le,gt,ge}` | `mbcnt.{lo,hi} & 31` + 32-bit shifts | `SubgroupLocalInvocationId & 31` + 32-bit shifts | `VULKAN_HARDWARE_PASS` |
+| Unimplemented warp ops (`match`, `redux`, `%warpid`) | Explicitly rejected (`UnsupportedWarpOperation`) | Explicitly rejected (`UnsupportedWarpOperation`) | `SAFE_REJECT` |

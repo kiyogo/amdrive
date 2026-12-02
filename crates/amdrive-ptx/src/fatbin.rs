@@ -295,7 +295,8 @@ pub fn build_fatbin_container(
 /// Extracts PTX UTF-8 source text from an NVIDIA `0xBA55ED50` fatbinary container.
 ///
 /// Supports uncompressed PTX and LZ4-compressed PTX (`flags & 0x2000`), skips CUBIN/ELF entries
-/// in multi-entry containers, rejects CUBIN-only containers cleanly with `CubinOnlyNoPtx`,
+/// in multi-entry containers, prefers `arch == 61` (`sm_61`, else highest `arch <= 61`, else
+/// lowest `arch > 61`), rejects CUBIN-only containers cleanly with `CubinOnlyNoPtx`,
 /// and rejects ZSTD/ZLIB compression cleanly with `UnsupportedCompression`.
 pub fn extract_ptx_from_fatbin(bytes: &[u8]) -> Result<String, FatbinError> {
     let total_size = fatbin_total_size(bytes)?;
@@ -307,6 +308,17 @@ pub fn extract_ptx_from_fatbin(bytes: &[u8]) -> Result<String, FatbinError> {
     let hdr_size = usize::from(u16::from_le_bytes([bytes[6], bytes[7]]));
     let mut pos = hdr_size;
     let mut saw_unsupported_comp: Option<&'static str> = None;
+
+    struct PtxCandidate {
+        arch: u32,
+        payload_start: usize,
+        payload_end: usize,
+        padded_payload_size: usize,
+        compressed_size: usize,
+        flags: u64,
+        uncompressed_size: usize,
+    }
+    let mut candidates: Vec<PtxCandidate> = Vec::new();
 
     while pos + 64 <= total_size {
         let kind = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
@@ -332,6 +344,12 @@ pub fn extract_ptx_from_fatbin(bytes: &[u8]) -> Result<String, FatbinError> {
             bytes[pos + 18],
             bytes[pos + 19],
         ]) as usize;
+        let arch = u32::from_le_bytes([
+            bytes[pos + 28],
+            bytes[pos + 29],
+            bytes[pos + 30],
+            bytes[pos + 31],
+        ]);
         let flags = u64::from_le_bytes([
             bytes[pos + 40],
             bytes[pos + 41],
@@ -367,38 +385,61 @@ pub fn extract_ptx_from_fatbin(bytes: &[u8]) -> Result<String, FatbinError> {
                 saw_unsupported_comp = Some("zstd");
             } else if (flags & FATBIN_FLAG_ZLIB) != 0 {
                 saw_unsupported_comp = Some("zlib");
-            } else if (flags & FATBIN_FLAG_LZ4) != 0 {
-                let comp_len = if compressed_size > 0 && compressed_size <= padded_payload_size {
-                    compressed_size
-                } else {
-                    padded_payload_size
-                };
-                let decompressed = lz4_decompress_block(
-                    &bytes[payload_start..payload_start + comp_len],
-                    uncompressed_size,
-                )?;
-                let trimmed = match decompressed.iter().position(|&b| b == 0) {
-                    Some(nul) => &decompressed[..nul],
-                    None => &decompressed,
-                };
-                let text = std::str::from_utf8(trimmed).map_err(|_| {
-                    FatbinError::InvalidContainer("decompressed PTX is not valid UTF-8")
-                })?;
-                return Ok(text.to_string());
             } else {
-                let raw = &bytes[payload_start..payload_end];
-                let trimmed = match raw.iter().position(|&b| b == 0) {
-                    Some(nul) => &raw[..nul],
-                    None => raw,
-                };
-                let text = std::str::from_utf8(trimmed).map_err(|_| {
-                    FatbinError::InvalidContainer("uncompressed PTX is not valid UTF-8")
-                })?;
-                return Ok(text.to_string());
+                candidates.push(PtxCandidate {
+                    arch,
+                    payload_start,
+                    payload_end,
+                    padded_payload_size,
+                    compressed_size,
+                    flags,
+                    uncompressed_size,
+                });
             }
         }
 
         pos = payload_end;
+    }
+
+    // Prefer exact sm_61 (Pascal), then highest arch <= 61, then lowest arch > 61.
+    let best = candidates.into_iter().min_by_key(|c| {
+        if c.arch == 61 {
+            (0u8, 0u32)
+        } else if c.arch < 61 {
+            (1u8, 61 - c.arch)
+        } else {
+            (2u8, c.arch - 61)
+        }
+    });
+
+    if let Some(c) = best {
+        if (c.flags & FATBIN_FLAG_LZ4) != 0 {
+            let comp_len = if c.compressed_size > 0 && c.compressed_size <= c.padded_payload_size {
+                c.compressed_size
+            } else {
+                c.padded_payload_size
+            };
+            let decompressed = lz4_decompress_block(
+                &bytes[c.payload_start..c.payload_start + comp_len],
+                c.uncompressed_size,
+            )?;
+            let trimmed = match decompressed.iter().position(|&b| b == 0) {
+                Some(nul) => &decompressed[..nul],
+                None => &decompressed,
+            };
+            let text = std::str::from_utf8(trimmed).map_err(|_| {
+                FatbinError::InvalidContainer("decompressed PTX is not valid UTF-8")
+            })?;
+            return Ok(text.to_string());
+        }
+        let raw = &bytes[c.payload_start..c.payload_end];
+        let trimmed = match raw.iter().position(|&b| b == 0) {
+            Some(nul) => &raw[..nul],
+            None => raw,
+        };
+        let text = std::str::from_utf8(trimmed)
+            .map_err(|_| FatbinError::InvalidContainer("uncompressed PTX is not valid UTF-8"))?;
+        return Ok(text.to_string());
     }
 
     if let Some(alg) = saw_unsupported_comp {
@@ -449,6 +490,39 @@ mod tests {
         assert_eq!(
             extract_ptx_from_fatbin(&zstd_fb),
             Err(FatbinError::UnsupportedCompression("zstd"))
+        );
+    }
+
+    #[test]
+    fn prefers_sm61_ptx_over_sm50_and_sm80_in_multi_arch_fatbin() {
+        let ptx_50 =
+            ".version 7.0\n.target sm_50\n.address_size 64\n.visible .entry k50() { ret; }\n";
+        let ptx_61 =
+            ".version 7.0\n.target sm_61\n.address_size 64\n.visible .entry k61() { ret; }\n";
+        let ptx_80 =
+            ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry k80() { ret; }\n";
+        let mut entries = Vec::new();
+        for (arch, ptx) in [(50u32, ptx_50), (61u32, ptx_61), (80u32, ptx_80)] {
+            let raw = ptx.as_bytes();
+            let padded_len = (raw.len() + 7) & !7;
+            let mut phdr = [0u8; 64];
+            phdr[0..2].copy_from_slice(&FATBIN_KIND_PTX.to_le_bytes());
+            phdr[4..8].copy_from_slice(&64u32.to_le_bytes());
+            phdr[8..16].copy_from_slice(&(padded_len as u64).to_le_bytes());
+            phdr[28..32].copy_from_slice(&arch.to_le_bytes());
+            entries.extend_from_slice(&phdr);
+            entries.extend_from_slice(raw);
+            entries.resize(entries.len() + (padded_len - raw.len()), 0);
+        }
+        let mut fatbin = Vec::new();
+        fatbin.extend_from_slice(&FATBIN_MAGIC.to_le_bytes());
+        fatbin.extend_from_slice(&1u16.to_le_bytes());
+        fatbin.extend_from_slice(&16u16.to_le_bytes());
+        fatbin.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        fatbin.extend_from_slice(&entries);
+        assert_eq!(
+            extract_ptx_from_fatbin(&fatbin).expect("extract sm_61 PTX"),
+            ptx_61
         );
     }
 }

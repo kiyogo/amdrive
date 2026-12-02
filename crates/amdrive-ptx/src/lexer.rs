@@ -24,6 +24,7 @@ pub enum TokenKind {
     Minus,
     At,
     Bang,
+    Pipe,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -127,6 +128,7 @@ pub fn tokenize(src: &str) -> PtxResult<Vec<Token>> {
             b'+' => Some(TokenKind::Plus),
             b'@' => Some(TokenKind::At),
             b'!' => Some(TokenKind::Bang),
+            b'|' => Some(TokenKind::Pipe),
             _ => None,
         };
         if let Some(kind) = single {

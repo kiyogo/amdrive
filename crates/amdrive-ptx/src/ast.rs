@@ -133,6 +133,8 @@ pub enum Operand {
     Symbol(String),
     Address { base: String, offset: i64 },
     Vector(Vec<Operand>),
+    PairedDst { val: String, pred: String },
+    NegPred(Box<Operand>),
     IntLit(i64),
     FloatLit(f64),
 }

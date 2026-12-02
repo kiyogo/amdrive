@@ -41,6 +41,8 @@ const OP_TYPE_ARRAY: u16 = 28;
 const OP_TYPE_STRUCT: u16 = 30;
 const OP_TYPE_POINTER: u16 = 32;
 const OP_TYPE_FUNCTION: u16 = 33;
+const OP_CONSTANT_TRUE: u16 = 41;
+const OP_CONSTANT_FALSE: u16 = 42;
 const OP_CONSTANT: u16 = 43;
 const OP_FUNCTION: u16 = 54;
 const OP_FUNCTION_END: u16 = 56;
@@ -74,6 +76,7 @@ const OP_SDIV: u16 = 135;
 const OP_FDIV: u16 = 136;
 const OP_UMOD: u16 = 137;
 const OP_SREM: u16 = 138;
+const OP_LOGICAL_OR: u16 = 166;
 const OP_LOGICAL_NOT: u16 = 168;
 const OP_SELECT: u16 = 169;
 const OP_IEQUAL: u16 = 170;
@@ -99,6 +102,8 @@ const OP_BITWISE_OR: u16 = 197;
 const OP_BITWISE_XOR: u16 = 198;
 const OP_BITWISE_AND: u16 = 199;
 const OP_NOT: u16 = 200;
+const OP_BIT_REVERSE: u16 = 204;
+const OP_BIT_COUNT: u16 = 205;
 const OP_CONTROL_BARRIER: u16 = 224;
 const OP_MEMORY_BARRIER: u16 = 225;
 const OP_ATOMIC_EXCHANGE: u16 = 229;
@@ -113,6 +118,8 @@ const OP_LABEL: u16 = 248;
 const OP_BRANCH: u16 = 249;
 const OP_BRANCH_CONDITIONAL: u16 = 250;
 const OP_RETURN: u16 = 253;
+const OP_GROUP_NON_UNIFORM_BALLOT: u16 = 339;
+const OP_GROUP_NON_UNIFORM_SHUFFLE: u16 = 345;
 
 // GLSL.std.450 extended instruction IDs
 const GLSL_FABS: u32 = 4;
@@ -132,6 +139,7 @@ const GLSL_SMAX: u32 = 42;
 const GLSL_FMA: u32 = 50;
 const GLSL_PACK_HALF_2X16: u32 = 58;
 const GLSL_UNPACK_HALF_2X16: u32 = 62;
+const GLSL_FIND_U_MSB: u32 = 75;
 
 // Atomic scopes & semantics
 const SCOPE_DEVICE: u32 = 1;
@@ -146,6 +154,9 @@ const CAP_INT8: u32 = 39;
 const CAP_STORAGE_BUFFER_16BIT_ACCESS: u32 = 4433;
 const CAP_STORAGE_BUFFER_8BIT_ACCESS: u32 = 4448;
 const CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES: u32 = 5347;
+const CAP_GROUP_NON_UNIFORM: u32 = 61;
+const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
+const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
 
 // Addressing / Memory models / Execution model / Execution mode
 const ADDR_MODEL_PHYSICAL_STORAGE_BUFFER64: u32 = 5348;
@@ -167,14 +178,17 @@ const DEC_OFFSET: u32 = 35;
 const BUILTIN_NUM_WORKGROUPS: u32 = 24;
 const BUILTIN_WORKGROUP_ID: u32 = 26;
 const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
+const BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
 
 // Memory operands & Barrier scopes/semantics
 const MEM_OPERAND_ALIGNED: u32 = 0x2;
 const SCOPE_WORKGROUP: u32 = 2;
+const SCOPE_SUBGROUP: u32 = 3;
+const SEMANTICS_ACQ_REL_SUBGROUP: u32 = 0x8 | 0x40 | 0x80 | 0x100;
 const SEMANTICS_ACQ_REL_WORKGROUP: u32 = 0x8 | 0x100;
 const SEMANTICS_ACQ_REL_UNIFORM_WORKGROUP: u32 = 0x8 | 0x40 | 0x100;
 
-const WARP32_OPCODES: &[&str] = &["shfl", "vote", "match", "redux", "activemask", "bar.warp"];
+const WARP32_OPCODES: &[&str] = &["match", "redux"];
 
 /// Push-constant layout entry for a single CUDA kernel parameter.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -252,6 +266,9 @@ struct SpirvBuilder {
     uses_f64: bool,
     uses_16bit: bool,
     uses_8bit: bool,
+    uses_subgroup: bool,
+    uses_subgroup_ballot: bool,
+    uses_subgroup_shuffle: bool,
     glsl_ext_id: u32,
 
     // Fixed type IDs
@@ -266,6 +283,7 @@ struct SpirvBuilder {
     ty_f64: Option<u32>,
     ty_v2f32: u32,
     ty_v3u32: u32,
+    ty_v4u32: Option<u32>,
 
     // Pointer types
     ptr_in_v3u32: u32,
@@ -303,6 +321,7 @@ struct SpirvBuilder {
     var_lid: u32,
     var_wgid: u32,
     var_nwg: u32,
+    var_subgroup_lid: Option<u32>,
 
     // Shared memory (Workgroup array of u32)
     var_lds: Option<u32>,
@@ -323,6 +342,8 @@ struct SpirvBuilder {
     fn_body: Vec<u32>,
 
     // Constant caches
+    const_bool_true: Option<u32>,
+    const_bool_false: Option<u32>,
     const_u32_map: HashMap<u32, u32>,
     const_u64_map: HashMap<u64, u32>,
     const_f32_map: HashMap<u32, u32>,
@@ -399,6 +420,9 @@ impl SpirvBuilder {
             uses_f64,
             uses_16bit,
             uses_8bit,
+            uses_subgroup: false,
+            uses_subgroup_ballot: false,
+            uses_subgroup_shuffle: false,
             glsl_ext_id: 0,
             ty_void: 0,
             ty_fn: 0,
@@ -411,6 +435,7 @@ impl SpirvBuilder {
             ty_f64: None,
             ty_v2f32: 0,
             ty_v3u32: 0,
+            ty_v4u32: None,
             ptr_in_v3u32: 0,
             ptr_in_u32: 0,
             ptr_fn_bool: 0,
@@ -440,6 +465,7 @@ impl SpirvBuilder {
             var_lid: 0,
             var_wgid: 0,
             var_nwg: 0,
+            var_subgroup_lid: None,
             var_lds: None,
             ptr_wg_u32: None,
             shared_byte_offsets: BTreeMap::new(),
@@ -452,6 +478,8 @@ impl SpirvBuilder {
             constants: Vec::new(),
             fn_vars: Vec::new(),
             fn_body: Vec::new(),
+            const_bool_true: None,
+            const_bool_false: None,
             const_u32_map: HashMap::new(),
             const_u64_map: HashMap::new(),
             const_f32_map: HashMap::new(),
@@ -880,6 +908,221 @@ impl SpirvBuilder {
         }
     }
 
+    fn const_bool(&mut self, val: bool) -> u32 {
+        if val {
+            if let Some(id) = self.const_bool_true {
+                return id;
+            }
+            let id = self.alloc_id();
+            push_inst(&mut self.constants, OP_CONSTANT_TRUE, &[self.ty_bool, id]);
+            self.const_bool_true = Some(id);
+            id
+        } else {
+            if let Some(id) = self.const_bool_false {
+                return id;
+            }
+            let id = self.alloc_id();
+            push_inst(&mut self.constants, OP_CONSTANT_FALSE, &[self.ty_bool, id]);
+            self.const_bool_false = Some(id);
+            id
+        }
+    }
+
+    fn ensure_subgroup_init(&mut self) -> (u32, u32) {
+        self.uses_subgroup = true;
+        let var_sgid = match self.var_subgroup_lid {
+            Some(id) => id,
+            None => {
+                let id = self.alloc_id();
+                push_inst(
+                    &mut self.decorations,
+                    OP_DECORATE,
+                    &[id, DEC_BUILTIN, BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID],
+                );
+                push_inst(
+                    &mut self.types_and_globals,
+                    OP_VARIABLE,
+                    &[self.ptr_in_u32, id, SC_INPUT],
+                );
+                self.var_subgroup_lid = Some(id);
+                id
+            }
+        };
+        let ty_v4u32 = match self.ty_v4u32 {
+            Some(id) => id,
+            None => {
+                let id = self.alloc_id();
+                push_inst(
+                    &mut self.types_and_globals,
+                    OP_TYPE_VECTOR,
+                    &[id, self.ty_u32, 4],
+                );
+                self.ty_v4u32 = Some(id);
+                id
+            }
+        };
+        (var_sgid, ty_v4u32)
+    }
+
+    /// Loads hardware `SubgroupLocalInvocationId` (0..63 on RADV Polaris10 Wave64).
+    fn emit_hw_lane(&mut self) -> u32 {
+        let (var_sgid, _) = self.ensure_subgroup_init();
+        let hw = self.alloc_id();
+        push_inst(&mut self.fn_body, OP_LOAD, &[self.ty_u32, hw, var_sgid]);
+        hw
+    }
+
+    /// Returns `(lane32, half_base, is_upper)` partitioning Wave64 into two 32-lane sub-warps.
+    fn emit_warp32_lane_partition(&mut self) -> (u32, u32, u32) {
+        let hw = self.emit_hw_lane();
+        let c31 = self.const_u32(31);
+        let c32 = self.const_u32(32);
+        let lane32 = self.alloc_id();
+        push_inst(
+            &mut self.fn_body,
+            OP_BITWISE_AND,
+            &[self.ty_u32, lane32, hw, c31],
+        );
+        let half_base = self.alloc_id();
+        push_inst(
+            &mut self.fn_body,
+            OP_BITWISE_AND,
+            &[self.ty_u32, half_base, hw, c32],
+        );
+        let is_upper = self.alloc_id();
+        push_inst(
+            &mut self.fn_body,
+            OP_UGREATER_THAN_EQUAL,
+            &[self.ty_bool, is_upper, hw, c32],
+        );
+        (lane32, half_base, is_upper)
+    }
+
+    fn emit_warp32_ballot(&mut self, pred_id: u32) -> u32 {
+        let (_, ty_v4u32) = self.ensure_subgroup_init();
+        self.uses_subgroup_ballot = true;
+        let (_, _, is_upper) = self.emit_warp32_lane_partition();
+        let scope_sg = self.const_u32(SCOPE_SUBGROUP);
+        let vec4 = self.alloc_id();
+        push_inst(
+            &mut self.fn_body,
+            OP_GROUP_NON_UNIFORM_BALLOT,
+            &[ty_v4u32, vec4, scope_sg, pred_id],
+        );
+        let lo = self.alloc_id();
+        push_inst(
+            &mut self.fn_body,
+            OP_COMPOSITE_EXTRACT,
+            &[self.ty_u32, lo, vec4, 0],
+        );
+        let hi = self.alloc_id();
+        push_inst(
+            &mut self.fn_body,
+            OP_COMPOSITE_EXTRACT,
+            &[self.ty_u32, hi, vec4, 1],
+        );
+        let res = self.alloc_id();
+        push_inst(
+            &mut self.fn_body,
+            OP_SELECT,
+            &[self.ty_u32, res, is_upper, hi, lo],
+        );
+        res
+    }
+
+    fn emit_clz32(&mut self, val32: u32) -> u32 {
+        let msb = self.alloc_id();
+        push_inst(
+            &mut self.fn_body,
+            OP_EXT_INST,
+            &[self.ty_u32, msb, self.glsl_ext_id, GLSL_FIND_U_MSB, val32],
+        );
+        let c31 = self.const_u32(31);
+        let c32 = self.const_u32(32);
+        let c0 = self.const_u32(0);
+        let diff = self.alloc_id();
+        push_inst(&mut self.fn_body, OP_ISUB, &[self.ty_u32, diff, c31, msb]);
+        let is_zero = self.alloc_id();
+        push_inst(
+            &mut self.fn_body,
+            OP_IEQUAL,
+            &[self.ty_bool, is_zero, val32, c0],
+        );
+        let res = self.alloc_id();
+        push_inst(
+            &mut self.fn_body,
+            OP_SELECT,
+            &[self.ty_u32, res, is_zero, c32, diff],
+        );
+        res
+    }
+
+    fn split_u64_to_u32(&mut self, val64: u32) -> (u32, u32) {
+        let lo = self.alloc_id();
+        push_inst(&mut self.fn_body, OP_UCONVERT, &[self.ty_u32, lo, val64]);
+        let c32_64 = self.const_u64(32);
+        let hi64 = self.alloc_id();
+        push_inst(
+            &mut self.fn_body,
+            OP_SHIFT_RIGHT_LOGICAL,
+            &[self.ty_u64, hi64, val64, c32_64],
+        );
+        let hi = self.alloc_id();
+        push_inst(&mut self.fn_body, OP_UCONVERT, &[self.ty_u32, hi, hi64]);
+        (lo, hi)
+    }
+
+    fn extract_byte_i32(&mut self, val_id: u32, byte_idx: u32, signed: bool) -> u32 {
+        if signed {
+            let lshift = 24 - byte_idx * 8;
+            let pre = if lshift > 0 {
+                let c_shl = self.const_u32(lshift);
+                let s = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_SHIFT_LEFT_LOGICAL,
+                    &[self.ty_u32, s, val_id, c_shl],
+                );
+                s
+            } else {
+                val_id
+            };
+            let c24 = self.const_u32(24);
+            let res = self.alloc_id();
+            push_inst(
+                &mut self.fn_body,
+                OP_SHIFT_RIGHT_ARITHMETIC,
+                &[self.ty_u32, res, pre, c24],
+            );
+            res
+        } else {
+            let shifted = if byte_idx > 0 {
+                let c_shr = self.const_u32(byte_idx * 8);
+                let s = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_SHIFT_RIGHT_LOGICAL,
+                    &[self.ty_u32, s, val_id, c_shr],
+                );
+                s
+            } else {
+                val_id
+            };
+            if byte_idx < 3 {
+                let mask = self.const_u32(0xFF);
+                let res = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_BITWISE_AND,
+                    &[self.ty_u32, res, shifted, mask],
+                );
+                res
+            } else {
+                shifted
+            }
+        }
+    }
+
     fn const_u32(&mut self, val: u32) -> u32 {
         if let Some(&id) = self.const_u32_map.get(&val) {
             return id;
@@ -999,7 +1242,79 @@ impl SpirvBuilder {
             "%ntid.x" => return Ok(self.const_u32(self.block_dim[0])),
             "%ntid.y" => return Ok(self.const_u32(self.block_dim[1])),
             "%ntid.z" => return Ok(self.const_u32(self.block_dim[2])),
-            "%laneid" | "%warpid" | "%lanemask_eq" | "%lanemask_lt" => {
+            "%laneid" => return Ok(self.emit_warp32_lane_partition().0),
+            "%lanemask_eq" => {
+                let (lane32, _, _) = self.emit_warp32_lane_partition();
+                let one = self.const_u32(1);
+                let eq = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_SHIFT_LEFT_LOGICAL,
+                    &[self.ty_u32, eq, one, lane32],
+                );
+                return Ok(eq);
+            }
+            "%lanemask_lt" => {
+                let (lane32, _, _) = self.emit_warp32_lane_partition();
+                let one = self.const_u32(1);
+                let eq = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_SHIFT_LEFT_LOGICAL,
+                    &[self.ty_u32, eq, one, lane32],
+                );
+                let lt = self.alloc_id();
+                push_inst(&mut self.fn_body, OP_ISUB, &[self.ty_u32, lt, eq, one]);
+                return Ok(lt);
+            }
+            "%lanemask_le" => {
+                let (lane32, _, _) = self.emit_warp32_lane_partition();
+                let one = self.const_u32(1);
+                let eq = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_SHIFT_LEFT_LOGICAL,
+                    &[self.ty_u32, eq, one, lane32],
+                );
+                let lt = self.alloc_id();
+                push_inst(&mut self.fn_body, OP_ISUB, &[self.ty_u32, lt, eq, one]);
+                let le = self.alloc_id();
+                push_inst(&mut self.fn_body, OP_BITWISE_OR, &[self.ty_u32, le, eq, lt]);
+                return Ok(le);
+            }
+            "%lanemask_gt" => {
+                let (lane32, _, _) = self.emit_warp32_lane_partition();
+                let one = self.const_u32(1);
+                let eq = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_SHIFT_LEFT_LOGICAL,
+                    &[self.ty_u32, eq, one, lane32],
+                );
+                let lt = self.alloc_id();
+                push_inst(&mut self.fn_body, OP_ISUB, &[self.ty_u32, lt, eq, one]);
+                let le = self.alloc_id();
+                push_inst(&mut self.fn_body, OP_BITWISE_OR, &[self.ty_u32, le, eq, lt]);
+                let gt = self.alloc_id();
+                push_inst(&mut self.fn_body, OP_NOT, &[self.ty_u32, gt, le]);
+                return Ok(gt);
+            }
+            "%lanemask_ge" => {
+                let (lane32, _, _) = self.emit_warp32_lane_partition();
+                let one = self.const_u32(1);
+                let eq = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_SHIFT_LEFT_LOGICAL,
+                    &[self.ty_u32, eq, one, lane32],
+                );
+                let lt = self.alloc_id();
+                push_inst(&mut self.fn_body, OP_ISUB, &[self.ty_u32, lt, eq, one]);
+                let ge = self.alloc_id();
+                push_inst(&mut self.fn_body, OP_NOT, &[self.ty_u32, ge, lt]);
+                return Ok(ge);
+            }
+            "%warpid" => {
                 return Err(PtxError::UnsupportedWarpOperation {
                     line,
                     opcode: sr.to_string(),
@@ -1066,10 +1381,21 @@ impl SpirvBuilder {
                 ValClass::U64 => Ok(self.const_u64(*v as u64)),
                 ValClass::F32 => Ok(self.const_f32(*v as f32)),
                 ValClass::F64 => Ok(self.const_f64(*v as f64)),
-                ValClass::Bool => Err(PtxError::SemanticError {
-                    msg: format!("cannot load integer literal into predicate at line {line}"),
-                }),
+                ValClass::Bool => Ok(self.const_bool(*v != 0)),
             },
+            Operand::NegPred(inner) => {
+                if expected != ValClass::Bool {
+                    return Err(PtxError::SemanticError {
+                        msg: format!(
+                            "negated predicate operand requires Bool context, got {expected:?} at line {line}"
+                        ),
+                    });
+                }
+                let raw = self.load_operand(inner, ValClass::Bool, line)?;
+                let res = self.alloc_id();
+                push_inst(&mut self.fn_body, OP_LOGICAL_NOT, &[self.ty_bool, res, raw]);
+                Ok(res)
+            }
             Operand::FloatLit(v) => match expected {
                 ValClass::F32 => Ok(self.const_f32(*v as f32)),
                 ValClass::F64 => Ok(self.const_f64(*v)),
@@ -2658,7 +2984,24 @@ impl SpirvBuilder {
                 self.store_reg(&dst, pred, ValClass::Bool, inst.line)?;
             }
             "bar" => {
-                if inst.modifiers.iter().any(|m| m == ".sync") {
+                if inst.modifiers.iter().any(|m| m == ".warp")
+                    && inst.modifiers.iter().any(|m| m == ".sync")
+                {
+                    let mask_op = inst
+                        .operands
+                        .first()
+                        .ok_or_else(|| PtxError::SemanticError {
+                            msg: format!(
+                                "bar.warp.sync missing membermask operand at line {}",
+                                inst.line
+                            ),
+                        })?;
+                    let _ = self.load_operand(mask_op, ValClass::U32, inst.line)?;
+                    self.ensure_subgroup_init();
+                    let scope = self.const_u32(SCOPE_SUBGROUP);
+                    let sem = self.const_u32(SEMANTICS_ACQ_REL_SUBGROUP);
+                    push_inst(&mut self.fn_body, OP_CONTROL_BARRIER, &[scope, scope, sem]);
+                } else if inst.modifiers.iter().any(|m| m == ".sync") {
                     let scope = self.const_u32(SCOPE_WORKGROUP);
                     let sem = self.const_u32(SEMANTICS_ACQ_REL_WORKGROUP);
                     push_inst(&mut self.fn_body, OP_CONTROL_BARRIER, &[scope, scope, sem]);
@@ -2669,6 +3012,368 @@ impl SpirvBuilder {
                     });
                 }
             }
+            "activemask" => {
+                let dst = Self::expect_dst_reg(inst)?.to_string();
+                let ctrue = self.const_bool(true);
+                let active = self.emit_warp32_ballot(ctrue);
+                self.store_reg(&dst, active, ValClass::U32, inst.line)?;
+            }
+            "vote" => {
+                if !inst.modifiers.iter().any(|m| m == ".sync") {
+                    return Err(PtxError::UnsupportedWarpOperation {
+                        line: inst.line,
+                        opcode: format!("vote{}", inst.modifiers.concat()),
+                    });
+                }
+                let dst = Self::expect_dst_reg(inst)?.to_string();
+                let pred_op = inst
+                    .operands
+                    .get(1)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("vote.sync missing predicate operand at line {}", inst.line),
+                    })?;
+                let mask_op = inst
+                    .operands
+                    .get(2)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("vote.sync missing membermask operand at line {}", inst.line),
+                    })?;
+                let vp = self.load_operand(pred_op, ValClass::Bool, inst.line)?;
+                let vmask = self.load_operand(mask_op, ValClass::U32, inst.line)?;
+                let ballot_p = self.emit_warp32_ballot(vp);
+                let masked = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_BITWISE_AND,
+                    &[self.ty_u32, masked, ballot_p, vmask],
+                );
+                let c0 = self.const_u32(0);
+
+                if inst.modifiers.iter().any(|m| m == ".ballot") {
+                    self.store_reg(&dst, masked, ValClass::U32, inst.line)?;
+                } else if inst.modifiers.iter().any(|m| m == ".any") {
+                    let res = self.alloc_id();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_INOT_EQUAL,
+                        &[self.ty_bool, res, masked, c0],
+                    );
+                    self.store_reg(&dst, res, ValClass::Bool, inst.line)?;
+                } else if inst.modifiers.iter().any(|m| m == ".all") {
+                    let ctrue = self.const_bool(true);
+                    let active = self.emit_warp32_ballot(ctrue);
+                    let part = self.alloc_id();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_BITWISE_AND,
+                        &[self.ty_u32, part, active, vmask],
+                    );
+                    let res = self.alloc_id();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_IEQUAL,
+                        &[self.ty_bool, res, masked, part],
+                    );
+                    self.store_reg(&dst, res, ValClass::Bool, inst.line)?;
+                } else if inst.modifiers.iter().any(|m| m == ".uni") {
+                    let ctrue = self.const_bool(true);
+                    let active = self.emit_warp32_ballot(ctrue);
+                    let part = self.alloc_id();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_BITWISE_AND,
+                        &[self.ty_u32, part, active, vmask],
+                    );
+                    let is_zero = self.alloc_id();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_IEQUAL,
+                        &[self.ty_bool, is_zero, masked, c0],
+                    );
+                    let is_all = self.alloc_id();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_IEQUAL,
+                        &[self.ty_bool, is_all, masked, part],
+                    );
+                    let res = self.alloc_id();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_LOGICAL_OR,
+                        &[self.ty_bool, res, is_zero, is_all],
+                    );
+                    self.store_reg(&dst, res, ValClass::Bool, inst.line)?;
+                } else {
+                    return Err(PtxError::UnsupportedWarpOperation {
+                        line: inst.line,
+                        opcode: format!("vote{}", inst.modifiers.concat()),
+                    });
+                }
+            }
+            "shfl" => {
+                if !inst.modifiers.iter().any(|m| m == ".sync") {
+                    return Err(PtxError::UnsupportedWarpOperation {
+                        line: inst.line,
+                        opcode: format!("shfl{}", inst.modifiers.concat()),
+                    });
+                }
+                let mode = if inst.modifiers.iter().any(|m| m == ".idx") {
+                    "idx"
+                } else if inst.modifiers.iter().any(|m| m == ".up") {
+                    "up"
+                } else if inst.modifiers.iter().any(|m| m == ".down") {
+                    "down"
+                } else if inst.modifiers.iter().any(|m| m == ".bfly") {
+                    "bfly"
+                } else {
+                    return Err(PtxError::UnsupportedWarpOperation {
+                        line: inst.line,
+                        opcode: format!("shfl{}", inst.modifiers.concat()),
+                    });
+                };
+                let (dst_val, dst_pred) = match inst.operands.first() {
+                    Some(Operand::Reg(r)) => (Some(r.clone()), None),
+                    Some(Operand::PairedDst { val, pred }) => (
+                        if val == "_" { None } else { Some(val.clone()) },
+                        if pred == "_" {
+                            None
+                        } else {
+                            Some(pred.clone())
+                        },
+                    ),
+                    Some(Operand::Symbol(s)) if s == "_" => (None, None),
+                    _ => {
+                        return Err(PtxError::SemanticError {
+                            msg: format!(
+                                "shfl.sync requires destination register d[|p] at line {}",
+                                inst.line
+                            ),
+                        });
+                    }
+                };
+                let op_a = inst
+                    .operands
+                    .get(1)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("shfl.sync missing source operand a at line {}", inst.line),
+                    })?;
+                let op_b = inst
+                    .operands
+                    .get(2)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!(
+                            "shfl.sync missing offset/idx operand b at line {}",
+                            inst.line
+                        ),
+                    })?;
+                let op_c = inst
+                    .operands
+                    .get(3)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!(
+                            "shfl.sync missing clamp/segmask operand c at line {}",
+                            inst.line
+                        ),
+                    })?;
+                let op_mask = inst
+                    .operands
+                    .get(4)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("shfl.sync missing membermask operand at line {}", inst.line),
+                    })?;
+
+                let va = self.load_operand(op_a, ValClass::U32, inst.line)?;
+                let vb = self.load_operand(op_b, ValClass::U32, inst.line)?;
+                let vc = self.load_operand(op_c, ValClass::U32, inst.line)?;
+                let _vmask = self.load_operand(op_mask, ValClass::U32, inst.line)?;
+
+                self.ensure_subgroup_init();
+                self.uses_subgroup_shuffle = true;
+                let (lane32, half_base, _) = self.emit_warp32_lane_partition();
+                let c8 = self.const_u32(8);
+                let c31 = self.const_u32(31);
+
+                let bval = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_BITWISE_AND,
+                    &[self.ty_u32, bval, vb, c31],
+                );
+                let cval = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_BITWISE_AND,
+                    &[self.ty_u32, cval, vc, c31],
+                );
+                let c_shr = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_SHIFT_RIGHT_LOGICAL,
+                    &[self.ty_u32, c_shr, vc, c8],
+                );
+                let segmask = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_BITWISE_AND,
+                    &[self.ty_u32, segmask, c_shr, c31],
+                );
+                let inv_seg = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_BITWISE_XOR,
+                    &[self.ty_u32, inv_seg, segmask, c31],
+                );
+                let min_lane = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_BITWISE_AND,
+                    &[self.ty_u32, min_lane, lane32, segmask],
+                );
+                let c_masked = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_BITWISE_AND,
+                    &[self.ty_u32, c_masked, cval, inv_seg],
+                );
+                let max_lane = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_BITWISE_OR,
+                    &[self.ty_u32, max_lane, min_lane, c_masked],
+                );
+
+                let j = self.alloc_id();
+                let pval = self.alloc_id();
+                match mode {
+                    "up" => {
+                        push_inst(&mut self.fn_body, OP_ISUB, &[self.ty_u32, j, lane32, bval]);
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_SGREATER_THAN_EQUAL,
+                            &[self.ty_bool, pval, j, max_lane],
+                        );
+                    }
+                    "down" => {
+                        push_inst(&mut self.fn_body, OP_IADD, &[self.ty_u32, j, lane32, bval]);
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_ULESS_THAN_EQUAL,
+                            &[self.ty_bool, pval, j, max_lane],
+                        );
+                    }
+                    "bfly" => {
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_BITWISE_XOR,
+                            &[self.ty_u32, j, lane32, bval],
+                        );
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_ULESS_THAN_EQUAL,
+                            &[self.ty_bool, pval, j, max_lane],
+                        );
+                    }
+                    _ => {
+                        let b_masked = self.alloc_id();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_BITWISE_AND,
+                            &[self.ty_u32, b_masked, bval, inv_seg],
+                        );
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_BITWISE_OR,
+                            &[self.ty_u32, j, min_lane, b_masked],
+                        );
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_ULESS_THAN_EQUAL,
+                            &[self.ty_bool, pval, j, max_lane],
+                        );
+                    }
+                }
+
+                let src_lane32 = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_SELECT,
+                    &[self.ty_u32, src_lane32, pval, j, lane32],
+                );
+                let src_hw = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_BITWISE_OR,
+                    &[self.ty_u32, src_hw, half_base, src_lane32],
+                );
+                let scope_sg = self.const_u32(SCOPE_SUBGROUP);
+                let res = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_GROUP_NON_UNIFORM_SHUFFLE,
+                    &[self.ty_u32, res, scope_sg, va, src_hw],
+                );
+
+                if let Some(d) = dst_val {
+                    self.store_reg(&d, res, ValClass::U32, inst.line)?;
+                }
+                if let Some(p) = dst_pred {
+                    self.store_reg(&p, pval, ValClass::Bool, inst.line)?;
+                }
+            }
+            "dp4a" => {
+                let tys: Vec<PtxType> = inst
+                    .modifiers
+                    .iter()
+                    .filter_map(|m| PtxType::from_directive(m))
+                    .collect();
+                if tys.len() != 2
+                    || !matches!(tys[0], PtxType::S32 | PtxType::U32)
+                    || !matches!(tys[1], PtxType::S32 | PtxType::U32)
+                {
+                    return Err(PtxError::UnsupportedInstruction {
+                        line: inst.line,
+                        opcode: format!("dp4a{}", inst.modifiers.concat()),
+                    });
+                }
+                let a_signed = tys[0].is_signed_int();
+                let b_signed = tys[1].is_signed_int();
+                let dst = Self::expect_dst_reg(inst)?.to_string();
+                let op_a = inst
+                    .operands
+                    .get(1)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("dp4a missing operand a at line {}", inst.line),
+                    })?;
+                let op_b = inst
+                    .operands
+                    .get(2)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("dp4a missing operand b at line {}", inst.line),
+                    })?;
+                let op_c = inst
+                    .operands
+                    .get(3)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("dp4a missing accumulator c at line {}", inst.line),
+                    })?;
+                let va = self.load_operand(op_a, ValClass::U32, inst.line)?;
+                let vb = self.load_operand(op_b, ValClass::U32, inst.line)?;
+                let mut acc = self.load_operand(op_c, ValClass::U32, inst.line)?;
+                for byte_idx in 0..4u32 {
+                    let ea = self.extract_byte_i32(va, byte_idx, a_signed);
+                    let eb = self.extract_byte_i32(vb, byte_idx, b_signed);
+                    let prod = self.alloc_id();
+                    push_inst(&mut self.fn_body, OP_IMUL, &[self.ty_u32, prod, ea, eb]);
+                    let next_acc = self.alloc_id();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_IADD,
+                        &[self.ty_u32, next_acc, acc, prod],
+                    );
+                    acc = next_acc;
+                }
+                self.store_reg(&dst, acc, ValClass::U32, inst.line)?;
+            }
             "membar" => {
                 let scope = if inst.modifiers.iter().any(|m| m == ".cta") {
                     self.const_u32(SCOPE_WORKGROUP)
@@ -2678,9 +3383,710 @@ impl SpirvBuilder {
                 let sem = self.const_u32(SEMANTICS_ACQ_REL_UNIFORM_WORKGROUP);
                 push_inst(&mut self.fn_body, OP_MEMORY_BARRIER, &[scope, sem]);
             }
-            "ret" => {
+            "ret" | "exit" => {
                 push_inst(&mut self.fn_body, OP_RETURN, &[]);
                 self.terminated = true;
+            }
+            "popc" => {
+                let ty = Self::inst_type(inst)?;
+                if !matches!(
+                    ty,
+                    PtxType::B32
+                        | PtxType::U32
+                        | PtxType::S32
+                        | PtxType::B64
+                        | PtxType::U64
+                        | PtxType::S64
+                ) {
+                    return Err(PtxError::UnsupportedInstruction {
+                        line: inst.line,
+                        opcode: format!("popc{}", inst.modifiers.concat()),
+                    });
+                }
+                let vc = ValClass::from_ptx(ty)?;
+                let dst = Self::expect_dst_reg(inst)?.to_string();
+                let op_a = inst
+                    .operands
+                    .get(1)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("popc missing operand at line {}", inst.line),
+                    })?;
+                let va = self.load_operand(op_a, vc, inst.line)?;
+                let res = if vc == ValClass::U64 {
+                    let (lo, hi) = self.split_u64_to_u32(va);
+                    let clo = self.alloc_id();
+                    let chi = self.alloc_id();
+                    let sum = self.alloc_id();
+                    push_inst(&mut self.fn_body, OP_BIT_COUNT, &[self.ty_u32, clo, lo]);
+                    push_inst(&mut self.fn_body, OP_BIT_COUNT, &[self.ty_u32, chi, hi]);
+                    push_inst(&mut self.fn_body, OP_IADD, &[self.ty_u32, sum, clo, chi]);
+                    sum
+                } else {
+                    let c = self.alloc_id();
+                    push_inst(&mut self.fn_body, OP_BIT_COUNT, &[self.ty_u32, c, va]);
+                    c
+                };
+                self.store_reg(&dst, res, ValClass::U32, inst.line)?;
+            }
+            "clz" => {
+                let ty = Self::inst_type(inst)?;
+                if !matches!(
+                    ty,
+                    PtxType::B32
+                        | PtxType::U32
+                        | PtxType::S32
+                        | PtxType::B64
+                        | PtxType::U64
+                        | PtxType::S64
+                ) {
+                    return Err(PtxError::UnsupportedInstruction {
+                        line: inst.line,
+                        opcode: format!("clz{}", inst.modifiers.concat()),
+                    });
+                }
+                let vc = ValClass::from_ptx(ty)?;
+                let dst = Self::expect_dst_reg(inst)?.to_string();
+                let op_a = inst
+                    .operands
+                    .get(1)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("clz missing operand at line {}", inst.line),
+                    })?;
+                let va = self.load_operand(op_a, vc, inst.line)?;
+                let res = if vc == ValClass::U64 {
+                    let (lo, hi) = self.split_u64_to_u32(va);
+                    let clz_hi = self.emit_clz32(hi);
+                    let clz_lo = self.emit_clz32(lo);
+                    let c0 = self.const_u32(0);
+                    let c32 = self.const_u32(32);
+                    let hi_zero = self.alloc_id();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_IEQUAL,
+                        &[self.ty_bool, hi_zero, hi, c0],
+                    );
+                    let lo_plus_32 = self.alloc_id();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_IADD,
+                        &[self.ty_u32, lo_plus_32, clz_lo, c32],
+                    );
+                    let sel = self.alloc_id();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_SELECT,
+                        &[self.ty_u32, sel, hi_zero, lo_plus_32, clz_hi],
+                    );
+                    sel
+                } else {
+                    self.emit_clz32(va)
+                };
+                self.store_reg(&dst, res, ValClass::U32, inst.line)?;
+            }
+            "brev" => {
+                let ty = Self::inst_type(inst)?;
+                if !matches!(
+                    ty,
+                    PtxType::B32
+                        | PtxType::U32
+                        | PtxType::S32
+                        | PtxType::B64
+                        | PtxType::U64
+                        | PtxType::S64
+                ) {
+                    return Err(PtxError::UnsupportedInstruction {
+                        line: inst.line,
+                        opcode: format!("brev{}", inst.modifiers.concat()),
+                    });
+                }
+                let vc = ValClass::from_ptx(ty)?;
+                let dst = Self::expect_dst_reg(inst)?.to_string();
+                let op_a = inst
+                    .operands
+                    .get(1)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("brev missing operand at line {}", inst.line),
+                    })?;
+                let va = self.load_operand(op_a, vc, inst.line)?;
+                let res = if vc == ValClass::U64 {
+                    let (lo, hi) = self.split_u64_to_u32(va);
+                    let rlo = self.alloc_id();
+                    let rhi = self.alloc_id();
+                    push_inst(&mut self.fn_body, OP_BIT_REVERSE, &[self.ty_u32, rlo, lo]);
+                    push_inst(&mut self.fn_body, OP_BIT_REVERSE, &[self.ty_u32, rhi, hi]);
+                    let rlo64 = self.alloc_id();
+                    let rhi64 = self.alloc_id();
+                    push_inst(&mut self.fn_body, OP_UCONVERT, &[self.ty_u64, rlo64, rlo]);
+                    push_inst(&mut self.fn_body, OP_UCONVERT, &[self.ty_u64, rhi64, rhi]);
+                    let c32_64 = self.const_u64(32);
+                    let upper64 = self.alloc_id();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_SHIFT_LEFT_LOGICAL,
+                        &[self.ty_u64, upper64, rlo64, c32_64],
+                    );
+                    let combined = self.alloc_id();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_BITWISE_OR,
+                        &[self.ty_u64, combined, upper64, rhi64],
+                    );
+                    combined
+                } else {
+                    let r = self.alloc_id();
+                    push_inst(&mut self.fn_body, OP_BIT_REVERSE, &[self.ty_u32, r, va]);
+                    r
+                };
+                self.store_reg(&dst, res, vc, inst.line)?;
+            }
+            "bfe" => {
+                let ty = Self::inst_type(inst)?;
+                if !matches!(
+                    ty,
+                    PtxType::U32 | PtxType::S32 | PtxType::U64 | PtxType::S64
+                ) {
+                    return Err(PtxError::UnsupportedInstruction {
+                        line: inst.line,
+                        opcode: format!("bfe{}", inst.modifiers.concat()),
+                    });
+                }
+                let vc = ValClass::from_ptx(ty)?;
+                let dst = Self::expect_dst_reg(inst)?.to_string();
+                let op_a = inst
+                    .operands
+                    .get(1)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("bfe missing src operand at line {}", inst.line),
+                    })?;
+                let op_b = inst
+                    .operands
+                    .get(2)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("bfe missing pos operand at line {}", inst.line),
+                    })?;
+                let op_c = inst
+                    .operands
+                    .get(3)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("bfe missing len operand at line {}", inst.line),
+                    })?;
+                let va = self.load_operand(op_a, vc, inst.line)?;
+                let vb = self.load_operand(op_b, ValClass::U32, inst.line)?;
+                let vc_len = self.load_operand(op_c, ValClass::U32, inst.line)?;
+                let w = ty.bit_width();
+                let msb = w - 1;
+                let spv_ty = self.spirv_type(vc);
+                let shr_op = if ty.is_signed_int() {
+                    OP_SHIFT_RIGHT_ARITHMETIC
+                } else {
+                    OP_SHIFT_RIGHT_LOGICAL
+                };
+
+                let c0 = self.const_u32(0);
+                let c255 = self.const_u32(255);
+                let cw = self.const_u32(w);
+                let cmsb = self.const_u32(msb);
+                let pos32 = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_BITWISE_AND,
+                    &[self.ty_u32, pos32, vb, c255],
+                );
+                let len32 = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_BITWISE_AND,
+                    &[self.ty_u32, len32, vc_len, c255],
+                );
+                let c_zero = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_IEQUAL,
+                    &[self.ty_bool, c_zero, len32, c0],
+                );
+                let c_oob = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_UGREATER_THAN_EQUAL,
+                    &[self.ty_bool, c_oob, pos32, cw],
+                );
+                let sum32 = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_IADD,
+                    &[self.ty_u32, sum32, pos32, len32],
+                );
+                let c_tail = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_UGREATER_THAN_EQUAL,
+                    &[self.ty_bool, c_tail, sum32, cw],
+                );
+                let c_no_mid = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_LOGICAL_OR,
+                    &[self.ty_bool, c_no_mid, c_zero, c_tail],
+                );
+                let safe_pos32 = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_SELECT,
+                    &[self.ty_u32, safe_pos32, c_oob, cmsb, pos32],
+                );
+                let raw_left32 = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_ISUB,
+                    &[self.ty_u32, raw_left32, cw, sum32],
+                );
+                let safe_left32 = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_SELECT,
+                    &[self.ty_u32, safe_left32, c_no_mid, c0, raw_left32],
+                );
+                let len_ge_w = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_UGREATER_THAN_EQUAL,
+                    &[self.ty_bool, len_ge_w, len32, cw],
+                );
+                let c_no_rshift = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_LOGICAL_OR,
+                    &[self.ty_bool, c_no_rshift, c_zero, len_ge_w],
+                );
+                let raw_rshift32 = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_ISUB,
+                    &[self.ty_u32, raw_rshift32, cw, len32],
+                );
+                let safe_rshift32 = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_SELECT,
+                    &[self.ty_u32, safe_rshift32, c_no_rshift, c0, raw_rshift32],
+                );
+
+                let (sp, sl, sr, zero_val, msb_val) = if vc == ValClass::U64 {
+                    let sp64 = self.alloc_id();
+                    let sl64 = self.alloc_id();
+                    let sr64 = self.alloc_id();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_UCONVERT,
+                        &[self.ty_u64, sp64, safe_pos32],
+                    );
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_UCONVERT,
+                        &[self.ty_u64, sl64, safe_left32],
+                    );
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_UCONVERT,
+                        &[self.ty_u64, sr64, safe_rshift32],
+                    );
+                    (
+                        sp64,
+                        sl64,
+                        sr64,
+                        self.const_u64(0),
+                        self.const_u64(u64::from(msb)),
+                    )
+                } else {
+                    (safe_pos32, safe_left32, safe_rshift32, c0, cmsb)
+                };
+
+                let arm_oob = if ty.is_signed_int() {
+                    let t = self.alloc_id();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_SHIFT_RIGHT_ARITHMETIC,
+                        &[spv_ty, t, va, msb_val],
+                    );
+                    t
+                } else {
+                    zero_val
+                };
+                let arm_tail = self.alloc_id();
+                push_inst(&mut self.fn_body, shr_op, &[spv_ty, arm_tail, va, sp]);
+                let mid_shl = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_SHIFT_LEFT_LOGICAL,
+                    &[spv_ty, mid_shl, va, sl],
+                );
+                let arm_mid = self.alloc_id();
+                push_inst(&mut self.fn_body, shr_op, &[spv_ty, arm_mid, mid_shl, sr]);
+                let s1 = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_SELECT,
+                    &[spv_ty, s1, c_tail, arm_tail, arm_mid],
+                );
+                let s2 = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_SELECT,
+                    &[spv_ty, s2, c_oob, arm_oob, s1],
+                );
+                let res = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_SELECT,
+                    &[spv_ty, res, c_zero, zero_val, s2],
+                );
+                self.store_reg(&dst, res, vc, inst.line)?;
+            }
+            "bfi" => {
+                let ty = Self::inst_type(inst)?;
+                if !matches!(
+                    ty,
+                    PtxType::B32
+                        | PtxType::U32
+                        | PtxType::S32
+                        | PtxType::B64
+                        | PtxType::U64
+                        | PtxType::S64
+                ) {
+                    return Err(PtxError::UnsupportedInstruction {
+                        line: inst.line,
+                        opcode: format!("bfi{}", inst.modifiers.concat()),
+                    });
+                }
+                let vc = ValClass::from_ptx(ty)?;
+                let dst = Self::expect_dst_reg(inst)?.to_string();
+                let op_a = inst
+                    .operands
+                    .get(1)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("bfi missing insert operand a at line {}", inst.line),
+                    })?;
+                let op_b = inst
+                    .operands
+                    .get(2)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("bfi missing base operand b at line {}", inst.line),
+                    })?;
+                let op_c = inst
+                    .operands
+                    .get(3)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("bfi missing pos operand c at line {}", inst.line),
+                    })?;
+                let op_d = inst
+                    .operands
+                    .get(4)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("bfi missing len operand d at line {}", inst.line),
+                    })?;
+                let va = self.load_operand(op_a, vc, inst.line)?;
+                let vb = self.load_operand(op_b, vc, inst.line)?;
+                let vc_pos = self.load_operand(op_c, ValClass::U32, inst.line)?;
+                let vd_len = self.load_operand(op_d, ValClass::U32, inst.line)?;
+                let w = ty.bit_width();
+                let spv_ty = self.spirv_type(vc);
+
+                let c0 = self.const_u32(0);
+                let c1 = self.const_u32(1);
+                let c255 = self.const_u32(255);
+                let cw = self.const_u32(w);
+                let pos32 = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_BITWISE_AND,
+                    &[self.ty_u32, pos32, vc_pos, c255],
+                );
+                let len32 = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_BITWISE_AND,
+                    &[self.ty_u32, len32, vd_len, c255],
+                );
+                let is_oob = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_UGREATER_THAN_EQUAL,
+                    &[self.ty_bool, is_oob, pos32, cw],
+                );
+                let is_len0 = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_IEQUAL,
+                    &[self.ty_bool, is_len0, len32, c0],
+                );
+                let is_noop = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_LOGICAL_OR,
+                    &[self.ty_bool, is_noop, is_oob, is_len0],
+                );
+                let safe_pos32 = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_SELECT,
+                    &[self.ty_u32, safe_pos32, is_oob, c0, pos32],
+                );
+                let rem32 = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_ISUB,
+                    &[self.ty_u32, rem32, cw, safe_pos32],
+                );
+                let len_ge1 = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_SELECT,
+                    &[self.ty_u32, len_ge1, is_len0, c1, len32],
+                );
+                let cmp_cl = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_ULESS_THAN,
+                    &[self.ty_bool, cmp_cl, len_ge1, rem32],
+                );
+                let clamped32 = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_SELECT,
+                    &[self.ty_u32, clamped32, cmp_cl, len_ge1, rem32],
+                );
+                let w_minus_cl32 = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_ISUB,
+                    &[self.ty_u32, w_minus_cl32, cw, clamped32],
+                );
+
+                let (sp, wmc, all_ones) = if vc == ValClass::U64 {
+                    let sp64 = self.alloc_id();
+                    let wmc64 = self.alloc_id();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_UCONVERT,
+                        &[self.ty_u64, sp64, safe_pos32],
+                    );
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_UCONVERT,
+                        &[self.ty_u64, wmc64, w_minus_cl32],
+                    );
+                    (sp64, wmc64, self.const_u64(u64::MAX))
+                } else {
+                    (safe_pos32, w_minus_cl32, self.const_u32(u32::MAX))
+                };
+
+                let mask_low = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_SHIFT_RIGHT_LOGICAL,
+                    &[spv_ty, mask_low, all_ones, wmc],
+                );
+                let field_mask = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_SHIFT_LEFT_LOGICAL,
+                    &[spv_ty, field_mask, mask_low, sp],
+                );
+                let a_masked = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_BITWISE_AND,
+                    &[spv_ty, a_masked, va, mask_low],
+                );
+                let inserted = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_SHIFT_LEFT_LOGICAL,
+                    &[spv_ty, inserted, a_masked, sp],
+                );
+                let inv_mask = self.alloc_id();
+                push_inst(&mut self.fn_body, OP_NOT, &[spv_ty, inv_mask, field_mask]);
+                let b_cleared = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_BITWISE_AND,
+                    &[spv_ty, b_cleared, vb, inv_mask],
+                );
+                let modified = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_BITWISE_OR,
+                    &[spv_ty, modified, b_cleared, inserted],
+                );
+                let res = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_SELECT,
+                    &[spv_ty, res, is_noop, vb, modified],
+                );
+                self.store_reg(&dst, res, vc, inst.line)?;
+            }
+            "prmt" => {
+                if inst
+                    .modifiers
+                    .iter()
+                    .any(|m| !matches!(m.as_str(), ".b32" | ".u32" | ".s32"))
+                {
+                    return Err(PtxError::UnsupportedInstruction {
+                        line: inst.line,
+                        opcode: format!("prmt{}", inst.modifiers.concat()),
+                    });
+                }
+                let dst = Self::expect_dst_reg(inst)?.to_string();
+                let op_a = inst
+                    .operands
+                    .get(1)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("prmt missing operand a at line {}", inst.line),
+                    })?;
+                let op_b = inst
+                    .operands
+                    .get(2)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("prmt missing operand b at line {}", inst.line),
+                    })?;
+                let op_c = inst
+                    .operands
+                    .get(3)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("prmt missing selector c at line {}", inst.line),
+                    })?;
+                let va = self.load_operand(op_a, ValClass::U32, inst.line)?;
+                let vb = self.load_operand(op_b, ValClass::U32, inst.line)?;
+                let vc = self.load_operand(op_c, ValClass::U32, inst.line)?;
+
+                let c0 = self.const_u32(0);
+                let c3 = self.const_u32(3);
+                let c4 = self.const_u32(4);
+                let c8 = self.const_u32(8);
+                let c15 = self.const_u32(15);
+                let c128 = self.const_u32(128);
+                let c255 = self.const_u32(255);
+
+                let mut acc = c0;
+                for i in 0..4u32 {
+                    let c_shr = if i == 0 {
+                        vc
+                    } else {
+                        let sh = self.const_u32(i * 4);
+                        let t = self.alloc_id();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_SHIFT_RIGHT_LOGICAL,
+                            &[self.ty_u32, t, vc, sh],
+                        );
+                        t
+                    };
+                    let sel = self.alloc_id();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_BITWISE_AND,
+                        &[self.ty_u32, sel, c_shr, c15],
+                    );
+                    let idx_bit2 = self.alloc_id();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_BITWISE_AND,
+                        &[self.ty_u32, idx_bit2, sel, c4],
+                    );
+                    let from_b = self.alloc_id();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_INOT_EQUAL,
+                        &[self.ty_bool, from_b, idx_bit2, c0],
+                    );
+                    let src_word = self.alloc_id();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_SELECT,
+                        &[self.ty_u32, src_word, from_b, vb, va],
+                    );
+                    let idx_low2 = self.alloc_id();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_BITWISE_AND,
+                        &[self.ty_u32, idx_low2, sel, c3],
+                    );
+                    let byte_shift = self.alloc_id();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_SHIFT_LEFT_LOGICAL,
+                        &[self.ty_u32, byte_shift, idx_low2, c3],
+                    );
+                    let shifted_w = self.alloc_id();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_SHIFT_RIGHT_LOGICAL,
+                        &[self.ty_u32, shifted_w, src_word, byte_shift],
+                    );
+                    let raw_byte = self.alloc_id();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_BITWISE_AND,
+                        &[self.ty_u32, raw_byte, shifted_w, c255],
+                    );
+                    let sign_bit = self.alloc_id();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_BITWISE_AND,
+                        &[self.ty_u32, sign_bit, sel, c8],
+                    );
+                    let is_sign = self.alloc_id();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_INOT_EQUAL,
+                        &[self.ty_bool, is_sign, sign_bit, c0],
+                    );
+                    let neg_bit = self.alloc_id();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_BITWISE_AND,
+                        &[self.ty_u32, neg_bit, raw_byte, c128],
+                    );
+                    let is_neg = self.alloc_id();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_INOT_EQUAL,
+                        &[self.ty_bool, is_neg, neg_bit, c0],
+                    );
+                    let sign_fill = self.alloc_id();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_SELECT,
+                        &[self.ty_u32, sign_fill, is_neg, c255, c0],
+                    );
+                    let out_byte = self.alloc_id();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_SELECT,
+                        &[self.ty_u32, out_byte, is_sign, sign_fill, raw_byte],
+                    );
+                    let placed = if i == 0 {
+                        out_byte
+                    } else {
+                        let sh = self.const_u32(i * 8);
+                        let t = self.alloc_id();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_SHIFT_LEFT_LOGICAL,
+                            &[self.ty_u32, t, out_byte, sh],
+                        );
+                        t
+                    };
+                    let next_acc = self.alloc_id();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_BITWISE_OR,
+                        &[self.ty_u32, next_acc, acc, placed],
+                    );
+                    acc = next_acc;
+                }
+                self.store_reg(&dst, acc, ValClass::U32, inst.line)?;
             }
             other => {
                 return Err(PtxError::UnsupportedInstruction {
@@ -2732,6 +4138,15 @@ impl SpirvBuilder {
             OP_CAPABILITY,
             &[CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES],
         );
+        if self.uses_subgroup {
+            push_inst(&mut out, OP_CAPABILITY, &[CAP_GROUP_NON_UNIFORM]);
+        }
+        if self.uses_subgroup_ballot {
+            push_inst(&mut out, OP_CAPABILITY, &[CAP_GROUP_NON_UNIFORM_BALLOT]);
+        }
+        if self.uses_subgroup_shuffle {
+            push_inst(&mut out, OP_CAPABILITY, &[CAP_GROUP_NON_UNIFORM_SHUFFLE]);
+        }
 
         // 2b. Extended Instruction Set Import ("GLSL.std.450\0")
         push_inst(
@@ -2768,6 +4183,9 @@ impl SpirvBuilder {
         }
         if let Some(vlds) = self.var_lds {
             ep_ops.push(vlds);
+        }
+        if let Some(vsgid) = self.var_subgroup_lid {
+            ep_ops.push(vsgid);
         }
         push_inst(&mut out, OP_ENTRY_POINT, &ep_ops);
 
