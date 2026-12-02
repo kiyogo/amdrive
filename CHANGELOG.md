@@ -2,6 +2,24 @@
 
 All notable verifiable milestones in `amdrive` are documented here.
 
+## [0.3.0-alpha] — Phase III (2026-12-03)
+
+### Track A — Performance, Warp-32/DP4A, cuBLASLt & Alpha Packaging (`VULKAN_HARDWARE_PASS`)
+- **Pure `DEVICE_LOCAL` VRAM & Cached GTT Staging Pool (`894f88a`):** Switched `cuMemAlloc_v2` to pure unmapped `DEVICE_LOCAL` GDDR5 VRAM (7.75 GiB Heap 0) paired with a reusable `HOST_CACHED` GTT `StagingPool` (up to 64 MiB LRU), 4 MiB ping-pong DMA streaming, zero-extra-copy direct `vkCmdCopyBuffer` DMA for `cuMemHostAlloc` pinned ranges, and GPU `vkCmdFillBuffer` memsets (`live_rx590_memory_opt.rs`, `reports/memory-optimization-rx590.md`). Eliminated the `0.05 GiB/s` BAR2 WC D2H read cliff (`6.88–9.57 GiB/s`, **>135×**) and accelerated VRAM D2D up to **`82.22 GiB/s` (`164.44 GiB/s` R+W, `32.9×`)**.
+- **Warp-32 Compatibility on Wave64, DP4A & Bit-Ops (`ab3409a`):** Implemented dual-target (`spirv.rs` `OpGroupNonUniform{Ballot,Shuffle}` + `llvm_ir.rs` `mbcnt.{lo,hi}`/`ds.bpermute`/`wave.barrier`) lowering for `shfl.sync.{idx,up,down,bfly}.b32` (incl. `d|p`, clamp/segmask `c`, `.f32`), `vote.sync.{ballot,any,all,uni}` + aliases, `bar.warp.sync`, `activemask.b32`, `%laneid`, `%lanemask_{eq,lt,le,gt,ge}`, all 4 software-emulated `dp4a.{s32,u32}.{s32,u32}` variants on `gfx803`, `popc`/`clz`/`brev`/`bfe`/`bfi`/`prmt.b32`/`exit`, and `sm_61` fatbin selection (`live_rx590_warp32_dp4a.rs`, `reverse-engineering/hardware-specifications/warp32-dp4a-spec.md`).
+- **CUDA Runtime, cuBLAS Batched/TRSM, `libcublasLt.so.11` & `64×64` SGEMM (`f19f7e6`):**
+  - Expanded `libcudart.so.11.0` to **58** exports (`cudaFuncGetAttributes`/`SetAttribute`, `cudaHostRegister`/`Unregister`, `cudaMemcpy2D`/`2DAsync`, `__cudaPushCallConfiguration`/`Pop`, `__cudaRegisterVar`, `cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags`, and honest `cudaErrorNotSupported` for `cudaMallocManaged`/`cudaLaunchCooperativeKernel`/`cudaLaunchKernelExC`).
+  - Expanded `libcublas.so.11` to **22** exports (`cublasGemmBatchedEx`, `cublasGemmStridedBatchedEx`, `cublasSetWorkspace_v2`, GPU PTX `cublasStrsmBatched`) and added `amdrive_sgemm_regblock_64x64` (`16×16` CTA, `4×4` reg-tile, `8704 B` bank-padded LDS, `49` VGPRs, `0` spills) reaching **`3.30–3.55 TFLOP/s` @ `2048³`** (**~3.0–3.15×** over `16×16` baseline, `reports/sgemm-cublaslt-phase3.md`).
+  - Added crate `amdrive-cublaslt` (`dist/lib/libcublasLt.so.11`, **20** exports, `VERDEF libcublasLt.so.11`, `DT_NEEDED=libcuda.so.1,libcublas.so.11`) with single & strided-batched FP32/FP16 matmul and `BIAS`/`RELU`/`RELU_BIAS` epilogues (`tests/c-abi/phase3_rt_blas_lt.c`).
+- **`llama.cpp` Milestone E Audit, CPU Baseline & Standalone Operator Validation (`fb2a175`):** Added `tools/run_milestone_e_llama.py` & `reports/milestone-e-llama-inference.md`: built static CPU `llama.cpp@ee46715` baseline (`SmolLM2-135M-Instruct-Q4_0.gguf`), audited all 150 NVCC `sm_61` PTX modules in `libggml-cuda.so` (honestly keeping unmodified `llama-cli` Milestone E `BLOCKED`), and passed 12/12 `STANDALONE_OPERATOR_VALIDATION` differential stages (`Q4_0`/`Q4_1`/`Q8_0` DP4A, Warp-32 RMSNorm/RoPE/Softmax, `S=64` Prefill Layer) live on RX 590 GME (`42,951/42,951` elements, `0.00 MiB` leaked).
+- **Isolated Alpha Release Bundle:** Added `tools/package_alpha_release.sh` and `docs/ALPHA_RELEASE.md` staging `dist/alpha-release/` and `dist/amdrive-alpha-linux-x86_64.tar.gz` (**190** CUDA exports, CLI, headers, reports, notices; Track A Mesa RADV Vulkan explicitly disclosed, zero `amdrive.ko` bundled).
+
+### Track B — Native Rust AMD Driver Offline MMIO, SDMA v3.0 & GPUVM (`f560788`, `OFFLINE_PASS`; Milestone B `BLOCKED`)
+- Added `#![no_std]` `#![forbid(unsafe_code)]` `#![deny(clippy::unwrap_used)]` subsystems `mmio.rs` (`MmioBus`, `MockMmioBus`, `decode_gmc8_fault_status`), `sdma.rs` (`SdmaV3Builder` + `validate_sdma_v3_ib` with verified SDMA v3.0 raw `byte_count` encoding from `torvalds/linux@693c2e04`), `gpuvm.rs` (2-level 40-bit `Gmc8GpuVm` + TLB epoch tracking), and `offline_driver_lifecycle.rs` (`reports/track-b-phase3-offline.md`).
+- Extended `amdrive-kmod` / `kernel/linux` to **10** `amdrive_rust_*` symbols (`0` SIMD, `0` GOT, max stack 152 B on Linux `7.0.0-44-generic`, never loaded on host).
+
+---
+
 ## Unreleased — Phase II (2026-12-03)
 
 ### Track A — Real CUDA Application Compatibility (`VULKAN_HARDWARE_PASS`)
