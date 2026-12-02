@@ -23,7 +23,9 @@ rust-obj:
 		-u amdrive_rust_validate_polaris_va \
 		-u amdrive_rust_wavefronts_per_block \
 		-u amdrive_rust_validate_compute_ib \
+		-u amdrive_rust_validate_sdma_v3_ib \
 		-u amdrive_rust_decode_ih_iv \
+		-u amdrive_rust_decode_gmc8_fault_status \
 		-u amdrive_rust_validate_ucode_common_hdr \
 		-u amdrive_rust_recovery_self_test \
 		$(RUST_LIB) \
