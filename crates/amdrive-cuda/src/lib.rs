@@ -813,6 +813,26 @@ pub extern "C" fn cuMemsetD32_v2(dst_device: CUdeviceptr, ui: u32, n: usize) -> 
 // ============================================================================
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuModuleLoad(module: *mut CUmodule, fname: *const c_char) -> CUresult {
+    if module.is_null() || fname.is_null() {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    }
+    // SAFETY: Caller passes a valid NUL-terminated path string.
+    let Ok(path_str) = unsafe { CStr::from_ptr(fname) }.to_str() else {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    };
+    let Ok(mut bytes) = std::fs::read(path_str) else {
+        return CUresult::CUDA_ERROR_NOT_FOUND;
+    };
+    // Ensure NUL termination for PTX text files without corrupting ELF/fatbin headers.
+    if !bytes.starts_with(b"\x7fELF") && bytes.last() != Some(&0) {
+        bytes.push(0);
+    }
+    // SAFETY: `bytes` is a valid readable buffer of at least 4 bytes (or NUL-terminated PTX).
+    unsafe { cuModuleLoadData(module, bytes.as_ptr().cast()) }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn cuModuleLoadData(module: *mut CUmodule, image: *const c_void) -> CUresult {
     if module.is_null() || image.is_null() {
         return CUresult::CUDA_ERROR_INVALID_VALUE;
