@@ -13,11 +13,15 @@ pub mod error;
 pub mod lexer;
 pub mod llvm_ir;
 pub mod parser;
+pub mod spirv;
 
-pub use ast::{KernelEntry, PtxModule, PtxType};
+pub use ast::{KernelEntry, PtxModule, PtxType, SharedDecl};
 pub use error::{PtxError, PtxResult};
 pub use llvm_ir::lower_module_to_amdgpu_llvm_ir;
 pub use parser::parse_ptx;
+pub use spirv::{
+    CompiledSpirvKernel, SpirvParamField, compile_ptx_kernel_to_spirv, lower_kernel_to_spirv,
+};
 
 /// Detects whether raw module bytes are an NVIDIA ELF/CUBIN or fatbin rather than PTX text.
 pub fn validate_ptx_source(bytes: &[u8]) -> PtxResult<&str> {
