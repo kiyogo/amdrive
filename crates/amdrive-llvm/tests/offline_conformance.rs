@@ -265,3 +265,52 @@ fn shared_memory_lds_ptx_kernels_compile_to_gfx803_ds_ops_and_valid_pm4_ib() {
         assert_eq!(decoded.written_user_sgprs, decoded.declared_user_sgprs);
     }
 }
+
+#[test]
+fn extended_isa_gemm_atomic_rmsnorm_compile_to_zero_scratch_gfx803_elf_and_pm4() {
+    let cases = [
+        ("gemm_f32.ptx", "gemm_f32", "v_fma_f32", 0u32),
+        (
+            "atomic_sum_i32.ptx",
+            "atomic_sum_i32",
+            "flat_atomic_add",
+            0u32,
+        ),
+        ("rmsnorm_f32.ptx", "rmsnorm_f32", "ds_write_b32", 256u32),
+    ];
+    for (file, name, expected_isa_substr, expected_lds) in cases {
+        let src = std::fs::read_to_string(fixture_path(file))
+            .unwrap_or_else(|e| panic!("failed reading {file}: {e}"));
+        let compiled =
+            compile_ptx_to_gfx803(&src).unwrap_or_else(|e| panic!("failed compiling {file}: {e}"));
+        assert!(
+            compiled.gcn_asm.contains(expected_isa_substr),
+            "{name} missing expected GCN ISA `{expected_isa_substr}`:\n{}",
+            compiled.gcn_asm
+        );
+        let loaded = compiled.code_object.kernels.get(name).expect("kernel");
+        assert_eq!(loaded.descriptor.private_segment_fixed_size, 0);
+        assert_eq!(loaded.descriptor.group_segment_fixed_size, expected_lds);
+        assert_eq!(loaded.descriptor.compute_pgm_rsrc2 & 1, 0);
+
+        let user_sgprs = loaded.descriptor.pack_user_sgprs(UserSgprInputs {
+            dispatch_ptr: GpuVa::new(0x0001_0001_0000),
+            queue_ptr: GpuVa::NULL,
+            kernarg_ptr: GpuVa::new(0x0001_0002_0000),
+            dispatch_id: 3,
+        });
+        let mut ib = [0u32; 128];
+        let mut pm4 = Pm4Builder::new(&mut ib);
+        pm4.emit_compute_dispatch_ib(&ComputeDispatchDesc {
+            code_va: GpuVa::new(0x0001_0000_0100),
+            pgm_rsrc1: loaded.descriptor.compute_pgm_rsrc1,
+            pgm_rsrc2: loaded.descriptor.compute_pgm_rsrc2,
+            total_lds_bytes: loaded.descriptor.group_segment_fixed_size,
+            user_sgprs: &user_sgprs,
+            grid_dim: [8, 8, 1],
+            block_dim: [8, 8, 1],
+        })
+        .expect("emit IB");
+        validate_polaris_compute_ib(pm4.as_dwords()).expect("validate PM4 IB");
+    }
+}

@@ -26,6 +26,8 @@ const SPIRV_VERSION_1_5: u32 = 0x0001_0500;
 const SPIRV_GENERATOR: u32 = 0x0000_0000;
 
 // SPIR-V Opcodes
+const OP_EXT_INST_IMPORT: u16 = 11;
+const OP_EXT_INST: u16 = 12;
 const OP_MEMORY_MODEL: u16 = 14;
 const OP_ENTRY_POINT: u16 = 15;
 const OP_EXECUTION_MODE: u16 = 16;
@@ -48,16 +50,29 @@ const OP_STORE: u16 = 62;
 const OP_ACCESS_CHAIN: u16 = 65;
 const OP_DECORATE: u16 = 71;
 const OP_MEMBER_DECORATE: u16 = 72;
+const OP_CONVERT_F_TO_U: u16 = 109;
+const OP_CONVERT_F_TO_S: u16 = 110;
+const OP_CONVERT_S_TO_F: u16 = 111;
+const OP_CONVERT_U_TO_F: u16 = 112;
 const OP_UCONVERT: u16 = 113;
 const OP_SCONVERT: u16 = 114;
+const OP_FCONVERT: u16 = 115;
 const OP_CONVERT_U_TO_PTR: u16 = 120;
 const OP_BITCAST: u16 = 124;
+const OP_SNEGATE: u16 = 126;
+const OP_FNEGATE: u16 = 127;
 const OP_IADD: u16 = 128;
 const OP_FADD: u16 = 129;
 const OP_ISUB: u16 = 130;
 const OP_FSUB: u16 = 131;
 const OP_IMUL: u16 = 132;
 const OP_FMUL: u16 = 133;
+const OP_UDIV: u16 = 134;
+const OP_SDIV: u16 = 135;
+const OP_FDIV: u16 = 136;
+const OP_UMOD: u16 = 137;
+const OP_SREM: u16 = 138;
+const OP_SELECT: u16 = 169;
 const OP_IEQUAL: u16 = 170;
 const OP_INOT_EQUAL: u16 = 171;
 const OP_UGREATER_THAN: u16 = 172;
@@ -81,12 +96,36 @@ const OP_BITWISE_OR: u16 = 197;
 const OP_BITWISE_XOR: u16 = 198;
 const OP_BITWISE_AND: u16 = 199;
 const OP_CONTROL_BARRIER: u16 = 224;
+const OP_ATOMIC_EXCHANGE: u16 = 229;
+const OP_ATOMIC_IADD: u16 = 234;
+const OP_ATOMIC_SMIN: u16 = 237;
+const OP_ATOMIC_UMIN: u16 = 238;
+const OP_ATOMIC_SMAX: u16 = 239;
+const OP_ATOMIC_UMAX: u16 = 240;
 const OP_LOOP_MERGE: u16 = 246;
 const OP_SELECTION_MERGE: u16 = 247;
 const OP_LABEL: u16 = 248;
 const OP_BRANCH: u16 = 249;
 const OP_BRANCH_CONDITIONAL: u16 = 250;
 const OP_RETURN: u16 = 253;
+
+// GLSL.std.450 extended instruction IDs
+const GLSL_FABS: u32 = 4;
+const GLSL_SABS: u32 = 5;
+const GLSL_EXP2: u32 = 28;
+const GLSL_SQRT: u32 = 31;
+const GLSL_INVERSE_SQRT: u32 = 32;
+const GLSL_FMIN: u32 = 37;
+const GLSL_UMIN: u32 = 38;
+const GLSL_SMIN: u32 = 39;
+const GLSL_FMAX: u32 = 40;
+const GLSL_UMAX: u32 = 41;
+const GLSL_SMAX: u32 = 42;
+const GLSL_FMA: u32 = 50;
+
+// Atomic scopes & semantics
+const SCOPE_DEVICE: u32 = 1;
+const SEMANTICS_NONE: u32 = 0;
 
 // Capabilities
 const CAP_SHADER: u32 = 1;
@@ -190,6 +229,7 @@ struct LoopContext {
 struct SpirvBuilder {
     next_id: u32,
     uses_f64: bool,
+    glsl_ext_id: u32,
 
     // Fixed type IDs
     ty_void: u32,
@@ -298,6 +338,7 @@ impl SpirvBuilder {
         let mut b = Self {
             next_id: 1,
             uses_f64,
+            glsl_ext_id: 0,
             ty_void: 0,
             ty_fn: 0,
             ty_bool: 0,
@@ -354,6 +395,7 @@ impl SpirvBuilder {
         };
 
         // 1. Core scalar & vector types
+        b.glsl_ext_id = b.alloc_id();
         b.ty_void = b.alloc_id();
         push_inst(&mut b.types_and_globals, OP_TYPE_VOID, &[b.ty_void]);
         b.ty_fn = b.alloc_id();
@@ -1519,6 +1561,335 @@ impl SpirvBuilder {
                 push_inst(&mut self.fn_body, add_op, &[spv_ty, res, prod, vc_id]);
                 self.store_reg(&dst, res, vc, inst.line)?;
             }
+            "fma" => {
+                let ty = Self::inst_type(inst)?;
+                if !ty.is_float() {
+                    return Err(PtxError::UnsupportedInstruction {
+                        line: inst.line,
+                        opcode: format!("fma{}", inst.modifiers.concat()),
+                    });
+                }
+                let vc = ValClass::from_ptx(ty)?;
+                let dst = Self::expect_dst_reg(inst)?.to_string();
+                let a = inst
+                    .operands
+                    .get(1)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("fma missing a at line {}", inst.line),
+                    })?;
+                let b = inst
+                    .operands
+                    .get(2)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("fma missing b at line {}", inst.line),
+                    })?;
+                let c = inst
+                    .operands
+                    .get(3)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("fma missing c at line {}", inst.line),
+                    })?;
+                let va = self.load_operand(a, vc, inst.line)?;
+                let vb = self.load_operand(b, vc, inst.line)?;
+                let vc_id = self.load_operand(c, vc, inst.line)?;
+                let spv_ty = self.spirv_type(vc);
+                let res = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_EXT_INST,
+                    &[spv_ty, res, self.glsl_ext_id, GLSL_FMA, va, vb, vc_id],
+                );
+                self.store_reg(&dst, res, vc, inst.line)?;
+            }
+            "div" | "rem" => {
+                let ty = Self::inst_type(inst)?;
+                let vc = ValClass::from_ptx(ty)?;
+                let dst = Self::expect_dst_reg(inst)?.to_string();
+                let a = inst
+                    .operands
+                    .get(1)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("{} missing lhs at line {}", inst.opcode, inst.line),
+                    })?;
+                let b = inst
+                    .operands
+                    .get(2)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("{} missing rhs at line {}", inst.opcode, inst.line),
+                    })?;
+                let va = self.load_operand(a, vc, inst.line)?;
+                let vb = self.load_operand(b, vc, inst.line)?;
+                let op = match (inst.opcode.as_str(), ty.is_float(), ty.is_signed_int()) {
+                    ("div", true, _) => OP_FDIV,
+                    ("div", false, true) => OP_SDIV,
+                    ("div", false, false) => OP_UDIV,
+                    ("rem", false, true) => OP_SREM,
+                    ("rem", false, false) => OP_UMOD,
+                    _ => {
+                        return Err(PtxError::UnsupportedInstruction {
+                            line: inst.line,
+                            opcode: format!("{}{}", inst.opcode, inst.modifiers.concat()),
+                        });
+                    }
+                };
+                let spv_ty = self.spirv_type(vc);
+                let res = self.alloc_id();
+                push_inst(&mut self.fn_body, op, &[spv_ty, res, va, vb]);
+                self.store_reg(&dst, res, vc, inst.line)?;
+            }
+            "neg" => {
+                let ty = Self::inst_type(inst)?;
+                let vc = ValClass::from_ptx(ty)?;
+                let dst = Self::expect_dst_reg(inst)?.to_string();
+                let a = inst
+                    .operands
+                    .get(1)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("neg missing operand at line {}", inst.line),
+                    })?;
+                let va = self.load_operand(a, vc, inst.line)?;
+                let op = if ty.is_float() {
+                    OP_FNEGATE
+                } else {
+                    OP_SNEGATE
+                };
+                let spv_ty = self.spirv_type(vc);
+                let res = self.alloc_id();
+                push_inst(&mut self.fn_body, op, &[spv_ty, res, va]);
+                self.store_reg(&dst, res, vc, inst.line)?;
+            }
+            "abs" => {
+                let ty = Self::inst_type(inst)?;
+                let vc = ValClass::from_ptx(ty)?;
+                let dst = Self::expect_dst_reg(inst)?.to_string();
+                let a = inst
+                    .operands
+                    .get(1)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("abs missing operand at line {}", inst.line),
+                    })?;
+                let va = self.load_operand(a, vc, inst.line)?;
+                let ext_op = if ty.is_float() { GLSL_FABS } else { GLSL_SABS };
+                let spv_ty = self.spirv_type(vc);
+                let res = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_EXT_INST,
+                    &[spv_ty, res, self.glsl_ext_id, ext_op, va],
+                );
+                self.store_reg(&dst, res, vc, inst.line)?;
+            }
+            "min" | "max" => {
+                let ty = Self::inst_type(inst)?;
+                let vc = ValClass::from_ptx(ty)?;
+                let dst = Self::expect_dst_reg(inst)?.to_string();
+                let a = inst
+                    .operands
+                    .get(1)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("{} missing lhs at line {}", inst.opcode, inst.line),
+                    })?;
+                let b = inst
+                    .operands
+                    .get(2)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("{} missing rhs at line {}", inst.opcode, inst.line),
+                    })?;
+                let va = self.load_operand(a, vc, inst.line)?;
+                let vb = self.load_operand(b, vc, inst.line)?;
+                let ext_op = match (inst.opcode.as_str(), ty.is_float(), ty.is_signed_int()) {
+                    ("min", true, _) => GLSL_FMIN,
+                    ("min", false, true) => GLSL_SMIN,
+                    ("min", false, false) => GLSL_UMIN,
+                    ("max", true, _) => GLSL_FMAX,
+                    ("max", false, true) => GLSL_SMAX,
+                    _ => GLSL_UMAX,
+                };
+                let spv_ty = self.spirv_type(vc);
+                let res = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_EXT_INST,
+                    &[spv_ty, res, self.glsl_ext_id, ext_op, va, vb],
+                );
+                self.store_reg(&dst, res, vc, inst.line)?;
+            }
+            "sqrt" | "rsqrt" | "ex2" => {
+                let ty = Self::inst_type(inst)?;
+                if ty != PtxType::F32 {
+                    return Err(PtxError::UnsupportedInstruction {
+                        line: inst.line,
+                        opcode: format!("{}{}", inst.opcode, inst.modifiers.concat()),
+                    });
+                }
+                let dst = Self::expect_dst_reg(inst)?.to_string();
+                let a = inst
+                    .operands
+                    .get(1)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("{} missing operand at line {}", inst.opcode, inst.line),
+                    })?;
+                let va = self.load_operand(a, ValClass::F32, inst.line)?;
+                let ext_op = match inst.opcode.as_str() {
+                    "sqrt" => GLSL_SQRT,
+                    "rsqrt" => GLSL_INVERSE_SQRT,
+                    _ => GLSL_EXP2,
+                };
+                let res = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_EXT_INST,
+                    &[self.ty_f32, res, self.glsl_ext_id, ext_op, va],
+                );
+                self.store_reg(&dst, res, ValClass::F32, inst.line)?;
+            }
+            "selp" => {
+                let ty = Self::inst_type(inst)?;
+                let vc = ValClass::from_ptx(ty)?;
+                let dst = Self::expect_dst_reg(inst)?.to_string();
+                let a = inst
+                    .operands
+                    .get(1)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("selp missing true-operand at line {}", inst.line),
+                    })?;
+                let b = inst
+                    .operands
+                    .get(2)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("selp missing false-operand at line {}", inst.line),
+                    })?;
+                let p = inst
+                    .operands
+                    .get(3)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("selp missing predicate at line {}", inst.line),
+                    })?;
+                let va = self.load_operand(a, vc, inst.line)?;
+                let vb = self.load_operand(b, vc, inst.line)?;
+                let vp = self.load_operand(p, ValClass::Bool, inst.line)?;
+                let spv_ty = self.spirv_type(vc);
+                let res = self.alloc_id();
+                push_inst(&mut self.fn_body, OP_SELECT, &[spv_ty, res, vp, va, vb]);
+                self.store_reg(&dst, res, vc, inst.line)?;
+            }
+            "cvt" => {
+                let tys: Vec<PtxType> = inst
+                    .modifiers
+                    .iter()
+                    .filter_map(|m| PtxType::from_directive(m))
+                    .collect();
+                if tys.len() < 2 {
+                    return Err(PtxError::SemanticError {
+                        msg: format!("cvt requires dst and src types at line {}", inst.line),
+                    });
+                }
+                let (dst_ty, src_ty) = (tys[tys.len() - 2], tys[tys.len() - 1]);
+                let dvc = ValClass::from_ptx(dst_ty)?;
+                let svc = ValClass::from_ptx(src_ty)?;
+                let dst = Self::expect_dst_reg(inst)?.to_string();
+                let src = inst
+                    .operands
+                    .get(1)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("cvt missing source at line {}", inst.line),
+                    })?;
+                let vs = self.load_operand(src, svc, inst.line)?;
+                let res = if dvc == svc {
+                    vs
+                } else {
+                    let op = match (src_ty.is_float(), dst_ty.is_float()) {
+                        (false, true) => {
+                            if src_ty.is_signed_int() {
+                                OP_CONVERT_S_TO_F
+                            } else {
+                                OP_CONVERT_U_TO_F
+                            }
+                        }
+                        (true, false) => {
+                            if dst_ty.is_signed_int() {
+                                OP_CONVERT_F_TO_S
+                            } else {
+                                OP_CONVERT_F_TO_U
+                            }
+                        }
+                        (true, true) => OP_FCONVERT,
+                        (false, false) => {
+                            if src_ty.is_signed_int() && dst_ty.bit_width() > src_ty.bit_width() {
+                                OP_SCONVERT
+                            } else {
+                                OP_UCONVERT
+                            }
+                        }
+                    };
+                    let tmp = self.alloc_id();
+                    let dst_spv = self.spirv_type(dvc);
+                    push_inst(&mut self.fn_body, op, &[dst_spv, tmp, vs]);
+                    tmp
+                };
+                self.store_reg(&dst, res, dvc, inst.line)?;
+            }
+            "atom" => {
+                let ty = Self::inst_type(inst)?;
+                if ty.is_float() || ty.bit_width() != 32 {
+                    return Err(PtxError::UnsupportedInstruction {
+                        line: inst.line,
+                        opcode: format!("atom{}", inst.modifiers.concat()),
+                    });
+                }
+                let is_shared = inst.modifiers.iter().any(|m| m == ".shared");
+                let atomic_op = if inst.modifiers.iter().any(|m| m == ".add") {
+                    OP_ATOMIC_IADD
+                } else if inst.modifiers.iter().any(|m| m == ".min") {
+                    if ty.is_signed_int() {
+                        OP_ATOMIC_SMIN
+                    } else {
+                        OP_ATOMIC_UMIN
+                    }
+                } else if inst.modifiers.iter().any(|m| m == ".max") {
+                    if ty.is_signed_int() {
+                        OP_ATOMIC_SMAX
+                    } else {
+                        OP_ATOMIC_UMAX
+                    }
+                } else if inst.modifiers.iter().any(|m| m == ".exch") {
+                    OP_ATOMIC_EXCHANGE
+                } else {
+                    return Err(PtxError::UnsupportedInstruction {
+                        line: inst.line,
+                        opcode: format!("atom{}", inst.modifiers.concat()),
+                    });
+                };
+                let dst = Self::expect_dst_reg(inst)?.to_string();
+                let Some(Operand::Address { base, offset }) = inst.operands.get(1) else {
+                    return Err(PtxError::SemanticError {
+                        msg: format!("atom expects [addr] at line {}", inst.line),
+                    });
+                };
+                let val_op = inst
+                    .operands
+                    .get(2)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("atom missing value operand at line {}", inst.line),
+                    })?;
+                let val = self.load_operand(val_op, ValClass::U32, inst.line)?;
+                let (ptr_id, scope_c) = if is_shared {
+                    let p = self.resolve_shared_word_ptr(base, *offset, inst.line)?;
+                    (p, self.const_u32(SCOPE_WORKGROUP))
+                } else {
+                    let (p, _) =
+                        self.resolve_global_psb_ptr(base, *offset, ValClass::U32, inst.line)?;
+                    (p, self.const_u32(SCOPE_DEVICE))
+                };
+                let sem_c = self.const_u32(SEMANTICS_NONE);
+                let res = self.alloc_id();
+                push_inst(
+                    &mut self.fn_body,
+                    atomic_op,
+                    &[self.ty_u32, res, ptr_id, scope_c, sem_c, val],
+                );
+                self.store_reg(&dst, res, ValClass::U32, inst.line)?;
+            }
             "setp" => {
                 let ty = Self::inst_type(inst)?;
                 let vc = ValClass::from_ptx(ty)?;
@@ -1638,6 +2009,19 @@ impl SpirvBuilder {
             &mut out,
             OP_CAPABILITY,
             &[CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES],
+        );
+
+        // 2b. Extended Instruction Set Import ("GLSL.std.450\0")
+        push_inst(
+            &mut out,
+            OP_EXT_INST_IMPORT,
+            &[
+                self.glsl_ext_id,
+                u32::from_le_bytes(*b"GLSL"),
+                u32::from_le_bytes(*b".std"),
+                u32::from_le_bytes(*b".450"),
+                0x0000_0000,
+            ],
         );
 
         // 3. Memory Model

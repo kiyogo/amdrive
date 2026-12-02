@@ -641,6 +641,386 @@ impl<'a> KernelLowerer<'a> {
                 }
                 self.store_reg(&dst, &res, ty, inst.line)?;
             }
+            "fma" => {
+                let ty = Self::inst_type(inst)?;
+                if !ty.is_float() {
+                    return Err(PtxError::UnsupportedInstruction {
+                        line: inst.line,
+                        opcode: format!("fma{}", inst.modifiers.concat()),
+                    });
+                }
+                let dst = Self::expect_dst_reg(inst)?.to_string();
+                let a = inst
+                    .operands
+                    .get(1)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("fma missing operand a at line {}", inst.line),
+                    })?;
+                let b = inst
+                    .operands
+                    .get(2)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("fma missing operand b at line {}", inst.line),
+                    })?;
+                let c = inst
+                    .operands
+                    .get(3)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("fma missing operand c at line {}", inst.line),
+                    })?;
+                let va = self.load_operand(a, ty, inst.line)?;
+                let vb = self.load_operand(b, ty, inst.line)?;
+                let vc = self.load_operand(c, ty, inst.line)?;
+                let intr_name = if ty == PtxType::F64 {
+                    self.used_intrinsics.insert(
+                        "declare double @llvm.fma.f64(double, double, double) nounwind readnone",
+                    );
+                    "@llvm.fma.f64"
+                } else {
+                    self.used_intrinsics.insert(
+                        "declare float @llvm.fma.f32(float, float, float) nounwind readnone",
+                    );
+                    "@llvm.fma.f32"
+                };
+                let res = self.next_tmp();
+                let lt = ty.llvm_type();
+                self.ir.push_str(&format!(
+                    "  {res} = call {lt} {intr_name}({lt} {va}, {lt} {vb}, {lt} {vc})\n"
+                ));
+                self.store_reg(&dst, &res, ty, inst.line)?;
+            }
+            "div" | "rem" => {
+                let ty = Self::inst_type(inst)?;
+                let dst = Self::expect_dst_reg(inst)?.to_string();
+                let a = inst
+                    .operands
+                    .get(1)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("{} missing lhs at line {}", inst.opcode, inst.line),
+                    })?;
+                let b = inst
+                    .operands
+                    .get(2)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("{} missing rhs at line {}", inst.opcode, inst.line),
+                    })?;
+                let va = self.load_operand(a, ty, inst.line)?;
+                let vb = self.load_operand(b, ty, inst.line)?;
+                let llvm_op = match (inst.opcode.as_str(), ty.is_float(), ty.is_signed_int()) {
+                    ("div", true, _) => "fdiv",
+                    ("div", false, true) => "sdiv",
+                    ("div", false, false) => "udiv",
+                    ("rem", false, true) => "srem",
+                    ("rem", false, false) => "urem",
+                    _ => {
+                        return Err(PtxError::UnsupportedInstruction {
+                            line: inst.line,
+                            opcode: format!("{}{}", inst.opcode, inst.modifiers.concat()),
+                        });
+                    }
+                };
+                let res = self.next_tmp();
+                self.ir.push_str(&format!(
+                    "  {res} = {llvm_op} {} {va}, {vb}\n",
+                    ty.llvm_type()
+                ));
+                self.store_reg(&dst, &res, ty, inst.line)?;
+            }
+            "neg" => {
+                let ty = Self::inst_type(inst)?;
+                let dst = Self::expect_dst_reg(inst)?.to_string();
+                let a = inst
+                    .operands
+                    .get(1)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("neg missing operand at line {}", inst.line),
+                    })?;
+                let va = self.load_operand(a, ty, inst.line)?;
+                let res = self.next_tmp();
+                if ty.is_float() {
+                    self.ir
+                        .push_str(&format!("  {res} = fneg {} {va}\n", ty.llvm_type()));
+                } else {
+                    self.ir
+                        .push_str(&format!("  {res} = sub {} 0, {va}\n", ty.llvm_type()));
+                }
+                self.store_reg(&dst, &res, ty, inst.line)?;
+            }
+            "abs" => {
+                let ty = Self::inst_type(inst)?;
+                let dst = Self::expect_dst_reg(inst)?.to_string();
+                let a = inst
+                    .operands
+                    .get(1)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("abs missing operand at line {}", inst.line),
+                    })?;
+                let va = self.load_operand(a, ty, inst.line)?;
+                let res = self.next_tmp();
+                if ty == PtxType::F32 {
+                    self.used_intrinsics
+                        .insert("declare float @llvm.fabs.f32(float) nounwind readnone");
+                    self.ir.push_str(&format!(
+                        "  {res} = call float @llvm.fabs.f32(float {va})\n"
+                    ));
+                } else if ty == PtxType::F64 {
+                    self.used_intrinsics
+                        .insert("declare double @llvm.fabs.f64(double) nounwind readnone");
+                    self.ir.push_str(&format!(
+                        "  {res} = call double @llvm.fabs.f64(double {va})\n"
+                    ));
+                } else {
+                    let lt = ty.llvm_type();
+                    let neg = self.next_tmp();
+                    let cmp = self.next_tmp();
+                    self.ir.push_str(&format!(
+                        "  {neg} = sub {lt} 0, {va}\n  {cmp} = icmp slt {lt} {va}, 0\n  {res} = select i1 {cmp}, {lt} {neg}, {lt} {va}\n"
+                    ));
+                }
+                self.store_reg(&dst, &res, ty, inst.line)?;
+            }
+            "min" | "max" => {
+                let ty = Self::inst_type(inst)?;
+                let dst = Self::expect_dst_reg(inst)?.to_string();
+                let a = inst
+                    .operands
+                    .get(1)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("{} missing lhs at line {}", inst.opcode, inst.line),
+                    })?;
+                let b = inst
+                    .operands
+                    .get(2)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("{} missing rhs at line {}", inst.opcode, inst.line),
+                    })?;
+                let va = self.load_operand(a, ty, inst.line)?;
+                let vb = self.load_operand(b, ty, inst.line)?;
+                let lt = ty.llvm_type();
+                let cmp = self.next_tmp();
+                let res = self.next_tmp();
+                if ty.is_float() {
+                    let pred = if inst.opcode == "min" { "olt" } else { "ogt" };
+                    self.ir.push_str(&format!(
+                        "  {cmp} = fcmp {pred} {lt} {va}, {vb}\n  {res} = select i1 {cmp}, {lt} {va}, {lt} {vb}\n"
+                    ));
+                } else {
+                    let pred = match (inst.opcode.as_str(), ty.is_signed_int()) {
+                        ("min", true) => "slt",
+                        ("min", false) => "ult",
+                        ("max", true) => "sgt",
+                        _ => "ugt",
+                    };
+                    self.ir.push_str(&format!(
+                        "  {cmp} = icmp {pred} {lt} {va}, {vb}\n  {res} = select i1 {cmp}, {lt} {va}, {lt} {vb}\n"
+                    ));
+                }
+                self.store_reg(&dst, &res, ty, inst.line)?;
+            }
+            "sqrt" | "rsqrt" | "ex2" => {
+                let ty = Self::inst_type(inst)?;
+                if ty != PtxType::F32 {
+                    return Err(PtxError::UnsupportedInstruction {
+                        line: inst.line,
+                        opcode: format!("{}{}", inst.opcode, inst.modifiers.concat()),
+                    });
+                }
+                let dst = Self::expect_dst_reg(inst)?.to_string();
+                let a = inst
+                    .operands
+                    .get(1)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("{} missing operand at line {}", inst.opcode, inst.line),
+                    })?;
+                let va = self.load_operand(a, ty, inst.line)?;
+                let res = self.next_tmp();
+                match inst.opcode.as_str() {
+                    "sqrt" => {
+                        self.used_intrinsics
+                            .insert("declare float @llvm.sqrt.f32(float) nounwind readnone");
+                        self.ir.push_str(&format!(
+                            "  {res} = call float @llvm.sqrt.f32(float {va})\n"
+                        ));
+                    }
+                    "rsqrt" => {
+                        self.used_intrinsics
+                            .insert("declare float @llvm.sqrt.f32(float) nounwind readnone");
+                        let sq = self.next_tmp();
+                        self.ir.push_str(&format!(
+                            "  {sq} = call float @llvm.sqrt.f32(float {va})\n  {res} = fdiv float 1.000000e+00, {sq}\n"
+                        ));
+                    }
+                    _ => {
+                        self.used_intrinsics
+                            .insert("declare float @llvm.exp2.f32(float) nounwind readnone");
+                        self.ir.push_str(&format!(
+                            "  {res} = call float @llvm.exp2.f32(float {va})\n"
+                        ));
+                    }
+                }
+                self.store_reg(&dst, &res, ty, inst.line)?;
+            }
+            "selp" => {
+                let ty = Self::inst_type(inst)?;
+                let dst = Self::expect_dst_reg(inst)?.to_string();
+                let a = inst
+                    .operands
+                    .get(1)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("selp missing true-operand at line {}", inst.line),
+                    })?;
+                let b = inst
+                    .operands
+                    .get(2)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("selp missing false-operand at line {}", inst.line),
+                    })?;
+                let p = inst
+                    .operands
+                    .get(3)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("selp missing predicate at line {}", inst.line),
+                    })?;
+                let va = self.load_operand(a, ty, inst.line)?;
+                let vb = self.load_operand(b, ty, inst.line)?;
+                let vp = self.load_operand(p, PtxType::Pred, inst.line)?;
+                let lt = ty.llvm_type();
+                let res = self.next_tmp();
+                self.ir
+                    .push_str(&format!("  {res} = select i1 {vp}, {lt} {va}, {lt} {vb}\n"));
+                self.store_reg(&dst, &res, ty, inst.line)?;
+            }
+            "cvt" => {
+                let tys: Vec<PtxType> = inst
+                    .modifiers
+                    .iter()
+                    .filter_map(|m| PtxType::from_directive(m))
+                    .collect();
+                if tys.len() < 2 {
+                    return Err(PtxError::SemanticError {
+                        msg: format!(
+                            "cvt requires dst and src type modifiers at line {}",
+                            inst.line
+                        ),
+                    });
+                }
+                let (dst_ty, src_ty) = (tys[tys.len() - 2], tys[tys.len() - 1]);
+                let dst = Self::expect_dst_reg(inst)?.to_string();
+                let src = inst
+                    .operands
+                    .get(1)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("cvt missing source operand at line {}", inst.line),
+                    })?;
+                let vs = self.load_operand(src, src_ty, inst.line)?;
+                let res = if dst_ty.llvm_type() == src_ty.llvm_type() {
+                    vs
+                } else {
+                    let op = match (src_ty.is_float(), dst_ty.is_float()) {
+                        (false, true) => {
+                            if src_ty.is_signed_int() {
+                                "sitofp"
+                            } else {
+                                "uitofp"
+                            }
+                        }
+                        (true, false) => {
+                            if dst_ty.is_signed_int() {
+                                "fptosi"
+                            } else {
+                                "fptoui"
+                            }
+                        }
+                        (true, true) => {
+                            if dst_ty.bit_width() > src_ty.bit_width() {
+                                "fpext"
+                            } else {
+                                "fptrunc"
+                            }
+                        }
+                        (false, false) => {
+                            if dst_ty.bit_width() > src_ty.bit_width() {
+                                if src_ty.is_signed_int() {
+                                    "sext"
+                                } else {
+                                    "zext"
+                                }
+                            } else {
+                                "trunc"
+                            }
+                        }
+                    };
+                    let tmp = self.next_tmp();
+                    self.ir.push_str(&format!(
+                        "  {tmp} = {op} {} {vs} to {}\n",
+                        src_ty.llvm_type(),
+                        dst_ty.llvm_type()
+                    ));
+                    tmp
+                };
+                self.store_reg(&dst, &res, dst_ty, inst.line)?;
+            }
+            "atom" => {
+                let ty = Self::inst_type(inst)?;
+                if ty.is_float() || ty.bit_width() != 32 {
+                    return Err(PtxError::UnsupportedInstruction {
+                        line: inst.line,
+                        opcode: format!("atom{}", inst.modifiers.concat()),
+                    });
+                }
+                let is_shared = inst.modifiers.iter().any(|m| m == ".shared");
+                let is_global = inst.modifiers.iter().any(|m| m == ".global") || !is_shared;
+                let op_mod = if inst.modifiers.iter().any(|m| m == ".add") {
+                    "add"
+                } else if inst.modifiers.iter().any(|m| m == ".min") {
+                    if ty.is_signed_int() { "min" } else { "umin" }
+                } else if inst.modifiers.iter().any(|m| m == ".max") {
+                    if ty.is_signed_int() { "max" } else { "umax" }
+                } else if inst.modifiers.iter().any(|m| m == ".exch") {
+                    "xchg"
+                } else {
+                    return Err(PtxError::UnsupportedInstruction {
+                        line: inst.line,
+                        opcode: format!("atom{}", inst.modifiers.concat()),
+                    });
+                };
+                let dst = Self::expect_dst_reg(inst)?.to_string();
+                let Some(Operand::Address { base, offset }) = inst.operands.get(1) else {
+                    return Err(PtxError::SemanticError {
+                        msg: format!("atom expects [addr] operand at line {}", inst.line),
+                    });
+                };
+                let val_op = inst
+                    .operands
+                    .get(2)
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("atom missing value operand at line {}", inst.line),
+                    })?;
+                let val = self.load_operand(val_op, ty, inst.line)?;
+                let res = self.next_tmp();
+                if is_shared {
+                    let ptr = self.resolve_shared_ptr(base, *offset, inst.line)?;
+                    self.ir.push_str(&format!(
+                        "  {res} = atomicrmw {op_mod} ptr addrspace(3) {ptr}, i32 {val} syncscope(\"workgroup\") monotonic\n"
+                    ));
+                } else if is_global {
+                    let base_val =
+                        self.load_operand(&Operand::Reg(base.clone()), PtxType::U64, inst.line)?;
+                    let eff_addr = if *offset != 0 {
+                        let a = self.next_tmp();
+                        self.ir
+                            .push_str(&format!("  {a} = add i64 {base_val}, {offset}\n"));
+                        a
+                    } else {
+                        base_val
+                    };
+                    let ptr = self.next_tmp();
+                    self.ir.push_str(&format!(
+                        "  {ptr} = inttoptr i64 {eff_addr} to ptr addrspace(1)\n  {res} = atomicrmw {op_mod} ptr addrspace(1) {ptr}, i32 {val} syncscope(\"agent\") monotonic\n"
+                    ));
+                }
+                self.store_reg(&dst, &res, ty, inst.line)?;
+            }
             "setp" => {
                 let ty = Self::inst_type(inst)?;
                 let cmp_mod = inst.modifiers.first().map(String::as_str).ok_or_else(|| {

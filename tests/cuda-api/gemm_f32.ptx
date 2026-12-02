@@ -1,0 +1,87 @@
+// Real CUDA PTX 7.0 kernel: Single-Precision GEMM C = alpha * A * B + beta * C (row-major M x N x K, fma.rn.f32)
+.version 7.0
+.target sm_61
+.address_size 64
+
+.visible .entry gemm_f32(
+    .param .u64 param_a,
+    .param .u64 param_b,
+    .param .u64 param_c,
+    .param .u32 param_m,
+    .param .u32 param_n,
+    .param .u32 param_k,
+    .param .f32 param_alpha,
+    .param .f32 param_beta
+)
+{
+    .reg .pred %p<4>;
+    .reg .u32 %r<16>;
+    .reg .f32 %f<8>;
+    .reg .u64 %rd<12>;
+
+    ld.param.u64 %rd1, [param_a];
+    ld.param.u64 %rd2, [param_b];
+    ld.param.u64 %rd3, [param_c];
+    ld.param.u32 %r1, [param_m];
+    ld.param.u32 %r2, [param_n];
+    ld.param.u32 %r3, [param_k];
+    ld.param.f32 %f1, [param_alpha];
+    ld.param.f32 %f2, [param_beta];
+
+    // col = blockIdx.x * blockDim.x + threadIdx.x
+    mov.u32 %r4, %ctaid.x;
+    mov.u32 %r5, %ntid.x;
+    mov.u32 %r6, %tid.x;
+    mad.lo.s32 %r7, %r4, %r5, %r6;
+
+    // row = blockIdx.y * blockDim.y + threadIdx.y
+    mov.u32 %r8, %ctaid.y;
+    mov.u32 %r9, %ntid.y;
+    mov.u32 %r10, %tid.y;
+    mad.lo.s32 %r11, %r8, %r9, %r10;
+
+    setp.ge.u32 %p1, %r7, %r2;
+    @%p1 bra L_EXIT;
+    setp.ge.u32 %p2, %r11, %r1;
+    @%p2 bra L_EXIT;
+
+    cvta.to.global.u64 %rd4, %rd1;
+    cvta.to.global.u64 %rd5, %rd2;
+    cvta.to.global.u64 %rd6, %rd3;
+
+    mov.f32 %f3, 0.0;
+    mov.u32 %r12, 0;
+
+L_LOOP:
+    setp.ge.u32 %p3, %r12, %r3;
+    @%p3 bra L_STORE;
+
+    // a[row * K + k]
+    mad.lo.s32 %r13, %r11, %r3, %r12;
+    mul.wide.u32 %rd7, %r13, 4;
+    add.s64 %rd8, %rd4, %rd7;
+    ld.global.f32 %f4, [%rd8];
+
+    // b[k * N + col]
+    mad.lo.s32 %r14, %r12, %r2, %r7;
+    mul.wide.u32 %rd9, %r14, 4;
+    add.s64 %rd10, %rd5, %rd9;
+    ld.global.f32 %f5, [%rd10];
+
+    fma.rn.f32 %f3, %f4, %f5, %f3;
+    add.u32 %r12, %r12, 1;
+    bra L_LOOP;
+
+L_STORE:
+    // c[row * N + col] = alpha * acc + beta * c[row * N + col]
+    mad.lo.s32 %r15, %r11, %r2, %r7;
+    mul.wide.u32 %rd7, %r15, 4;
+    add.s64 %rd11, %rd6, %rd7;
+    ld.global.f32 %f6, [%rd11];
+    mul.f32 %f7, %f2, %f6;
+    fma.rn.f32 %f7, %f1, %f3, %f7;
+    st.global.f32 [%rd11], %f7;
+
+L_EXIT:
+    ret;
+}
