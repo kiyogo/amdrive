@@ -27,6 +27,7 @@ version = "0.1.0"
 name = "amdrive-cuda"
 version = "0.1.0"
 dependencies = [
+ "amdrive-codeobject",
  "amdrive-core",
  "amdrive-llvm",
  "amdrive-memory",
@@ -41,6 +42,8 @@ version = "0.1.0"
 dependencies = [
  "amdrive-codeobject",
  "amdrive-core",
+ "amdrive-memory",
+ "amdrive-polaris",
  "amdrive-ptx",
 ]
 
