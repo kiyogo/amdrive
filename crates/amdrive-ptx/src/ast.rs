@@ -1,0 +1,126 @@
+//! Typed PTX Abstract Syntax Tree.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PtxType {
+    Pred,
+    U16,
+    S16,
+    B16,
+    U32,
+    S32,
+    B32,
+    U64,
+    S64,
+    B64,
+    F32,
+    F64,
+}
+
+impl PtxType {
+    pub fn from_directive(s: &str) -> Option<Self> {
+        match s {
+            ".pred" => Some(Self::Pred),
+            ".u16" => Some(Self::U16),
+            ".s16" => Some(Self::S16),
+            ".b16" => Some(Self::B16),
+            ".u32" => Some(Self::U32),
+            ".s32" => Some(Self::S32),
+            ".b32" => Some(Self::B32),
+            ".u64" => Some(Self::U64),
+            ".s64" => Some(Self::S64),
+            ".b64" => Some(Self::B64),
+            ".f32" => Some(Self::F32),
+            ".f64" => Some(Self::F64),
+            _ => None,
+        }
+    }
+
+    pub fn llvm_type(self) -> &'static str {
+        match self {
+            Self::Pred => "i1",
+            Self::U16 | Self::S16 | Self::B16 => "i16",
+            Self::U32 | Self::S32 | Self::B32 => "i32",
+            Self::U64 | Self::S64 | Self::B64 => "i64",
+            Self::F32 => "float",
+            Self::F64 => "double",
+        }
+    }
+
+    pub fn is_float(self) -> bool {
+        matches!(self, Self::F32 | Self::F64)
+    }
+
+    pub fn is_signed_int(self) -> bool {
+        matches!(self, Self::S16 | Self::S32 | Self::S64)
+    }
+
+    pub fn bit_width(self) -> u32 {
+        match self {
+            Self::Pred => 1,
+            Self::U16 | Self::S16 | Self::B16 => 16,
+            Self::U32 | Self::S32 | Self::B32 | Self::F32 => 32,
+            Self::U64 | Self::S64 | Self::B64 | Self::F64 => 64,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KernelParam {
+    pub ty: PtxType,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegDecl {
+    pub ty: PtxType,
+    pub prefix: String,
+    pub count: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuardPred {
+    pub negated: bool,
+    pub reg: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Operand {
+    Reg(String),
+    SpecialReg(String),
+    Symbol(String),
+    Address { base: String, offset: i64 },
+    IntLit(i64),
+    FloatLit(f64),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Instruction {
+    pub line: usize,
+    pub guard: Option<GuardPred>,
+    pub opcode: String,
+    pub modifiers: Vec<String>,
+    pub operands: Vec<Operand>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Statement {
+    RegDecl(RegDecl),
+    Label(String),
+    Inst(Instruction),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct KernelEntry {
+    pub name: String,
+    pub params: Vec<KernelParam>,
+    pub body: Vec<Statement>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PtxModule {
+    pub version_major: u32,
+    pub version_minor: u32,
+    pub target: String,
+    pub address_size: u32,
+    pub kernels: Vec<KernelEntry>,
+}

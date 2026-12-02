@@ -16,6 +16,14 @@ name = "amdrive-core"
 version = "0.1.0"
 
 [[package]]
+name = "amdrive-llvm"
+version = "0.1.0"
+dependencies = [
+ "amdrive-core",
+ "amdrive-ptx",
+]
+
+[[package]]
 name = "amdrive-memory"
 version = "0.1.0"
 dependencies = [
@@ -28,6 +36,10 @@ version = "0.1.0"
 dependencies = [
  "amdrive-core",
 ]
+
+[[package]]
+name = "amdrive-ptx"
+version = "0.1.0"
 
 [[package]]
 name = "amdrive-validation"

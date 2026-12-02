@@ -5,6 +5,8 @@ members = [
     "crates/amdrive-polaris",
     "crates/amdrive-memory",
     "crates/amdrive-validation",
+    "crates/amdrive-ptx",
+    "crates/amdrive-llvm",
     "crates/amdrive-cli",
 ]
 

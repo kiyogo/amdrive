@@ -1,0 +1,11 @@
+[package]
+name = "amdrive-ptx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "PTX lexer, parser, semantic validator, and LLVM IR lowerer targeting AMD amdgcn-amd-amdhsa (gfx803)"
+
+[lints]
+workspace = true

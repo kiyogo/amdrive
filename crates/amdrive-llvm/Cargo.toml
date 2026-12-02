@@ -1,0 +1,15 @@
+[package]
+name = "amdrive-llvm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "In-process LLVM AMDGPU (gfx803) code generator and ELF64 code object verifier"
+
+[dependencies]
+amdrive-core = { path = "../amdrive-core" }
+amdrive-ptx = { path = "../amdrive-ptx" }
+
+[lints]
+workspace = true
