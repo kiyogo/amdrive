@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! **DEVELOPMENT BACKEND (Non-Final)**: Linux AMDGPU DRM (`/dev/dri/renderD128`)
 //! VRAM Buffer Object allocator and live Polaris hardware discovery.
 //!

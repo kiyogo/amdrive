@@ -11,6 +11,7 @@ description = "Rust CUDA Driver API compatibility layer for amdrive targeting AM
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
+amdrive-codeobject = { path = "../amdrive-codeobject" }
 amdrive-core = { path = "../amdrive-core" }
 amdrive-llvm = { path = "../amdrive-llvm" }
 amdrive-memory = { path = "../amdrive-memory" }

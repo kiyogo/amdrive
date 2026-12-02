@@ -36,6 +36,7 @@ pub enum CUresult {
     CUDA_ERROR_INVALID_HANDLE = 400,
     CUDA_ERROR_NOT_FOUND = 500,
     CUDA_ERROR_NOT_READY = 600,
+    CUDA_ERROR_LAUNCH_FAILED = 719,
     CUDA_ERROR_NOT_SUPPORTED = 801,
     CUDA_ERROR_UNKNOWN = 999,
 }
@@ -57,6 +58,7 @@ impl CUresult {
             Self::CUDA_ERROR_INVALID_HANDLE => b"CUDA_ERROR_INVALID_HANDLE\0",
             Self::CUDA_ERROR_NOT_FOUND => b"CUDA_ERROR_NOT_FOUND\0",
             Self::CUDA_ERROR_NOT_READY => b"CUDA_ERROR_NOT_READY\0",
+            Self::CUDA_ERROR_LAUNCH_FAILED => b"CUDA_ERROR_LAUNCH_FAILED\0",
             Self::CUDA_ERROR_NOT_SUPPORTED => b"CUDA_ERROR_NOT_SUPPORTED\0",
             Self::CUDA_ERROR_UNKNOWN => b"CUDA_ERROR_UNKNOWN\0",
         }
@@ -80,6 +82,7 @@ impl CUresult {
             Self::CUDA_ERROR_INVALID_HANDLE => b"invalid resource handle\0",
             Self::CUDA_ERROR_NOT_FOUND => b"named symbol not found\0",
             Self::CUDA_ERROR_NOT_READY => b"device not ready\0",
+            Self::CUDA_ERROR_LAUNCH_FAILED => b"unspecified launch failure\0",
             Self::CUDA_ERROR_NOT_SUPPORTED => b"operation not supported\0",
             Self::CUDA_ERROR_UNKNOWN => b"unknown error\0",
         }
