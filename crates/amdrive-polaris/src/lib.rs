@@ -8,9 +8,15 @@
 //! - `torvalds/linux@693c2e04`: `amdgpu_drv.c`, `gmc_v8_0.c`, `amdgpu_vm.h`, `vid.h`
 //! - `llvm/llvm-project@2158560a`: `ELF.h` (`EF_AMDGPU_MACH_AMDGCN_GFX803 = 0x2a`)
 
+pub mod fence;
+pub mod ih;
 pub mod pci;
 pub mod pm4;
 pub mod pm4_validator;
+pub mod recovery;
+pub mod ring;
+pub mod scheduler;
+pub mod ucode;
 pub mod vm;
 
 use amdrive_core::{

@@ -23,6 +23,9 @@ rust-obj:
 		-u amdrive_rust_validate_polaris_va \
 		-u amdrive_rust_wavefronts_per_block \
 		-u amdrive_rust_validate_compute_ib \
+		-u amdrive_rust_decode_ih_iv \
+		-u amdrive_rust_validate_ucode_common_hdr \
+		-u amdrive_rust_recovery_self_test \
 		$(RUST_LIB) \
 		-o $(PWD)/amdrive_kmod_rust.o_shipped
 	objcopy --remove-section=.llvmbc --remove-section=.llvmcmd --remove-section=.eh_frame \

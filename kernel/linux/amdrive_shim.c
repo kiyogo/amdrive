@@ -22,6 +22,9 @@ extern u64 amdrive_rust_encode_gmc8_pte(u64 phys_addr, u8 readable, u8 writable,
 extern int amdrive_rust_validate_polaris_va(u64 va, u64 len);
 extern int amdrive_rust_wavefronts_per_block(u32 bx, u32 by, u32 bz);
 extern int amdrive_rust_validate_compute_ib(const u32 *words, size_t len);
+extern u64 amdrive_rust_decode_ih_iv(u32 dw0, u32 dw1, u32 dw2, u32 dw3);
+extern int amdrive_rust_validate_ucode_common_hdr(const u8 *data, size_t len);
+extern int amdrive_rust_recovery_self_test(void);
 
 static bool allow_unsafe_bind = false;
 module_param(allow_unsafe_bind, bool, 0444);
@@ -76,10 +79,13 @@ static int __init amdrive_init(void)
     u64 pte = amdrive_rust_encode_gmc8_pte(0x100000000ULL, 1, 1, 1, 0);
     int va_ok = amdrive_rust_validate_polaris_va(0x10000ULL, 4096ULL);
     int waves = amdrive_rust_wavefronts_per_block(256, 1, 1);
+    u64 iv_eop = amdrive_rust_decode_ih_iv(181U, 0x1U, 0x00010203U, 0U);
+    int rec_ok = amdrive_rust_recovery_self_test();
 
-    if (cls != 2 || pte == 0 || va_ok != 0 || waves != 4) {
-        pr_err("amdrive: Rust no_std HAL self-check failed (cls=%d pte=%#llx va=%d waves=%d)\n",
-               cls, (unsigned long long)pte, va_ok, waves);
+    if (cls != 2 || pte == 0 || va_ok != 0 || waves != 4 || (iv_eop & (1ULL << 33)) == 0 ||
+        rec_ok != 0) {
+        pr_err("amdrive: Rust no_std HAL self-check failed (cls=%d pte=%#llx va=%d waves=%d iv=%#llx rec=%d)\n",
+               cls, (unsigned long long)pte, va_ok, waves, (unsigned long long)iv_eop, rec_ok);
         return -EINVAL;
     }
 
