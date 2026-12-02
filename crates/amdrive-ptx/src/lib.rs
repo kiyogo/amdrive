@@ -10,6 +10,7 @@
 
 pub mod ast;
 pub mod error;
+pub mod fatbin;
 pub mod lexer;
 pub mod llvm_ir;
 pub mod parser;

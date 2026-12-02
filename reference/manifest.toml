@@ -257,3 +257,21 @@ reused_components = []
 modifications = "External validation workload (Phase 11)."
 attribution = "GPL-3.0."
 license_compatibility = "COMPATIBLE (external test workload only)"
+
+[[reference]]
+name = "cuda-samples"
+url = "https://github.com/NVIDIA/cuda-samples"
+branch = "master"
+commit_sha = "0ec046d5e99d7214cc8e9fbac2cc1e66f3019878"
+commit_date = "2026-12-03"
+license = "BSD-3-Clause"
+collected_at = "2026-12-03"
+studied_components = [
+  "cpp/0_Introduction/vectorAddDrv/vectorAddDrv.cpp (unmodified Milestone C workload)",
+  "cpp/0_Introduction/matrixMulDrv/matrixMulDrv.cpp (unmodified Milestone C workload)",
+  "Common/helper_cuda_drvapi.h (CU_DEVICE_ATTRIBUTE_COMPUTE_MODE, CU_DEVICE_ATTRIBUTE_INTEGRATED, cuCtxCreate_v4, cuOccupancyMaxPotentialBlockSize)"
+]
+reused_components = []
+modifications = "External third-party CUDA Driver API validation workloads cloned transiently into /tmp/amdrive-cuda-samples and compiled 100% unmodified against dist/lib/libcuda.so.1; never vendored into amdrive."
+attribution = "BSD-3-Clause (NVIDIA CORPORATION)."
+license_compatibility = "COMPATIBLE (BSD-3-Clause external validation workload)"

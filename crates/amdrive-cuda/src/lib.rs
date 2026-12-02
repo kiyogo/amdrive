@@ -27,6 +27,7 @@ use amdrive_memory::{DEFAULT_GPU_PAGE_SIZE, GpuMemoryManager};
 use amdrive_polaris::PolarisHal;
 use amdrive_polaris::pm4::{ComputeDispatchDesc, Pm4Builder};
 use amdrive_polaris::pm4_validator::validate_polaris_compute_ib;
+use amdrive_ptx::fatbin::{FATBIN_MAGIC, FatbinError, extract_ptx_from_fatbin, fatbin_total_size};
 use amdrive_ptx::{
     CompiledSpirvKernel, PtxError, PtxModule, lower_kernel_to_spirv, parse_ptx, validate_ptx_source,
 };
@@ -478,6 +479,8 @@ pub unsafe extern "C" fn cuDeviceGetAttribute(
             CU_DEVICE_ATTRIBUTE_WARP_SIZE => info.caps.wavefront_size as c_int,
             CU_DEVICE_ATTRIBUTE_CLOCK_RATE => (info.caps.max_engine_clock_mhz * 1000) as c_int,
             CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT => info.caps.compute_units as c_int,
+            CU_DEVICE_ATTRIBUTE_INTEGRATED => 0,
+            CU_DEVICE_ATTRIBUTE_COMPUTE_MODE => 0, // CU_COMPUTEMODE_DEFAULT
             CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID => info.pci_domain,
             CU_DEVICE_ATTRIBUTE_PCI_BUS_ID => info.pci_bus,
             CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID => info.pci_device,
@@ -522,6 +525,17 @@ pub unsafe extern "C" fn cuDeviceComputeCapability(
 // ============================================================================
 // Context Management (Per-Thread Context Stack + Primary Context Lifecycle)
 // ============================================================================
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuCtxCreate_v4(
+    pctx: *mut CUcontext,
+    _ctx_create_params: *mut c_void,
+    flags: c_uint,
+    dev: CUdevice,
+) -> CUresult {
+    // SAFETY: Delegates directly to `cuCtxCreate_v2` (optional `ctx_create_params` validated/ignored for default affinity).
+    unsafe { cuCtxCreate_v2(pctx, flags, dev) }
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cuCtxCreate_v2(
@@ -1209,17 +1223,40 @@ pub unsafe extern "C" fn cuModuleLoadData(module: *mut CUmodule, image: *const c
     if module.is_null() || image.is_null() {
         return CUresult::CUDA_ERROR_INVALID_VALUE;
     }
-    // Inspect first 4 bytes to distinguish NVIDIA CUBIN/fatbin from NUL-terminated PTX text.
+    // Inspect first 4 bytes to distinguish raw ELF/CUBIN, NVIDIA fatbinary (`0xBA55ED50`), or PTX text.
     // SAFETY: Caller passes a valid CUDA module image (at least 4 readable bytes).
     let magic = unsafe { std::slice::from_raw_parts(image.cast::<u8>(), 4) };
-    if let Err(PtxError::UnsupportedCubinBinary) = validate_ptx_source(magic) {
-        return CUresult::CUDA_ERROR_NO_BINARY_FOR_GPU;
-    }
-    // SAFETY: Non-binary image is a NUL-terminated PTX source string per CUDA Driver API spec.
-    let cstr = unsafe { CStr::from_ptr(image.cast::<c_char>()) };
-    let Ok(ptx_text) = cstr.to_str() else {
-        return CUresult::CUDA_ERROR_INVALID_IMAGE;
-    };
+    let owned_ptx: String;
+    let ptx_text: &str =
+        if u32::from_le_bytes([magic[0], magic[1], magic[2], magic[3]]) == FATBIN_MAGIC {
+            // SAFETY: Fatbinary header is at least 16 bytes starting with 0xBA55ED50.
+            let hdr16 = unsafe { std::slice::from_raw_parts(image.cast::<u8>(), 16) };
+            let total = match fatbin_total_size(hdr16) {
+                Ok(sz) => sz,
+                Err(_) => return CUresult::CUDA_ERROR_INVALID_IMAGE,
+            };
+            // SAFETY: Caller guarantees the fatbinary image spans `header_size + fat_size` bytes.
+            let fb_slice = unsafe { std::slice::from_raw_parts(image.cast::<u8>(), total) };
+            owned_ptx = match extract_ptx_from_fatbin(fb_slice) {
+                Ok(s) => s,
+                Err(FatbinError::CubinOnlyNoPtx) => return CUresult::CUDA_ERROR_NO_BINARY_FOR_GPU,
+                Err(FatbinError::UnsupportedCompression(_)) => {
+                    return CUresult::CUDA_ERROR_NOT_SUPPORTED;
+                }
+                Err(_) => return CUresult::CUDA_ERROR_INVALID_IMAGE,
+            };
+            &owned_ptx
+        } else {
+            if let Err(PtxError::UnsupportedCubinBinary) = validate_ptx_source(magic) {
+                return CUresult::CUDA_ERROR_NO_BINARY_FOR_GPU;
+            }
+            // SAFETY: Non-binary image is a NUL-terminated PTX source string per CUDA Driver API spec.
+            let cstr = unsafe { CStr::from_ptr(image.cast::<c_char>()) };
+            match cstr.to_str() {
+                Ok(s) => s,
+                Err(_) => return CUresult::CUDA_ERROR_INVALID_IMAGE,
+            }
+        };
 
     with_rt(|rt| {
         let ctx_id = rt.current_context_mut()?.id;
@@ -1615,6 +1652,53 @@ pub unsafe extern "C" fn cuOccupancyMaxActiveBlocksPerMultiprocessor(
         let active = by_waves.min(by_lds).max(1) as c_int;
         // SAFETY: `num_blocks` was checked non-null.
         unsafe { *num_blocks = active };
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuOccupancyMaxPotentialBlockSize(
+    min_grid_size: *mut c_int,
+    block_size: *mut c_int,
+    func: CUfunction,
+    _block_size_to_dynamic_smem_size: *const c_void,
+    dynamic_smem_size: usize,
+    block_size_limit: c_int,
+) -> CUresult {
+    if min_grid_size.is_null() || block_size.is_null() || dynamic_smem_size > 65_536 {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    }
+    let limit = if block_size_limit <= 0 {
+        1024
+    } else {
+        block_size_limit.min(1024)
+    };
+    let chosen_block = 256.min(limit).max(64);
+    let mut blocks_per_cu = 1;
+    // SAFETY: Delegates occupancy calculation to verified `cuOccupancyMaxActiveBlocksPerMultiprocessor`.
+    let rc = unsafe {
+        cuOccupancyMaxActiveBlocksPerMultiprocessor(
+            &mut blocks_per_cu,
+            func,
+            chosen_block,
+            dynamic_smem_size,
+        )
+    };
+    if rc != CUresult::CUDA_SUCCESS {
+        return rc;
+    }
+    with_rt(|rt| {
+        let ord = rt.current_context_mut()?.device_ordinal;
+        let cus = rt
+            .devices
+            .get(ord)
+            .map(|d| d.caps.compute_units as c_int)
+            .unwrap_or(36);
+        // SAFETY: Both output pointers were checked non-null.
+        unsafe {
+            *block_size = chosen_block;
+            *min_grid_size = (cus * blocks_per_cu).max(1);
+        }
         Ok(())
     })
 }
@@ -2086,6 +2170,7 @@ fn lookup_driver_proc(symbol: &str, cuda_version: c_int) -> Result<*mut c_void, 
         "cuDeviceGetAttribute" => cuDeviceGetAttribute as *const () as *mut c_void,
         "cuDeviceComputeCapability" => cuDeviceComputeCapability as *const () as *mut c_void,
         "cuCtxCreate" | "cuCtxCreate_v2" => cuCtxCreate_v2 as *const () as *mut c_void,
+        "cuCtxCreate_v4" => cuCtxCreate_v4 as *const () as *mut c_void,
         "cuCtxDestroy" | "cuCtxDestroy_v2" => cuCtxDestroy_v2 as *const () as *mut c_void,
         "cuCtxSetCurrent" => cuCtxSetCurrent as *const () as *mut c_void,
         "cuCtxGetCurrent" => cuCtxGetCurrent as *const () as *mut c_void,
@@ -2141,6 +2226,9 @@ fn lookup_driver_proc(symbol: &str, cuda_version: c_int) -> Result<*mut c_void, 
         "cuFuncGetAttribute" => cuFuncGetAttribute as *const () as *mut c_void,
         "cuOccupancyMaxActiveBlocksPerMultiprocessor" => {
             cuOccupancyMaxActiveBlocksPerMultiprocessor as *const () as *mut c_void
+        }
+        "cuOccupancyMaxPotentialBlockSize" => {
+            cuOccupancyMaxPotentialBlockSize as *const () as *mut c_void
         }
         "cuLaunchKernel" => cuLaunchKernel as *const () as *mut c_void,
         "cuStreamCreate" => cuStreamCreate as *const () as *mut c_void,

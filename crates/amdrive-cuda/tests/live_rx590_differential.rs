@@ -752,9 +752,13 @@ fn full_rx590_milestone_a_differential_suite() {
                 cuModuleLoadData(&mut bad_mod, warp32_ptx.as_ptr().cast()),
                 CUresult::CUDA_ERROR_INVALID_PTX
             );
-            let fake_fatbin = 0xBA55_ED50u32.to_le_bytes();
+            // Valid 16-byte NVIDIA fatbinary header containing zero PTX entries -> NO_BINARY_FOR_GPU
+            let mut empty_fatbin = [0u8; 16];
+            empty_fatbin[0..4].copy_from_slice(&0xBA55_ED50u32.to_le_bytes());
+            empty_fatbin[4..6].copy_from_slice(&1u16.to_le_bytes());
+            empty_fatbin[6..8].copy_from_slice(&16u16.to_le_bytes());
             assert_eq!(
-                cuModuleLoadData(&mut bad_mod, fake_fatbin.as_ptr().cast()),
+                cuModuleLoadData(&mut bad_mod, empty_fatbin.as_ptr().cast()),
                 CUresult::CUDA_ERROR_NO_BINARY_FOR_GPU
             );
             let mut huge_ptr: CUdeviceptr = 0;
