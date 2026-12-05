@@ -9,6 +9,11 @@
 pub mod abi;
 mod driver_bridge;
 mod fatbin;
+mod graph;
+mod mempool;
+
+pub use graph::*;
+pub use mempool::*;
 
 use crate::abi::*;
 use crate::driver_bridge::*;
@@ -322,7 +327,12 @@ pub extern "C" fn cudaDeviceSynchronize() -> cudaError_t {
     if let Err(e) = ensure_primary_context() {
         return e;
     }
-    map_cu(cuCtxSynchronize())
+    let _ = graph::invalidate_capture_if_active(ptr::null_mut());
+    let rc = map_cu(cuCtxSynchronize());
+    if rc == cudaError_t::cudaSuccess {
+        mempool::trim_all_pools_to_threshold();
+    }
+    rc
 }
 
 #[unsafe(no_mangle)]
@@ -399,7 +409,7 @@ pub extern "C" fn cudaSetDeviceFlags(flags: c_uint) -> cudaError_t {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn cudaDeviceReset() -> cudaError_t {
-    let prev = {
+    let (prev, cur_dev) = {
         let Ok(mut st) = state().lock() else {
             return record_error(cudaError_t::cudaErrorUnknown);
         };
@@ -407,8 +417,10 @@ pub extern "C" fn cudaDeviceReset() -> cudaError_t {
             fb.loaded_modules.clear();
         }
         st.func_attr_overrides.clear();
-        st.retained_primary_device.take()
+        (st.retained_primary_device.take(), st.current_device)
     };
+    graph::on_device_reset();
+    mempool::reset_pools_for_device(cur_dev);
     if let Some(dev) = prev {
         return map_cu(cuDevicePrimaryCtxRelease_v2(dev));
     }
@@ -693,8 +705,7 @@ pub unsafe extern "C" fn cudaMemcpy(
     }
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn cudaMemcpyAsync(
+pub(crate) unsafe fn execute_memcpy_1d_direct(
     dst: *mut c_void,
     src: *const c_void,
     count: usize,
@@ -706,9 +717,6 @@ pub unsafe extern "C" fn cudaMemcpyAsync(
     }
     if dst.is_null() || src.is_null() {
         return record_error(cudaError_t::cudaErrorInvalidValue);
-    }
-    if let Err(e) = ensure_primary_context() {
-        return e;
     }
     match kind {
         cudaMemcpyKind::cudaMemcpyHostToHost => {
@@ -736,9 +744,26 @@ pub unsafe extern "C" fn cudaMemcpyAsync(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cudaMemcpy2DAsync(
+pub unsafe extern "C" fn cudaMemcpyAsync(
+    dst: *mut c_void,
+    src: *const c_void,
+    count: usize,
+    kind: cudaMemcpyKind,
+    stream: cudaStream_t,
+) -> cudaError_t {
+    if let Err(e) = ensure_primary_context() {
+        return e;
+    }
+    if let Some(rc) = graph::try_capture_memcpy_1d(dst, src, count, kind, stream) {
+        return rc;
+    }
+    // SAFETY: Caller guarantees pointer/count contract for `kind`.
+    unsafe { execute_memcpy_1d_direct(dst, src, count, kind, stream) }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn execute_memcpy_2d_direct(
     dst: *mut c_void,
     dpitch: usize,
     src: *const c_void,
@@ -753,9 +778,6 @@ pub unsafe extern "C" fn cudaMemcpy2DAsync(
     }
     if width > dpitch || width > spitch {
         return record_error(cudaError_t::cudaErrorInvalidPitchValue);
-    }
-    if let Err(e) = ensure_primary_context() {
-        return e;
     }
     if !stream.is_null() {
         let q = cuStreamQuery(stream);
@@ -789,7 +811,7 @@ pub unsafe extern "C" fn cudaMemcpy2DAsync(
             return record_error(cudaError_t::cudaErrorInvalidValue);
         };
         // SAFETY: Validated non-null pointers, contiguous layout, and valid stream.
-        return unsafe { cudaMemcpyAsync(dst, src, total, kind, stream) };
+        return unsafe { execute_memcpy_1d_direct(dst, src, total, kind, stream) };
     }
 
     match kind {
@@ -871,6 +893,30 @@ pub unsafe extern "C" fn cudaMemcpy2DAsync(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cudaMemcpy2DAsync(
+    dst: *mut c_void,
+    dpitch: usize,
+    src: *const c_void,
+    spitch: usize,
+    width: usize,
+    height: usize,
+    kind: cudaMemcpyKind,
+    stream: cudaStream_t,
+) -> cudaError_t {
+    if let Err(e) = ensure_primary_context() {
+        return e;
+    }
+    if let Some(rc) =
+        graph::try_capture_memcpy_2d(dst, dpitch, src, spitch, width, height, kind, stream)
+    {
+        return rc;
+    }
+    // SAFETY: Caller guarantees pitched buffer contracts.
+    unsafe { execute_memcpy_2d_direct(dst, dpitch, src, spitch, width, height, kind, stream) }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cudaMemcpy2D(
     dst: *mut c_void,
@@ -924,14 +970,17 @@ pub extern "C" fn cudaMemsetAsync(
     count: usize,
     stream: cudaStream_t,
 ) -> cudaError_t {
+    if let Err(e) = ensure_primary_context() {
+        return e;
+    }
+    if let Some(rc) = graph::try_capture_memset(dev_ptr, value, count, stream) {
+        return rc;
+    }
     if count == 0 {
         return cudaError_t::cudaSuccess;
     }
     if dev_ptr.is_null() {
         return record_error(cudaError_t::cudaErrorInvalidValue);
-    }
-    if let Err(e) = ensure_primary_context() {
-        return e;
     }
     map_cu(cuMemsetD8Async(
         dev_ptr as CUdeviceptr,
@@ -971,6 +1020,7 @@ pub extern "C" fn cudaStreamDestroy(stream: cudaStream_t) -> cudaError_t {
     if let Err(e) = ensure_primary_context() {
         return e;
     }
+    graph::on_stream_destroy(stream);
     map_cu(cuStreamDestroy_v2(stream))
 }
 
@@ -979,13 +1029,23 @@ pub extern "C" fn cudaStreamSynchronize(stream: cudaStream_t) -> cudaError_t {
     if let Err(e) = ensure_primary_context() {
         return e;
     }
-    map_cu(cuStreamSynchronize(stream))
+    if graph::invalidate_capture_if_active(stream) {
+        return record_error(cudaError_t::cudaErrorStreamCaptureUnsupported);
+    }
+    let rc = map_cu(cuStreamSynchronize(stream));
+    if rc == cudaError_t::cudaSuccess {
+        mempool::trim_all_pools_to_threshold();
+    }
+    rc
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn cudaStreamQuery(stream: cudaStream_t) -> cudaError_t {
     if let Err(e) = ensure_primary_context() {
         return e;
+    }
+    if graph::invalidate_capture_if_active(stream) {
+        return record_error(cudaError_t::cudaErrorStreamCaptureUnsupported);
     }
     map_cu(cuStreamQuery(stream))
 }
@@ -1001,6 +1061,9 @@ pub extern "C" fn cudaStreamWaitEvent(
     }
     if let Err(e) = ensure_primary_context() {
         return e;
+    }
+    if let Some(rc) = graph::try_capture_stream_wait_event(stream, event, flags) {
+        return rc;
     }
     map_cu(cuStreamWaitEvent(stream, event, flags))
 }
@@ -1047,6 +1110,9 @@ pub extern "C" fn cudaEventRecord(event: cudaEvent_t, stream: cudaStream_t) -> c
     if let Err(e) = ensure_primary_context() {
         return e;
     }
+    if let Some(rc) = graph::try_capture_event_record(event, stream) {
+        return rc;
+    }
     map_cu(cuEventRecord(event, stream))
 }
 
@@ -1055,7 +1121,11 @@ pub extern "C" fn cudaEventSynchronize(event: cudaEvent_t) -> cudaError_t {
     if let Err(e) = ensure_primary_context() {
         return e;
     }
-    map_cu(cuEventSynchronize(event))
+    let rc = map_cu(cuEventSynchronize(event));
+    if rc == cudaError_t::cudaSuccess {
+        mempool::trim_all_pools_to_threshold();
+    }
+    rc
 }
 
 #[unsafe(no_mangle)]
@@ -1557,6 +1627,10 @@ pub unsafe extern "C" fn cudaLaunchKernel(
     }
     if let Err(e) = ensure_primary_context() {
         return e;
+    }
+    if let Some(rc) = graph::try_capture_kernel(func, grid_dim, block_dim, args, shared_mem, stream)
+    {
+        return rc;
     }
     let resolved = match resolve_registered_kernel(func) {
         Ok(Some(hfunc)) => hfunc,

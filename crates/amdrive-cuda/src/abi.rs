@@ -121,6 +121,67 @@ pub const CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH: c_int = 37;
 pub const CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID: c_int = 50;
 pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
+pub const CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED: c_int = 102;
+pub const CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR_SUPPORTED: c_int = 103;
+pub const CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED: c_int = 115;
+
+/// CUDA Driver VMM handle (`CUmemGenericAllocationHandle_v1` = `unsigned long long`).
+pub type CUmemGenericAllocationHandle = u64;
+
+pub const CU_MEM_ALLOCATION_TYPE_INVALID: c_int = 0;
+pub const CU_MEM_ALLOCATION_TYPE_PINNED: c_int = 1;
+pub const CU_MEM_ALLOCATION_TYPE_MANAGED: c_int = 2;
+
+pub const CU_MEM_LOCATION_TYPE_INVALID: c_int = 0;
+pub const CU_MEM_LOCATION_TYPE_DEVICE: c_int = 1;
+pub const CU_MEM_LOCATION_TYPE_HOST: c_int = 2;
+pub const CU_MEM_LOCATION_TYPE_HOST_NUMA: c_int = 3;
+pub const CU_MEM_LOCATION_TYPE_HOST_NUMA_CURRENT: c_int = 4;
+
+pub const CU_MEM_HANDLE_TYPE_NONE: c_int = 0x0;
+pub const CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR: c_int = 0x1;
+pub const CU_MEM_HANDLE_TYPE_WIN32: c_int = 0x2;
+pub const CU_MEM_HANDLE_TYPE_WIN32_KMT: c_int = 0x4;
+
+pub const CU_MEM_ALLOC_GRANULARITY_MINIMUM: c_int = 0;
+pub const CU_MEM_ALLOC_GRANULARITY_RECOMMENDED: c_int = 1;
+
+pub const CU_MEM_ACCESS_FLAGS_PROT_NONE: c_int = 0;
+pub const CU_MEM_ACCESS_FLAGS_PROT_READ: c_int = 1;
+pub const CU_MEM_ACCESS_FLAGS_PROT_READWRITE: c_int = 3;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct CUmemLocation {
+    pub type_: c_int,
+    pub id: c_int,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct CUmemAllocationPropAllocFlags {
+    pub compressionType: u8,
+    pub gpuDirectRDMACapable: u8,
+    pub usage: u16,
+    pub reserved: [u8; 4],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct CUmemAllocationProp {
+    pub type_: c_int,
+    pub requestedHandleTypes: c_int,
+    pub location: CUmemLocation,
+    pub win32HandleMetaData: *mut c_void,
+    pub allocFlags: CUmemAllocationPropAllocFlags,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct CUmemAccessDesc {
+    pub location: CUmemLocation,
+    pub flags: c_int,
+}
 
 /// Honest reported driver compatibility level (CUDA 11.0 baseline target, never over-claimed).
 pub const AMDRIVE_REPORTED_CUDA_DRIVER_VERSION: c_int = 11000;
@@ -165,6 +226,11 @@ mod tests {
         assert_eq!(size_of::<CUfunction>(), 8);
         assert_eq!(size_of::<CUstream>(), 8);
         assert_eq!(size_of::<CUevent>(), 8);
+        assert_eq!(size_of::<CUmemGenericAllocationHandle>(), 8);
+        assert_eq!(size_of::<CUmemLocation>(), 8);
+        assert_eq!(size_of::<CUmemAllocationProp>(), 32);
+        assert_eq!(align_of::<CUmemAllocationProp>(), 8);
+        assert_eq!(size_of::<CUmemAccessDesc>(), 12);
         assert_eq!(CUresult::CUDA_SUCCESS as u32, 0);
         assert_eq!(CUresult::CUDA_ERROR_NOT_SUPPORTED as u32, 801);
         assert_eq!(CUresult::CUDA_ERROR_NO_BINARY_FOR_GPU as u32, 209);
