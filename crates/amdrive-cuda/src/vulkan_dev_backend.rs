@@ -106,7 +106,7 @@ const V12_FEAT_IDX_STORAGE_BUFFER_8BIT_ACCESS: usize = 2;
 const V12_FEAT_IDX_SHADER_BUFFER_INT64_ATOMICS: usize = 5;
 const V12_FEAT_IDX_SHADER_INT8: usize = 8;
 const V12_FEAT_IDX_BUFFER_DEVICE_ADDRESS: usize = 38;
-const LIMITS_OFFSET_TIMESTAMP_PERIOD: usize = 428;
+const LIMITS_OFFSET_TIMESTAMP_PERIOD: usize = 424;
 
 // 10-second fence timeout so GPU wait can never silently spin forever
 const FENCE_TIMEOUT_NS: u64 = 10_000_000_000;
@@ -148,7 +148,7 @@ struct VkInstanceCreateInfo {
     pp_enabled_extension_names: *const *const c_char,
 }
 
-#[repr(C)]
+#[repr(C, align(8))]
 struct VkPhysicalDeviceProperties {
     api_version: u32,
     driver_version: u32,
@@ -157,9 +157,20 @@ struct VkPhysicalDeviceProperties {
     device_type: u32,
     device_name: [c_char; 256],
     pipeline_cache_uuid: [u8; 16],
+    _pad_limits: u32,
     limits_raw: [u8; 504],
     sparse_raw: [u8; 20],
+    _pad_end: u32,
 }
+
+const _: () = assert!(std::mem::size_of::<VkPhysicalDeviceProperties>() == 824);
+const _: () = assert!(std::mem::align_of::<VkPhysicalDeviceProperties>() == 8);
+const _: () = assert!(std::mem::offset_of!(VkPhysicalDeviceProperties, limits_raw) == 296);
+const _: () = assert!(std::mem::offset_of!(VkPhysicalDeviceProperties, sparse_raw) == 800);
+const _: () = assert!(
+    std::mem::offset_of!(VkPhysicalDeviceProperties, limits_raw) + LIMITS_OFFSET_TIMESTAMP_PERIOD
+        == 720
+);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -3048,5 +3059,47 @@ unsafe fn emit_post_compute_barrier(api: &VkApi, cmd: VkCommandBuffer) {
             0,
             ptr::null(),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vk_physical_device_properties_abi_layout_and_timestamp_period() {
+        assert_eq!(std::mem::size_of::<VkPhysicalDeviceProperties>(), 824);
+        assert_eq!(std::mem::align_of::<VkPhysicalDeviceProperties>(), 8);
+        assert_eq!(
+            std::mem::offset_of!(VkPhysicalDeviceProperties, limits_raw),
+            296
+        );
+        assert_eq!(
+            std::mem::offset_of!(VkPhysicalDeviceProperties, sparse_raw),
+            800
+        );
+        assert_eq!(
+            std::mem::offset_of!(VkPhysicalDeviceProperties, limits_raw)
+                + LIMITS_OFFSET_TIMESTAMP_PERIOD,
+            720
+        );
+
+        // Regression check against stack buffer overflow in vkGetPhysicalDeviceProperties
+        // and accurate timestampPeriod extraction (40.0 ns on RX 590 GME RADV).
+        let _sparse = probe_device_sparse_vmm(0x1002, 0x67df);
+        if let Ok(vk) = DevelopmentVulkanComputeBackend::open(0x1002, 0x67df) {
+            assert!(
+                vk.timestamp_period_ns.is_finite()
+                    && vk.timestamp_period_ns > 0.0
+                    && vk.timestamp_period_ns < 1000.0,
+                "unexpected timestamp_period_ns={}",
+                vk.timestamp_period_ns
+            );
+            assert!(
+                (vk.timestamp_period_ns - 40.0).abs() < 1e-3,
+                "expected 40.0 ns timestampPeriod on RX 590 RADV, got {}",
+                vk.timestamp_period_ns
+            );
+        }
     }
 }
