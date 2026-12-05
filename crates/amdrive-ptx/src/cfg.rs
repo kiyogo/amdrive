@@ -439,7 +439,7 @@ impl ControlFlowGraph {
             }
         }
 
-        let is_irreducible = detect_irreducible_scc(&blocks, &reachable, &rpo);
+        let is_irreducible = detect_irreducible(&blocks, &reachable, &idom);
 
         Ok(Self {
             blocks,
@@ -453,92 +453,48 @@ impl ControlFlowGraph {
     }
 }
 
-fn detect_irreducible_scc(blocks: &[BasicBlock], reachable: &[bool], rpo: &[usize]) -> bool {
+/// Exact Hecht-Ullman irreducibility test: a flowgraph is reducible iff
+/// removing all natural back-edges `(u -> h where h dominates u)` leaves a DAG.
+fn detect_irreducible(blocks: &[BasicBlock], reachable: &[bool], idom: &[Option<usize>]) -> bool {
     let n = blocks.len();
-    let mut index = 0usize;
-    let mut indices = vec![usize::MAX; n];
-    let mut lowlink = vec![usize::MAX; n];
-    let mut on_stack = vec![false; n];
-    let mut stack = Vec::new();
-    let mut sccs: Vec<Vec<usize>> = Vec::new();
-
-    // Iterative Tarjan SCC to prevent stack overflow on large PTX kernels.
-    enum Frame {
-        Enter(usize),
-        Step(usize, usize),
-    }
-
-    for &start in rpo {
-        if !reachable[start] || indices[start] != usize::MAX {
-            continue;
+    let dominates = |a: usize, mut b: usize| -> bool {
+        if a == b {
+            return true;
         }
-        let mut call_stack = vec![Frame::Enter(start)];
-        while let Some(frame) = call_stack.pop() {
-            match frame {
-                Frame::Enter(v) => {
-                    indices[v] = index;
-                    lowlink[v] = index;
-                    index += 1;
-                    stack.push(v);
-                    on_stack[v] = true;
-                    call_stack.push(Frame::Step(v, 0));
-                }
-                Frame::Step(v, si) => {
-                    if si < blocks[v].succs.len() {
-                        let w = blocks[v].succs[si];
-                        call_stack.push(Frame::Step(v, si + 1));
-                        if reachable[w] {
-                            if indices[w] == usize::MAX {
-                                call_stack.push(Frame::Enter(w));
-                            } else if on_stack[w] {
-                                lowlink[v] = lowlink[v].min(indices[w]);
-                            }
-                        }
-                    } else {
-                        for &w in &blocks[v].succs {
-                            if reachable[w] && !on_stack[w] {
-                                // Only update from tree children whose lowlink completed: safe because
-                                // non-SCC children already popped have higher index and won't shrink lowlink.
-                            } else if reachable[w] {
-                                lowlink[v] = lowlink[v].min(lowlink[w]);
-                            }
-                        }
-                        // Also fold tree-child lowlinks directly via parent lookup when popping:
-                        if lowlink[v] == indices[v] {
-                            let mut comp = Vec::new();
-                            while let Some(w) = stack.pop() {
-                                on_stack[w] = false;
-                                comp.push(w);
-                                if w == v {
-                                    break;
-                                }
-                            }
-                            sccs.push(comp);
-                        }
-                    }
-                }
+        while let Some(d) = idom[b] {
+            if d == a {
+                return true;
             }
-        }
-    }
-
-    for comp in sccs {
-        if comp.len() < 2 {
-            continue;
-        }
-        let in_comp: BTreeSet<usize> = comp.iter().copied().collect();
-        let mut entry_nodes = 0usize;
-        for &node in &comp {
-            let has_outside_pred = node == 0
-                || blocks[node]
-                    .preds
-                    .iter()
-                    .any(|p| reachable[*p] && !in_comp.contains(p));
-            if has_outside_pred {
-                entry_nodes += 1;
-                if entry_nodes > 1 {
-                    return true;
-                }
+            if d == b {
+                break;
             }
+            b = d;
+        }
+        false
+    };
+
+    let mut color = vec![0u8; n]; // 0 = unvisited, 1 = on stack, 2 = finished
+    let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+    color[0] = 1;
+    while let Some((u, si)) = stack.last_mut() {
+        let u_id = *u;
+        let idx = *si;
+        if idx < blocks[u_id].succs.len() {
+            *si += 1;
+            let v = blocks[u_id].succs[idx];
+            if !reachable[v] || dominates(v, u_id) {
+                continue;
+            }
+            if color[v] == 1 {
+                return true;
+            }
+            if color[v] == 0 {
+                color[v] = 1;
+                stack.push((v, 0));
+            }
+        } else {
+            color[u_id] = 2;
+            stack.pop();
         }
     }
     false

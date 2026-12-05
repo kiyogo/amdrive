@@ -13,13 +13,15 @@
 //!   which Mesa RADV compiles to Polaris `ds_write_b32`/`ds_read_b32`/`s_barrier`.
 //! - Control flow recovers structured `OpSelectionMerge` and `OpLoopMerge` regions
 //!   from PTX basic blocks so barriers always execute in reconverged uniform control flow.
-//! - Rejects warp-32 PTX ops and irreducible unstructured CFGs explicitly.
+//! - Structurizes reducible CFGs natively (`OpLoopMerge` / `OpSelectionMerge`)
+//!   and uses an `OpSwitch` state-machine fallback only for genuinely irreducible
+//!   multi-entry CFGs; rejects unsupported warp-32 ops honestly.
 
 use crate::ast::{GlobalSpace, Instruction, KernelEntry, Operand, PtxModule, PtxType, Statement};
 use crate::cfg::{ControlFlowGraph, Terminator};
 use crate::error::{PtxError, PtxResult};
 use crate::parser::parse_ptx;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 // SPIR-V 1.5 Header constants
 const SPIRV_MAGIC: u32 = 0x0723_0203;
@@ -325,14 +327,6 @@ impl ValClass {
     }
 }
 
-#[derive(Clone, Copy)]
-struct LoopContext {
-    header_label: u32,
-    continue_label: u32,
-    exit_label: u32,
-    break_target_idx: usize,
-}
-
 struct SpirvBuilder {
     next_id: u32,
     uses_f64: bool,
@@ -441,7 +435,6 @@ struct SpirvBuilder {
     block_dim: [u32; 3],
     param_info: BTreeMap<String, (u32, PtxType)>,
     reg_vars: BTreeMap<String, (u32, PtxType)>,
-    label_indices: BTreeMap<String, usize>,
     terminated: bool,
 }
 
@@ -695,7 +688,6 @@ impl SpirvBuilder {
             block_dim,
             param_info: BTreeMap::new(),
             reg_vars: BTreeMap::new(),
-            label_indices: BTreeMap::new(),
             terminated: false,
         };
 
@@ -1105,32 +1097,26 @@ impl SpirvBuilder {
             b.var_local = Some(var_local);
         }
 
-        // 7. Collect register declarations (Function-scope OpVariables) and label indices
-        for (idx, stmt) in kernel.body.iter().enumerate() {
-            match stmt {
-                Statement::RegDecl(decl) => {
-                    let vc = ValClass::from_ptx(decl.ty)?;
-                    let ptr_ty = b.fn_ptr_type(vc);
-                    match decl.count {
-                        Some(n) => {
-                            for r in 0..n {
-                                let name = format!("{}{r}", decl.prefix);
-                                let vid = b.alloc_id();
-                                push_inst(&mut b.fn_vars, OP_VARIABLE, &[ptr_ty, vid, SC_FUNCTION]);
-                                b.reg_vars.insert(name, (vid, decl.ty));
-                            }
-                        }
-                        None => {
+        // 7. Collect register declarations (Function-scope OpVariables)
+        for stmt in &kernel.body {
+            if let Statement::RegDecl(decl) = stmt {
+                let vc = ValClass::from_ptx(decl.ty)?;
+                let ptr_ty = b.fn_ptr_type(vc);
+                match decl.count {
+                    Some(n) => {
+                        for r in 0..n {
+                            let name = format!("{}{r}", decl.prefix);
                             let vid = b.alloc_id();
                             push_inst(&mut b.fn_vars, OP_VARIABLE, &[ptr_ty, vid, SC_FUNCTION]);
-                            b.reg_vars.insert(decl.prefix.clone(), (vid, decl.ty));
+                            b.reg_vars.insert(name, (vid, decl.ty));
                         }
                     }
+                    None => {
+                        let vid = b.alloc_id();
+                        push_inst(&mut b.fn_vars, OP_VARIABLE, &[ptr_ty, vid, SC_FUNCTION]);
+                        b.reg_vars.insert(decl.prefix.clone(), (vid, decl.ty));
+                    }
                 }
-                Statement::Label(lbl) => {
-                    b.label_indices.insert(lbl.clone(), idx);
-                }
-                _ => {}
             }
         }
 
@@ -2924,21 +2910,1171 @@ impl SpirvBuilder {
         }
     }
 
-    fn find_back_edge(&self, stmts: &[Statement], label_idx: usize, end: usize) -> Option<usize> {
-        let Statement::Label(lbl) = &stmts[label_idx] else {
-            return None;
-        };
-        let mut last_back = None;
-        for (j, stmt) in stmts.iter().enumerate().take(end).skip(label_idx + 1) {
-            if let Statement::Inst(inst) = stmt
-                && inst.opcode == "bra"
-                && inst.guard.is_none()
-                && matches!(inst.operands.first(), Some(Operand::Symbol(t)) if t == lbl)
-            {
-                last_back = Some(j);
+    fn lower_block_stmts(&mut self, bb: &crate::cfg::BasicBlock) -> PtxResult<usize> {
+        let mut last_line = 0usize;
+        for stmt in &bb.stmts {
+            if self.terminated {
+                break;
+            }
+            match stmt {
+                Statement::Inst(inst) => {
+                    last_line = inst.line;
+                    self.lower_plain_inst(inst)?;
+                }
+                Statement::Call(c) => {
+                    last_line = c.line;
+                    self.lower_extern_call(c)?;
+                }
+                Statement::RegDecl(_)
+                | Statement::SharedDecl(_)
+                | Statement::LocalDecl(_)
+                | Statement::ParamDecl(_)
+                | Statement::Label(_) => {}
             }
         }
-        last_back
+        Ok(last_line)
+    }
+
+    fn lower_cfg_structured(&mut self, cfg: &ControlFlowGraph) -> PtxResult<()> {
+        struct LoopNest<'a> {
+            cfg: &'a ControlFlowGraph,
+            owner_loop: Vec<Option<usize>>,
+            parent_loop: BTreeMap<usize, Option<usize>>,
+        }
+
+        impl<'a> LoopNest<'a> {
+            fn new(cfg: &'a ControlFlowGraph) -> Self {
+                let n = cfg.blocks.len();
+                let mut owner_loop = vec![None; n];
+                for (b, slot) in owner_loop.iter_mut().enumerate() {
+                    if !cfg.reachable[b] {
+                        continue;
+                    }
+                    let mut best: Option<(usize, usize)> = None;
+                    for (&h, body) in &cfg.natural_loops {
+                        if body.contains(&b) && best.is_none_or(|(_, blen)| body.len() < blen) {
+                            best = Some((h, body.len()));
+                        }
+                    }
+                    *slot = best.map(|(h, _)| h);
+                }
+
+                let mut parent_loop = BTreeMap::new();
+                for (&h, h_body) in &cfg.natural_loops {
+                    let mut best: Option<(usize, usize)> = None;
+                    for (&p, p_body) in &cfg.natural_loops {
+                        if p != h
+                            && p_body.len() > h_body.len()
+                            && p_body.contains(&h)
+                            && best.is_none_or(|(_, blen)| p_body.len() < blen)
+                        {
+                            best = Some((p, p_body.len()));
+                        }
+                    }
+                    parent_loop.insert(h, best.map(|(p, _)| p));
+                }
+
+                Self {
+                    cfg,
+                    owner_loop,
+                    parent_loop,
+                }
+            }
+
+            fn item_in_scope(&self, b: usize, scope: Option<usize>) -> Option<usize> {
+                if let Some(sh) = scope
+                    && !self
+                        .cfg
+                        .natural_loops
+                        .get(&sh)
+                        .is_some_and(|body| body.contains(&b))
+                {
+                    return None;
+                }
+                let owner = self.owner_loop[b];
+                if owner == scope {
+                    return Some(b);
+                }
+                let mut c = owner?;
+                while let Some(&p) = self.parent_loop.get(&c) {
+                    if p == scope {
+                        return Some(c);
+                    }
+                    c = p?;
+                }
+                None
+            }
+
+            fn external_exits_of_loop(&self, h: usize) -> Vec<usize> {
+                let Some(body) = self.cfg.natural_loops.get(&h) else {
+                    return Vec::new();
+                };
+                let mut seen = BTreeSet::new();
+                let mut exits = Vec::new();
+                for &u in body {
+                    for &s in &self.cfg.blocks[u].succs {
+                        if !body.contains(&s) && self.cfg.reachable[s] && seen.insert(s) {
+                            exits.push(s);
+                        }
+                    }
+                }
+                exits
+            }
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        enum ScopeTarget {
+            Internal(usize),
+            ContinueLoop,
+            External(usize),
+            Return,
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum EmitStatus {
+            ReachedStop,
+            Terminated,
+        }
+
+        #[derive(Clone, Copy)]
+        struct ScopeRoutes {
+            scope_loop: Option<usize>,
+            cont_lbl: Option<u32>,
+            merge_lbl: Option<u32>,
+            exit_sel_var: Option<u32>,
+            stop_rep: Option<usize>,
+            stop_lbl: Option<u32>,
+        }
+
+        struct ScopeGraph {
+            rpo: Vec<usize>,
+            rpo_pos: BTreeMap<usize, usize>,
+            is_loop: BTreeMap<usize, bool>,
+            succs: BTreeMap<usize, Vec<usize>>,
+            ipdom: BTreeMap<usize, Option<usize>>,
+        }
+
+        fn classify_target(
+            nest: &LoopNest<'_>,
+            scope: Option<usize>,
+            target_bb: usize,
+        ) -> ScopeTarget {
+            if scope == Some(target_bb) {
+                return ScopeTarget::ContinueLoop;
+            }
+            match nest.item_in_scope(target_bb, scope) {
+                Some(rep) => ScopeTarget::Internal(rep),
+                None => ScopeTarget::External(target_bb),
+            }
+        }
+
+        fn build_scope_graph(
+            nest: &LoopNest<'_>,
+            scope: Option<usize>,
+            entry_rep: usize,
+        ) -> ScopeGraph {
+            let mut succs: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+            let mut is_loop: BTreeMap<usize, bool> = BTreeMap::new();
+            let mut visited = BTreeSet::new();
+            let mut postorder = Vec::new();
+
+            let mut stack: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+            visited.insert(entry_rep);
+
+            let compute_node = |rep: usize| -> (bool, Vec<usize>) {
+                let node_is_loop = scope != Some(rep) && nest.cfg.natural_loops.contains_key(&rep);
+                let mut raw_succs = Vec::new();
+                if node_is_loop {
+                    for ex in nest.external_exits_of_loop(rep) {
+                        if let ScopeTarget::Internal(srep) = classify_target(nest, scope, ex)
+                            && !raw_succs.contains(&srep)
+                        {
+                            raw_succs.push(srep);
+                        }
+                    }
+                } else {
+                    for &s in &nest.cfg.blocks[rep].succs {
+                        if nest.cfg.reachable[s]
+                            && let ScopeTarget::Internal(srep) = classify_target(nest, scope, s)
+                            && !raw_succs.contains(&srep)
+                        {
+                            raw_succs.push(srep);
+                        }
+                    }
+                }
+                (node_is_loop, raw_succs)
+            };
+
+            let (nl, rs) = compute_node(entry_rep);
+            is_loop.insert(entry_rep, nl);
+            succs.insert(entry_rep, rs.clone());
+            stack.push((entry_rep, 0, rs));
+
+            while let Some((rep, idx, node_succs)) = stack.last_mut() {
+                if *idx < node_succs.len() {
+                    let nxt = node_succs[*idx];
+                    *idx += 1;
+                    if visited.insert(nxt) {
+                        let (nl2, rs2) = compute_node(nxt);
+                        is_loop.insert(nxt, nl2);
+                        succs.insert(nxt, rs2.clone());
+                        stack.push((nxt, 0, rs2));
+                    }
+                } else {
+                    postorder.push(*rep);
+                    stack.pop();
+                }
+            }
+
+            postorder.reverse();
+            let rpo = postorder;
+            let k = rpo.len();
+            let mut rpo_pos = BTreeMap::new();
+            for (pos, &rep) in rpo.iter().enumerate() {
+                rpo_pos.insert(rep, pos);
+            }
+
+            // Determine which scope nodes can exit the scope (reach V_EXIT).
+            let mut reaches_exit = vec![false; k];
+            for pos in (0..k).rev() {
+                let rep = rpo[pos];
+                let has_exit_edge = if is_loop[&rep] {
+                    let exits = nest.external_exits_of_loop(rep);
+                    exits.is_empty()
+                        || exits.iter().any(|&ex| {
+                            !matches!(classify_target(nest, scope, ex), ScopeTarget::Internal(_))
+                        })
+                } else {
+                    match &nest.cfg.blocks[rep].term {
+                        Terminator::Return => true,
+                        Terminator::Jump(t) => {
+                            !matches!(classify_target(nest, scope, *t), ScopeTarget::Internal(_))
+                        }
+                        Terminator::CondJump {
+                            true_bb, false_bb, ..
+                        } => {
+                            !matches!(
+                                classify_target(nest, scope, *true_bb),
+                                ScopeTarget::Internal(_)
+                            ) || !matches!(
+                                classify_target(nest, scope, *false_bb),
+                                ScopeTarget::Internal(_)
+                            )
+                        }
+                    }
+                };
+                if has_exit_edge || succs[&rep].iter().any(|s| reaches_exit[rpo_pos[s]]) {
+                    reaches_exit[pos] = true;
+                }
+            }
+
+            // Compute immediate post-dominators via reverse-DAG Cooper-Harvey-Kennedy.
+            // Indices: 0..k are nodes in RPO; index k is virtual V_EXIT (reverse root, num = 0).
+            let rev_num = |idx: usize| -> usize { if idx == k { 0 } else { k - idx } };
+            let mut ipdom_idx: Vec<Option<usize>> = vec![None; k + 1];
+            ipdom_idx[k] = Some(k);
+
+            let intersect = |mut b1: usize, mut b2: usize, ipdom_idx: &[Option<usize>]| -> usize {
+                while b1 != b2 {
+                    while rev_num(b1) > rev_num(b2) {
+                        b1 = ipdom_idx[b1].unwrap_or(k);
+                    }
+                    while rev_num(b2) > rev_num(b1) {
+                        b2 = ipdom_idx[b2].unwrap_or(k);
+                    }
+                }
+                b1
+            };
+
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for pos in (0..k).rev() {
+                    if !reaches_exit[pos] {
+                        continue;
+                    }
+                    let rep = rpo[pos];
+                    let mut p_succs: Vec<usize> = succs[&rep]
+                        .iter()
+                        .filter_map(|s| {
+                            let sp = rpo_pos[s];
+                            reaches_exit[sp].then_some(sp)
+                        })
+                        .collect();
+                    let has_direct_vexit = if is_loop[&rep] {
+                        nest.external_exits_of_loop(rep).iter().any(|&ex| {
+                            !matches!(classify_target(nest, scope, ex), ScopeTarget::Internal(_))
+                        })
+                    } else {
+                        match &nest.cfg.blocks[rep].term {
+                            Terminator::Return => true,
+                            Terminator::Jump(t) => !matches!(
+                                classify_target(nest, scope, *t),
+                                ScopeTarget::Internal(_)
+                            ),
+                            Terminator::CondJump {
+                                true_bb, false_bb, ..
+                            } => {
+                                !matches!(
+                                    classify_target(nest, scope, *true_bb),
+                                    ScopeTarget::Internal(_)
+                                ) || !matches!(
+                                    classify_target(nest, scope, *false_bb),
+                                    ScopeTarget::Internal(_)
+                                )
+                            }
+                        }
+                    };
+                    if has_direct_vexit {
+                        p_succs.push(k);
+                    }
+                    let mut new_ip: Option<usize> = None;
+                    for sp in p_succs {
+                        if ipdom_idx[sp].is_none() {
+                            continue;
+                        }
+                        new_ip = Some(match new_ip {
+                            None => sp,
+                            Some(cur) => intersect(sp, cur, &ipdom_idx),
+                        });
+                    }
+                    if new_ip.is_some() && ipdom_idx[pos] != new_ip {
+                        ipdom_idx[pos] = new_ip;
+                        changed = true;
+                    }
+                }
+            }
+
+            let mut ipdom = BTreeMap::new();
+            for (pos, &rep) in rpo.iter().enumerate() {
+                ipdom.insert(
+                    rep,
+                    ipdom_idx[pos].and_then(|idx| (idx < k).then(|| rpo[idx])),
+                );
+            }
+
+            ScopeGraph {
+                rpo,
+                rpo_pos,
+                is_loop,
+                succs,
+                ipdom,
+            }
+        }
+
+        fn reachable_before(
+            graph: &ScopeGraph,
+            start: usize,
+            stop: Option<usize>,
+        ) -> BTreeSet<usize> {
+            let mut seen = BTreeSet::new();
+            if Some(start) == stop {
+                return seen;
+            }
+            let stop_pos = stop.and_then(|s| graph.rpo_pos.get(&s).copied());
+            let mut q = VecDeque::new();
+            seen.insert(start);
+            q.push_back(start);
+            while let Some(u) = q.pop_front() {
+                for &v in &graph.succs[&u] {
+                    if Some(v) == stop {
+                        continue;
+                    }
+                    if let Some(sp) = stop_pos
+                        && graph.rpo_pos[&v] >= sp
+                    {
+                        continue;
+                    }
+                    if seen.insert(v) {
+                        q.push_back(v);
+                    }
+                }
+            }
+            seen
+        }
+
+        fn emit_route_exit(
+            b: &mut SpirvBuilder,
+            target: ScopeTarget,
+            routes: ScopeRoutes,
+            line: usize,
+        ) -> PtxResult<()> {
+            match target {
+                ScopeTarget::Return => {
+                    push_inst(&mut b.fn_body, OP_RETURN, &[]);
+                    b.terminated = true;
+                }
+                ScopeTarget::ContinueLoop => {
+                    let cont = routes.cont_lbl.ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("internal missing loop continue label at line {line}"),
+                    })?;
+                    push_inst(&mut b.fn_body, OP_BRANCH, &[cont]);
+                    b.terminated = true;
+                }
+                ScopeTarget::External(raw_bb) => {
+                    let merge = routes.merge_lbl.ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("internal missing loop merge label at line {line}"),
+                    })?;
+                    if let Some(sv) = routes.exit_sel_var {
+                        let code_c = b.const_u32(raw_bb as u32);
+                        push_inst(&mut b.fn_body, OP_STORE, &[sv, code_c]);
+                    }
+                    push_inst(&mut b.fn_body, OP_BRANCH, &[merge]);
+                    b.terminated = true;
+                }
+                ScopeTarget::Internal(rep) => {
+                    if Some(rep) == routes.stop_rep
+                        && let Some(slbl) = routes.stop_lbl
+                    {
+                        push_inst(&mut b.fn_body, OP_BRANCH, &[slbl]);
+                        b.terminated = true;
+                    } else {
+                        return Err(PtxError::SemanticError {
+                            msg: format!(
+                                "internal unrouted internal branch to block {rep} at line {line}"
+                            ),
+                        });
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn emit_loop_scope(
+            b: &mut SpirvBuilder,
+            nest: &LoopNest<'_>,
+            h: usize,
+        ) -> PtxResult<(Vec<usize>, Option<u32>)> {
+            let exits = nest.external_exits_of_loop(h);
+            let exit_sel_var = if exits.len() > 1 {
+                let sv = b.alloc_id();
+                push_inst(
+                    &mut b.fn_vars,
+                    OP_VARIABLE,
+                    &[b.ptr_fn_u32, sv, SC_FUNCTION],
+                );
+                Some(sv)
+            } else {
+                None
+            };
+
+            let hdr_lbl = b.alloc_id();
+            let body_lbl = b.alloc_id();
+            let cont_lbl = b.alloc_id();
+            let merge_lbl = b.alloc_id();
+
+            push_inst(&mut b.fn_body, OP_BRANCH, &[hdr_lbl]);
+            push_inst(&mut b.fn_body, OP_LABEL, &[hdr_lbl]);
+            push_inst(&mut b.fn_body, OP_LOOP_MERGE, &[merge_lbl, cont_lbl, 0]);
+            push_inst(&mut b.fn_body, OP_BRANCH, &[body_lbl]);
+            push_inst(&mut b.fn_body, OP_LABEL, &[body_lbl]);
+            b.terminated = false;
+
+            let graph = build_scope_graph(nest, Some(h), h);
+            let routes = ScopeRoutes {
+                scope_loop: Some(h),
+                cont_lbl: Some(cont_lbl),
+                merge_lbl: Some(merge_lbl),
+                exit_sel_var,
+                stop_rep: None,
+                stop_lbl: None,
+            };
+            let st = emit_acyclic_region(b, nest, &graph, h, None, routes)?;
+            if st == EmitStatus::ReachedStop && !b.terminated {
+                push_inst(&mut b.fn_body, OP_BRANCH, &[cont_lbl]);
+            }
+
+            push_inst(&mut b.fn_body, OP_LABEL, &[cont_lbl]);
+            push_inst(&mut b.fn_body, OP_BRANCH, &[hdr_lbl]);
+            push_inst(&mut b.fn_body, OP_LABEL, &[merge_lbl]);
+            b.terminated = false;
+
+            Ok((exits, exit_sel_var))
+        }
+
+        struct LinearDagCtx<'a> {
+            nest: &'a LoopNest<'a>,
+            graph: &'a ScopeGraph,
+            routes: ScopeRoutes,
+            dag_nodes: &'a [usize],
+            pc_var: u32,
+            init_stored: bool,
+            init_t: Option<(u32, ScopeTarget)>,
+            init_f: Option<ScopeTarget>,
+            local_stop: Option<usize>,
+            line: usize,
+        }
+
+        fn emit_linearized_dag(
+            b: &mut SpirvBuilder,
+            ctx: LinearDagCtx<'_>,
+        ) -> PtxResult<EmitStatus> {
+            let LinearDagCtx {
+                nest,
+                graph,
+                routes,
+                dag_nodes,
+                pc_var,
+                init_stored,
+                init_t,
+                init_f,
+                local_stop,
+                line,
+            } = ctx;
+            const CODE_STOP: u32 = u32::MAX - 1;
+            const CODE_CONT: u32 = u32::MAX - 2;
+            const CODE_RET: u32 = u32::MAX - 3;
+
+            let mut ext_targets: Vec<ScopeTarget> = Vec::new();
+            let mut saw_stop = false;
+            let mut register_target = |t: ScopeTarget| {
+                if let ScopeTarget::Internal(r) = t {
+                    if Some(r) == local_stop {
+                        saw_stop = true;
+                    }
+                } else {
+                    if !ext_targets.contains(&t) {
+                        ext_targets.push(t);
+                    }
+                }
+            };
+            let encode_target = |t: ScopeTarget| -> u32 {
+                match t {
+                    ScopeTarget::Internal(r) if Some(r) == local_stop => CODE_STOP,
+                    ScopeTarget::Internal(r) => r as u32,
+                    ScopeTarget::ContinueLoop => CODE_CONT,
+                    ScopeTarget::Return => CODE_RET,
+                    ScopeTarget::External(raw_bb) => raw_bb as u32,
+                }
+            };
+
+            if !init_stored && let (Some((cond, ta)), Some(fa)) = (init_t, init_f) {
+                register_target(ta);
+                register_target(fa);
+                let tc = b.const_u32(encode_target(ta));
+                let fc = b.const_u32(encode_target(fa));
+                let next_pc = b.alloc_id();
+                push_inst(
+                    &mut b.fn_body,
+                    OP_SELECT,
+                    &[b.ty_u32, next_pc, cond, tc, fc],
+                );
+                push_inst(&mut b.fn_body, OP_STORE, &[pc_var, next_pc]);
+            }
+
+            for &node_rep in dag_nodes {
+                let run_lbl = b.alloc_id();
+                let after_lbl = b.alloc_id();
+                let pc_val = b.alloc_id();
+                push_inst(&mut b.fn_body, OP_LOAD, &[b.ty_u32, pc_val, pc_var]);
+                let me_c = b.const_u32(node_rep as u32);
+                let is_me = b.alloc_id();
+                push_inst(&mut b.fn_body, OP_IEQUAL, &[b.ty_bool, is_me, pc_val, me_c]);
+                push_inst(&mut b.fn_body, OP_SELECTION_MERGE, &[after_lbl, 0]);
+                push_inst(
+                    &mut b.fn_body,
+                    OP_BRANCH_CONDITIONAL,
+                    &[is_me, run_lbl, after_lbl],
+                );
+                push_inst(&mut b.fn_body, OP_LABEL, &[run_lbl]);
+                b.terminated = false;
+
+                if graph.is_loop[&node_rep] {
+                    let (exits, sel_var_opt) = emit_loop_scope(b, nest, node_rep)?;
+                    if exits.is_empty() {
+                        push_inst(&mut b.fn_body, OP_RETURN, &[]);
+                        b.terminated = true;
+                    } else if exits.len() == 1 {
+                        let ct = classify_target(nest, routes.scope_loop, exits[0]);
+                        register_target(ct);
+                        let cc = b.const_u32(encode_target(ct));
+                        push_inst(&mut b.fn_body, OP_STORE, &[pc_var, cc]);
+                        push_inst(&mut b.fn_body, OP_BRANCH, &[after_lbl]);
+                    } else {
+                        let sv = sel_var_opt.ok_or_else(|| PtxError::SemanticError {
+                            msg: "internal missing loop exit selector in DAG".to_string(),
+                        })?;
+                        // Map raw exit block IDs outside child loop into scope's PC codes
+                        for &ex_raw in &exits {
+                            let ct = classify_target(nest, routes.scope_loop, ex_raw);
+                            register_target(ct);
+                            let code = encode_target(ct);
+                            if code != ex_raw as u32 {
+                                let raw_c = b.const_u32(ex_raw as u32);
+                                let new_c = b.const_u32(code);
+                                let cur_s = b.alloc_id();
+                                push_inst(&mut b.fn_body, OP_LOAD, &[b.ty_u32, cur_s, sv]);
+                                let eq = b.alloc_id();
+                                push_inst(
+                                    &mut b.fn_body,
+                                    OP_IEQUAL,
+                                    &[b.ty_bool, eq, cur_s, raw_c],
+                                );
+                                let upd = b.alloc_id();
+                                push_inst(
+                                    &mut b.fn_body,
+                                    OP_SELECT,
+                                    &[b.ty_u32, upd, eq, new_c, cur_s],
+                                );
+                                push_inst(&mut b.fn_body, OP_STORE, &[sv, upd]);
+                            }
+                        }
+                        if sv != pc_var {
+                            let fin = b.alloc_id();
+                            push_inst(&mut b.fn_body, OP_LOAD, &[b.ty_u32, fin, sv]);
+                            push_inst(&mut b.fn_body, OP_STORE, &[pc_var, fin]);
+                        }
+                        push_inst(&mut b.fn_body, OP_BRANCH, &[after_lbl]);
+                    }
+                } else {
+                    let bb = &nest.cfg.blocks[node_rep];
+                    let b_line = b.lower_block_stmts(bb)?;
+                    if !b.terminated {
+                        match &bb.term {
+                            Terminator::Return => {
+                                register_target(ScopeTarget::Return);
+                                let rc = b.const_u32(CODE_RET);
+                                push_inst(&mut b.fn_body, OP_STORE, &[pc_var, rc]);
+                                push_inst(&mut b.fn_body, OP_BRANCH, &[after_lbl]);
+                            }
+                            Terminator::Jump(t) => {
+                                let ct = classify_target(nest, routes.scope_loop, *t);
+                                register_target(ct);
+                                let tc = b.const_u32(encode_target(ct));
+                                push_inst(&mut b.fn_body, OP_STORE, &[pc_var, tc]);
+                                push_inst(&mut b.fn_body, OP_BRANCH, &[after_lbl]);
+                            }
+                            Terminator::CondJump {
+                                guard,
+                                true_bb,
+                                false_bb,
+                            } => {
+                                let ct = classify_target(nest, routes.scope_loop, *true_bb);
+                                let cf = classify_target(nest, routes.scope_loop, *false_bb);
+                                register_target(ct);
+                                register_target(cf);
+                                let c = b.load_reg(&guard.reg, ValClass::Bool, b_line)?;
+                                let (ta, fa) = if guard.negated { (cf, ct) } else { (ct, cf) };
+                                let tc = b.const_u32(encode_target(ta));
+                                let fc = b.const_u32(encode_target(fa));
+                                let nxt = b.alloc_id();
+                                push_inst(&mut b.fn_body, OP_SELECT, &[b.ty_u32, nxt, c, tc, fc]);
+                                push_inst(&mut b.fn_body, OP_STORE, &[pc_var, nxt]);
+                                push_inst(&mut b.fn_body, OP_BRANCH, &[after_lbl]);
+                            }
+                        }
+                    }
+                }
+
+                push_inst(&mut b.fn_body, OP_LABEL, &[after_lbl]);
+                b.terminated = false;
+            }
+
+            for ext in &ext_targets {
+                let take_lbl = b.alloc_id();
+                let next_lbl = b.alloc_id();
+                let pc_val = b.alloc_id();
+                push_inst(&mut b.fn_body, OP_LOAD, &[b.ty_u32, pc_val, pc_var]);
+                let ec = b.const_u32(encode_target(*ext));
+                let is_ext = b.alloc_id();
+                push_inst(&mut b.fn_body, OP_IEQUAL, &[b.ty_bool, is_ext, pc_val, ec]);
+                push_inst(&mut b.fn_body, OP_SELECTION_MERGE, &[next_lbl, 0]);
+                push_inst(
+                    &mut b.fn_body,
+                    OP_BRANCH_CONDITIONAL,
+                    &[is_ext, take_lbl, next_lbl],
+                );
+                push_inst(&mut b.fn_body, OP_LABEL, &[take_lbl]);
+                b.terminated = false;
+                emit_route_exit(b, *ext, routes, line)?;
+                push_inst(&mut b.fn_body, OP_LABEL, &[next_lbl]);
+                b.terminated = false;
+            }
+
+            if saw_stop || ext_targets.is_empty() {
+                Ok(EmitStatus::ReachedStop)
+            } else {
+                // Every path in this DAG exited via `ext_targets`; `next_lbl` is unreachable.
+                push_inst(&mut b.fn_body, OP_RETURN, &[]);
+                b.terminated = true;
+                Ok(EmitStatus::Terminated)
+            }
+        }
+
+        fn emit_acyclic_region(
+            b: &mut SpirvBuilder,
+            nest: &LoopNest<'_>,
+            graph: &ScopeGraph,
+            entry_rep: usize,
+            stop_rep: Option<usize>,
+            routes: ScopeRoutes,
+        ) -> PtxResult<EmitStatus> {
+            let mut cur = entry_rep;
+            loop {
+                if Some(cur) == stop_rep {
+                    return Ok(EmitStatus::ReachedStop);
+                }
+
+                if graph.is_loop[&cur] {
+                    let (exits, sel_var_opt) = emit_loop_scope(b, nest, cur)?;
+                    if exits.is_empty() {
+                        return Ok(EmitStatus::Terminated);
+                    }
+                    if exits.len() == 1 {
+                        let ct = classify_target(nest, routes.scope_loop, exits[0]);
+                        match ct {
+                            ScopeTarget::Internal(next_rep) => {
+                                cur = next_rep;
+                                continue;
+                            }
+                            other => {
+                                emit_route_exit(b, other, routes, 0)?;
+                                return Ok(EmitStatus::Terminated);
+                            }
+                        }
+                    }
+                    let sv = sel_var_opt.ok_or_else(|| PtxError::SemanticError {
+                        msg: "internal missing multi-exit loop selector".to_string(),
+                    })?;
+                    let mut dag_set = BTreeSet::new();
+                    for &ex in &exits {
+                        if let ScopeTarget::Internal(r) =
+                            classify_target(nest, routes.scope_loop, ex)
+                            && Some(r) != stop_rep
+                        {
+                            dag_set.extend(reachable_before(graph, r, stop_rep));
+                        }
+                    }
+                    let dag_nodes: Vec<usize> = graph
+                        .rpo
+                        .iter()
+                        .copied()
+                        .filter(|r| dag_set.contains(r))
+                        .collect();
+                    // Map raw exit BB IDs outside child loop into scope DAG codes when needed
+                    let mut pre_codes = Vec::new();
+                    for &ex in &exits {
+                        let ct = classify_target(nest, routes.scope_loop, ex);
+                        if let ScopeTarget::Internal(r) = ct
+                            && Some(r) == stop_rep
+                        {
+                            pre_codes.push((ex, u32::MAX - 1));
+                        } else if matches!(ct, ScopeTarget::ContinueLoop) {
+                            pre_codes.push((ex, u32::MAX - 2));
+                        } else if let ScopeTarget::Internal(r) = ct
+                            && r != ex
+                        {
+                            pre_codes.push((ex, r as u32));
+                        }
+                    }
+                    for (ex_raw, new_code) in pre_codes {
+                        let raw_c = b.const_u32(ex_raw as u32);
+                        let new_c = b.const_u32(new_code);
+                        let cur_s = b.alloc_id();
+                        push_inst(&mut b.fn_body, OP_LOAD, &[b.ty_u32, cur_s, sv]);
+                        let eq = b.alloc_id();
+                        push_inst(&mut b.fn_body, OP_IEQUAL, &[b.ty_bool, eq, cur_s, raw_c]);
+                        let upd = b.alloc_id();
+                        push_inst(
+                            &mut b.fn_body,
+                            OP_SELECT,
+                            &[b.ty_u32, upd, eq, new_c, cur_s],
+                        );
+                        push_inst(&mut b.fn_body, OP_STORE, &[sv, upd]);
+                    }
+                    return emit_linearized_dag(
+                        b,
+                        LinearDagCtx {
+                            nest,
+                            graph,
+                            routes,
+                            dag_nodes: &dag_nodes,
+                            pc_var: sv,
+                            init_stored: true,
+                            init_t: None,
+                            init_f: None,
+                            local_stop: stop_rep,
+                            line: 0,
+                        },
+                    );
+                }
+
+                let bb = &nest.cfg.blocks[cur];
+                let last_line = b.lower_block_stmts(bb)?;
+                if b.terminated {
+                    return Ok(EmitStatus::Terminated);
+                }
+
+                match &bb.term {
+                    Terminator::Return => {
+                        push_inst(&mut b.fn_body, OP_RETURN, &[]);
+                        b.terminated = true;
+                        return Ok(EmitStatus::Terminated);
+                    }
+                    Terminator::Jump(t) => match classify_target(nest, routes.scope_loop, *t) {
+                        ScopeTarget::Internal(next_rep) => {
+                            cur = next_rep;
+                            continue;
+                        }
+                        other => {
+                            emit_route_exit(b, other, routes, last_line)?;
+                            return Ok(EmitStatus::Terminated);
+                        }
+                    },
+                    Terminator::CondJump {
+                        guard,
+                        true_bb,
+                        false_bb,
+                    } => {
+                        let ct = classify_target(nest, routes.scope_loop, *true_bb);
+                        let cf = classify_target(nest, routes.scope_loop, *false_bb);
+                        if ct == cf {
+                            match ct {
+                                ScopeTarget::Internal(next_rep) => {
+                                    cur = next_rep;
+                                    continue;
+                                }
+                                other => {
+                                    emit_route_exit(b, other, routes, last_line)?;
+                                    return Ok(EmitStatus::Terminated);
+                                }
+                            }
+                        }
+
+                        let cond = b.load_reg(&guard.reg, ValClass::Bool, last_line)?;
+                        let (t_arm, f_arm) = if guard.negated { (cf, ct) } else { (ct, cf) };
+
+                        let is_stop = |arm: ScopeTarget| matches!(arm, ScopeTarget::Internal(r) if Some(r) == stop_rep);
+                        let is_active_int = |arm: ScopeTarget| -> Option<usize> {
+                            match arm {
+                                ScopeTarget::Internal(r) if Some(r) != stop_rep => Some(r),
+                                _ => None,
+                            }
+                        };
+
+                        match (is_active_int(t_arm), is_active_int(f_arm)) {
+                            (None, None) => {
+                                if is_stop(t_arm) {
+                                    let f_blk = b.alloc_id();
+                                    let after = b.alloc_id();
+                                    push_inst(&mut b.fn_body, OP_SELECTION_MERGE, &[after, 0]);
+                                    push_inst(
+                                        &mut b.fn_body,
+                                        OP_BRANCH_CONDITIONAL,
+                                        &[cond, after, f_blk],
+                                    );
+                                    push_inst(&mut b.fn_body, OP_LABEL, &[f_blk]);
+                                    b.terminated = false;
+                                    emit_route_exit(b, f_arm, routes, last_line)?;
+                                    push_inst(&mut b.fn_body, OP_LABEL, &[after]);
+                                    b.terminated = false;
+                                    return Ok(EmitStatus::ReachedStop);
+                                } else if is_stop(f_arm) {
+                                    let t_blk = b.alloc_id();
+                                    let after = b.alloc_id();
+                                    push_inst(&mut b.fn_body, OP_SELECTION_MERGE, &[after, 0]);
+                                    push_inst(
+                                        &mut b.fn_body,
+                                        OP_BRANCH_CONDITIONAL,
+                                        &[cond, t_blk, after],
+                                    );
+                                    push_inst(&mut b.fn_body, OP_LABEL, &[t_blk]);
+                                    b.terminated = false;
+                                    emit_route_exit(b, t_arm, routes, last_line)?;
+                                    push_inst(&mut b.fn_body, OP_LABEL, &[after]);
+                                    b.terminated = false;
+                                    return Ok(EmitStatus::ReachedStop);
+                                } else {
+                                    let t_blk = b.alloc_id();
+                                    let f_blk = b.alloc_id();
+                                    let dead_merge = b.alloc_id();
+                                    push_inst(&mut b.fn_body, OP_SELECTION_MERGE, &[dead_merge, 0]);
+                                    push_inst(
+                                        &mut b.fn_body,
+                                        OP_BRANCH_CONDITIONAL,
+                                        &[cond, t_blk, f_blk],
+                                    );
+                                    push_inst(&mut b.fn_body, OP_LABEL, &[t_blk]);
+                                    b.terminated = false;
+                                    emit_route_exit(b, t_arm, routes, last_line)?;
+                                    push_inst(&mut b.fn_body, OP_LABEL, &[f_blk]);
+                                    b.terminated = false;
+                                    emit_route_exit(b, f_arm, routes, last_line)?;
+                                    push_inst(&mut b.fn_body, OP_LABEL, &[dead_merge]);
+                                    push_inst(&mut b.fn_body, OP_RETURN, &[]);
+                                    b.terminated = true;
+                                    return Ok(EmitStatus::Terminated);
+                                }
+                            }
+                            (Some(arm_rep), None) | (None, Some(arm_rep)) => {
+                                let int_is_true = is_active_int(t_arm).is_some();
+                                let other = if int_is_true { f_arm } else { t_arm };
+                                if is_stop(other) {
+                                    let arm_lbl = b.alloc_id();
+                                    let merge_lbl = b.alloc_id();
+                                    push_inst(&mut b.fn_body, OP_SELECTION_MERGE, &[merge_lbl, 0]);
+                                    if int_is_true {
+                                        push_inst(
+                                            &mut b.fn_body,
+                                            OP_BRANCH_CONDITIONAL,
+                                            &[cond, arm_lbl, merge_lbl],
+                                        );
+                                    } else {
+                                        push_inst(
+                                            &mut b.fn_body,
+                                            OP_BRANCH_CONDITIONAL,
+                                            &[cond, merge_lbl, arm_lbl],
+                                        );
+                                    }
+                                    push_inst(&mut b.fn_body, OP_LABEL, &[arm_lbl]);
+                                    b.terminated = false;
+                                    let inner_routes = ScopeRoutes {
+                                        stop_rep,
+                                        stop_lbl: Some(merge_lbl),
+                                        ..routes
+                                    };
+                                    let st = emit_acyclic_region(
+                                        b,
+                                        nest,
+                                        graph,
+                                        arm_rep,
+                                        stop_rep,
+                                        inner_routes,
+                                    )?;
+                                    if st == EmitStatus::ReachedStop && !b.terminated {
+                                        push_inst(&mut b.fn_body, OP_BRANCH, &[merge_lbl]);
+                                    }
+                                    push_inst(&mut b.fn_body, OP_LABEL, &[merge_lbl]);
+                                    b.terminated = false;
+                                    return Ok(EmitStatus::ReachedStop);
+                                } else {
+                                    let ext_lbl = b.alloc_id();
+                                    let cont_lbl = b.alloc_id();
+                                    push_inst(&mut b.fn_body, OP_SELECTION_MERGE, &[cont_lbl, 0]);
+                                    if int_is_true {
+                                        push_inst(
+                                            &mut b.fn_body,
+                                            OP_BRANCH_CONDITIONAL,
+                                            &[cond, cont_lbl, ext_lbl],
+                                        );
+                                    } else {
+                                        push_inst(
+                                            &mut b.fn_body,
+                                            OP_BRANCH_CONDITIONAL,
+                                            &[cond, ext_lbl, cont_lbl],
+                                        );
+                                    }
+                                    push_inst(&mut b.fn_body, OP_LABEL, &[ext_lbl]);
+                                    b.terminated = false;
+                                    emit_route_exit(b, other, routes, last_line)?;
+                                    push_inst(&mut b.fn_body, OP_LABEL, &[cont_lbl]);
+                                    b.terminated = false;
+                                    cur = arm_rep;
+                                    continue;
+                                }
+                            }
+                            (Some(t_rep), Some(f_rep)) => {
+                                let m = graph.ipdom.get(&cur).copied().flatten();
+                                let local_stop = match (m, stop_rep) {
+                                    (Some(mi), Some(si)) => {
+                                        if graph.rpo_pos[&mi] <= graph.rpo_pos[&si] {
+                                            Some(mi)
+                                        } else {
+                                            Some(si)
+                                        }
+                                    }
+                                    (Some(mi), None) => Some(mi),
+                                    (None, s) => s,
+                                };
+
+                                if Some(t_rep) == local_stop || Some(f_rep) == local_stop {
+                                    let t_is_skip = Some(t_rep) == local_stop;
+                                    let arm_rep = if t_is_skip { f_rep } else { t_rep };
+                                    let arm_lbl = b.alloc_id();
+                                    let merge_lbl = b.alloc_id();
+                                    push_inst(&mut b.fn_body, OP_SELECTION_MERGE, &[merge_lbl, 0]);
+                                    if t_is_skip {
+                                        push_inst(
+                                            &mut b.fn_body,
+                                            OP_BRANCH_CONDITIONAL,
+                                            &[cond, merge_lbl, arm_lbl],
+                                        );
+                                    } else {
+                                        push_inst(
+                                            &mut b.fn_body,
+                                            OP_BRANCH_CONDITIONAL,
+                                            &[cond, arm_lbl, merge_lbl],
+                                        );
+                                    }
+                                    push_inst(&mut b.fn_body, OP_LABEL, &[arm_lbl]);
+                                    b.terminated = false;
+                                    let inner_routes = ScopeRoutes {
+                                        stop_rep: local_stop,
+                                        stop_lbl: Some(merge_lbl),
+                                        ..routes
+                                    };
+                                    let st = emit_acyclic_region(
+                                        b,
+                                        nest,
+                                        graph,
+                                        arm_rep,
+                                        local_stop,
+                                        inner_routes,
+                                    )?;
+                                    if st == EmitStatus::ReachedStop && !b.terminated {
+                                        push_inst(&mut b.fn_body, OP_BRANCH, &[merge_lbl]);
+                                    }
+                                    push_inst(&mut b.fn_body, OP_LABEL, &[merge_lbl]);
+                                    b.terminated = false;
+                                    if local_stop == stop_rep {
+                                        return Ok(EmitStatus::ReachedStop);
+                                    }
+                                    cur = local_stop.ok_or_else(|| PtxError::SemanticError {
+                                        msg: "internal missing local_stop".to_string(),
+                                    })?;
+                                    continue;
+                                }
+
+                                let reach_t = reachable_before(graph, t_rep, local_stop);
+                                let reach_f = reachable_before(graph, f_rep, local_stop);
+                                if reach_t.is_disjoint(&reach_f) {
+                                    let t_lbl = b.alloc_id();
+                                    let f_lbl = b.alloc_id();
+                                    let merge_lbl = b.alloc_id();
+                                    push_inst(&mut b.fn_body, OP_SELECTION_MERGE, &[merge_lbl, 0]);
+                                    push_inst(
+                                        &mut b.fn_body,
+                                        OP_BRANCH_CONDITIONAL,
+                                        &[cond, t_lbl, f_lbl],
+                                    );
+
+                                    let inner_routes = ScopeRoutes {
+                                        stop_rep: local_stop,
+                                        stop_lbl: Some(merge_lbl),
+                                        ..routes
+                                    };
+                                    push_inst(&mut b.fn_body, OP_LABEL, &[t_lbl]);
+                                    b.terminated = false;
+                                    let st_t = emit_acyclic_region(
+                                        b,
+                                        nest,
+                                        graph,
+                                        t_rep,
+                                        local_stop,
+                                        inner_routes,
+                                    )?;
+                                    if st_t == EmitStatus::ReachedStop && !b.terminated {
+                                        push_inst(&mut b.fn_body, OP_BRANCH, &[merge_lbl]);
+                                    }
+
+                                    push_inst(&mut b.fn_body, OP_LABEL, &[f_lbl]);
+                                    b.terminated = false;
+                                    let st_f = emit_acyclic_region(
+                                        b,
+                                        nest,
+                                        graph,
+                                        f_rep,
+                                        local_stop,
+                                        inner_routes,
+                                    )?;
+                                    if st_f == EmitStatus::ReachedStop && !b.terminated {
+                                        push_inst(&mut b.fn_body, OP_BRANCH, &[merge_lbl]);
+                                    }
+
+                                    push_inst(&mut b.fn_body, OP_LABEL, &[merge_lbl]);
+                                    b.terminated = false;
+                                    if st_t == EmitStatus::Terminated
+                                        && st_f == EmitStatus::Terminated
+                                    {
+                                        if let Some(ls) = local_stop
+                                            && Some(ls) != stop_rep
+                                        {
+                                            cur = ls;
+                                            continue;
+                                        }
+                                        push_inst(&mut b.fn_body, OP_RETURN, &[]);
+                                        b.terminated = true;
+                                        return Ok(EmitStatus::Terminated);
+                                    }
+                                    if local_stop == stop_rep {
+                                        return Ok(EmitStatus::ReachedStop);
+                                    }
+                                    cur = local_stop.ok_or_else(|| PtxError::SemanticError {
+                                        msg: "internal missing local_stop".to_string(),
+                                    })?;
+                                    continue;
+                                }
+
+                                // Overlapping short-circuit diamond DAG between `cur` and `local_stop`:
+                                // emit each node once in topological order with `OpSelectionMerge`,
+                                // preserving full lockstep reconvergence at every shared join block.
+                                let dag_set: BTreeSet<usize> =
+                                    reach_t.union(&reach_f).copied().collect();
+                                let dag_nodes: Vec<usize> = graph
+                                    .rpo
+                                    .iter()
+                                    .copied()
+                                    .filter(|r| dag_set.contains(r))
+                                    .collect();
+                                let pc_var = b.alloc_id();
+                                push_inst(
+                                    &mut b.fn_vars,
+                                    OP_VARIABLE,
+                                    &[b.ptr_fn_u32, pc_var, SC_FUNCTION],
+                                );
+                                let st_dag = emit_linearized_dag(
+                                    b,
+                                    LinearDagCtx {
+                                        nest,
+                                        graph,
+                                        routes,
+                                        dag_nodes: &dag_nodes,
+                                        pc_var,
+                                        init_stored: false,
+                                        init_t: Some((cond, t_arm)),
+                                        init_f: Some(f_arm),
+                                        local_stop,
+                                        line: last_line,
+                                    },
+                                )?;
+                                if st_dag == EmitStatus::Terminated {
+                                    return Ok(EmitStatus::Terminated);
+                                }
+                                if local_stop == stop_rep {
+                                    return Ok(EmitStatus::ReachedStop);
+                                }
+                                cur = local_stop.ok_or_else(|| PtxError::SemanticError {
+                                    msg: "internal missing local_stop after DAG".to_string(),
+                                })?;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let nest = LoopNest::new(cfg);
+        let entry_rep =
+            nest.item_in_scope(cfg.entry, None)
+                .ok_or_else(|| PtxError::SemanticError {
+                    msg: "internal missing entry scope item".to_string(),
+                })?;
+        let graph = build_scope_graph(&nest, None, entry_rep);
+        let routes = ScopeRoutes {
+            scope_loop: None,
+            cont_lbl: None,
+            merge_lbl: None,
+            exit_sel_var: None,
+            stop_rep: None,
+            stop_lbl: None,
+        };
+        let st = emit_acyclic_region(self, &nest, &graph, entry_rep, None, routes)?;
+        if st == EmitStatus::ReachedStop && !self.terminated {
+            push_inst(&mut self.fn_body, OP_RETURN, &[]);
+            self.terminated = true;
+        }
+        Ok(())
     }
 
     fn lower_extern_call(&mut self, c: &crate::ast::CallStmt) -> PtxResult<()> {
@@ -3122,240 +4258,6 @@ impl SpirvBuilder {
         push_inst(&mut self.fn_body, OP_LABEL, &[loop_exit]);
         push_inst(&mut self.fn_body, OP_RETURN, &[]);
         self.terminated = true;
-        Ok(())
-    }
-
-    fn lower_range(
-        &mut self,
-        stmts: &[Statement],
-        start: usize,
-        end: usize,
-        loop_ctx: Option<LoopContext>,
-    ) -> PtxResult<()> {
-        let mut i = start;
-        while i < end {
-            if self.terminated {
-                // Skip dead statements until next label boundary in this range.
-                if matches!(stmts[i], Statement::Label(_)) {
-                    i += 1;
-                    continue;
-                }
-                i += 1;
-                continue;
-            }
-            match &stmts[i] {
-                Statement::RegDecl(_)
-                | Statement::SharedDecl(_)
-                | Statement::LocalDecl(_)
-                | Statement::ParamDecl(_) => {
-                    i += 1;
-                }
-                Statement::Call(c) => {
-                    self.lower_extern_call(c)?;
-                    i += 1;
-                }
-                Statement::Label(_) => {
-                    if let Some(back_j) = self.find_back_edge(stmts, i, end) {
-                        // Structured loop [i ..= back_j]
-                        let header_lbl = self.alloc_id();
-                        let body_lbl = self.alloc_id();
-                        let continue_lbl = self.alloc_id();
-                        let exit_lbl = self.alloc_id();
-                        let break_target_idx = back_j + 1;
-
-                        push_inst(&mut self.fn_body, OP_BRANCH, &[header_lbl]);
-                        push_inst(&mut self.fn_body, OP_LABEL, &[header_lbl]);
-                        push_inst(
-                            &mut self.fn_body,
-                            OP_LOOP_MERGE,
-                            &[exit_lbl, continue_lbl, 0],
-                        );
-                        push_inst(&mut self.fn_body, OP_BRANCH, &[body_lbl]);
-                        push_inst(&mut self.fn_body, OP_LABEL, &[body_lbl]);
-
-                        let inner_ctx = LoopContext {
-                            header_label: header_lbl,
-                            continue_label: continue_lbl,
-                            exit_label: exit_lbl,
-                            break_target_idx,
-                        };
-                        self.lower_range(stmts, i + 1, back_j, Some(inner_ctx))?;
-                        if !self.terminated {
-                            push_inst(&mut self.fn_body, OP_BRANCH, &[continue_lbl]);
-                        }
-                        push_inst(&mut self.fn_body, OP_LABEL, &[continue_lbl]);
-                        push_inst(&mut self.fn_body, OP_BRANCH, &[header_lbl]);
-                        push_inst(&mut self.fn_body, OP_LABEL, &[exit_lbl]);
-                        self.terminated = false;
-                        i = back_j + 1;
-                    } else {
-                        i += 1;
-                    }
-                }
-                Statement::Inst(inst) => {
-                    if inst.opcode == "bra" {
-                        let Some(Operand::Symbol(target_lbl)) = inst.operands.first() else {
-                            return Err(PtxError::SemanticError {
-                                msg: format!("bra requires target label at line {}", inst.line),
-                            });
-                        };
-                        let &target_idx = self.label_indices.get(target_lbl).ok_or_else(|| {
-                            PtxError::SemanticError {
-                                msg: format!(
-                                    "unknown branch target `{target_lbl}` at line {}",
-                                    inst.line
-                                ),
-                            }
-                        })?;
-
-                        if let Some(guard) = &inst.guard {
-                            let cond = self.load_reg(&guard.reg, ValClass::Bool, inst.line)?;
-                            // Case A: Loop break (`@%p bra L_AFTER_LOOP`)
-                            if let Some(lc) = loop_ctx
-                                && target_idx == lc.break_target_idx
-                            {
-                                let after_brk = self.alloc_id();
-                                push_inst(&mut self.fn_body, OP_SELECTION_MERGE, &[after_brk, 0]);
-                                if guard.negated {
-                                    push_inst(
-                                        &mut self.fn_body,
-                                        OP_BRANCH_CONDITIONAL,
-                                        &[cond, after_brk, lc.exit_label],
-                                    );
-                                } else {
-                                    push_inst(
-                                        &mut self.fn_body,
-                                        OP_BRANCH_CONDITIONAL,
-                                        &[cond, lc.exit_label, after_brk],
-                                    );
-                                }
-                                push_inst(&mut self.fn_body, OP_LABEL, &[after_brk]);
-                                i += 1;
-                                continue;
-                            }
-                            // Case B: Structured forward `if` / `if-else` (`@%p bra L_FORWARD`) within [i+1 ..= end]
-                            if target_idx > i && target_idx <= end {
-                                // Detect canonical `if-then-else`: unconditional `bra L_AFTER` at target_idx - 1
-                                let if_else_end = if target_idx > i + 1
-                                    && let Statement::Inst(tail_inst) = &stmts[target_idx - 1]
-                                    && tail_inst.opcode == "bra"
-                                    && tail_inst.guard.is_none()
-                                    && let Some(Operand::Symbol(end_lbl)) =
-                                        tail_inst.operands.first()
-                                    && let Some(&end_idx) = self.label_indices.get(end_lbl)
-                                    && end_idx >= target_idx
-                                    && end_idx <= end
-                                {
-                                    Some(end_idx)
-                                } else {
-                                    None
-                                };
-
-                                if let Some(else_end_idx) = if_else_end {
-                                    let then_lbl = self.alloc_id();
-                                    let else_lbl = self.alloc_id();
-                                    let merge_lbl = self.alloc_id();
-                                    push_inst(
-                                        &mut self.fn_body,
-                                        OP_SELECTION_MERGE,
-                                        &[merge_lbl, 0],
-                                    );
-                                    if guard.negated {
-                                        push_inst(
-                                            &mut self.fn_body,
-                                            OP_BRANCH_CONDITIONAL,
-                                            &[cond, then_lbl, else_lbl],
-                                        );
-                                    } else {
-                                        push_inst(
-                                            &mut self.fn_body,
-                                            OP_BRANCH_CONDITIONAL,
-                                            &[cond, else_lbl, then_lbl],
-                                        );
-                                    }
-                                    push_inst(&mut self.fn_body, OP_LABEL, &[then_lbl]);
-                                    self.terminated = false;
-                                    self.lower_range(stmts, i + 1, target_idx - 1, loop_ctx)?;
-                                    if !self.terminated {
-                                        push_inst(&mut self.fn_body, OP_BRANCH, &[merge_lbl]);
-                                    }
-                                    push_inst(&mut self.fn_body, OP_LABEL, &[else_lbl]);
-                                    self.terminated = false;
-                                    self.lower_range(stmts, target_idx, else_end_idx, loop_ctx)?;
-                                    if !self.terminated {
-                                        push_inst(&mut self.fn_body, OP_BRANCH, &[merge_lbl]);
-                                    }
-                                    push_inst(&mut self.fn_body, OP_LABEL, &[merge_lbl]);
-                                    self.terminated = false;
-                                    i = else_end_idx;
-                                    continue;
-                                }
-
-                                let then_lbl = self.alloc_id();
-                                let merge_lbl = self.alloc_id();
-                                push_inst(&mut self.fn_body, OP_SELECTION_MERGE, &[merge_lbl, 0]);
-                                if guard.negated {
-                                    push_inst(
-                                        &mut self.fn_body,
-                                        OP_BRANCH_CONDITIONAL,
-                                        &[cond, then_lbl, merge_lbl],
-                                    );
-                                } else {
-                                    push_inst(
-                                        &mut self.fn_body,
-                                        OP_BRANCH_CONDITIONAL,
-                                        &[cond, merge_lbl, then_lbl],
-                                    );
-                                }
-                                push_inst(&mut self.fn_body, OP_LABEL, &[then_lbl]);
-                                self.terminated = false;
-                                self.lower_range(stmts, i + 1, target_idx, loop_ctx)?;
-                                if !self.terminated {
-                                    push_inst(&mut self.fn_body, OP_BRANCH, &[merge_lbl]);
-                                }
-                                push_inst(&mut self.fn_body, OP_LABEL, &[merge_lbl]);
-                                self.terminated = false;
-                                i = target_idx;
-                                continue;
-                            }
-                            return Err(PtxError::UnsupportedInstruction {
-                                line: inst.line,
-                                opcode: format!("irreducible conditional branch to `{target_lbl}`"),
-                            });
-                        } else {
-                            // Unconditional branch
-                            if let Some(lc) = loop_ctx {
-                                if target_idx == lc.break_target_idx {
-                                    push_inst(&mut self.fn_body, OP_BRANCH, &[lc.exit_label]);
-                                    self.terminated = true;
-                                    i += 1;
-                                    continue;
-                                }
-                                if let Some(Statement::Label(hdr_lbl)) = stmts.get(target_idx)
-                                    && hdr_lbl == target_lbl
-                                    && target_idx < i
-                                {
-                                    let _ = lc.header_label;
-                                    push_inst(&mut self.fn_body, OP_BRANCH, &[lc.continue_label]);
-                                    self.terminated = true;
-                                    i += 1;
-                                    continue;
-                                }
-                            }
-                            return Err(PtxError::UnsupportedInstruction {
-                                line: inst.line,
-                                opcode: format!(
-                                    "irreducible unconditional branch to `{target_lbl}`"
-                                ),
-                            });
-                        }
-                    } else {
-                        self.lower_plain_inst(inst)?;
-                        i += 1;
-                    }
-                }
-            }
-        }
         Ok(())
     }
 
@@ -6524,20 +7426,11 @@ impl SpirvBuilder {
         let main_id = self.alloc_id();
         let entry_lbl = self.alloc_id();
 
-        match self.lower_range(&kernel.body, 0, kernel.body.len(), None) {
-            Ok(()) => {
-                if !self.terminated {
-                    push_inst(&mut self.fn_body, OP_RETURN, &[]);
-                }
-            }
-            Err(PtxError::UnsupportedInstruction { ref opcode, .. })
-                if opcode.starts_with("irreducible ") =>
-            {
-                self.fn_body.clear();
-                self.terminated = false;
-                self.lower_cfg_state_machine(kernel)?;
-            }
-            Err(e) => return Err(e),
+        let cfg = ControlFlowGraph::build(kernel)?;
+        if cfg.is_irreducible {
+            self.lower_cfg_state_machine(kernel)?;
+        } else {
+            self.lower_cfg_structured(&cfg)?;
         }
 
         let id_bound = self.next_id;

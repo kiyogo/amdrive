@@ -353,6 +353,8 @@ fn main() {
     let mut storage_arg_kernels = 0usize;
     let mut dyn_shared_kernels = 0usize;
     let mut global_ptr_kernels = 0usize;
+    let mut opswitch_kernels = 0usize;
+    let mut invalid_spirv_kernels = 0usize;
     let mut parse_errs: BTreeMap<String, usize> = BTreeMap::new();
     let mut llvm_errs: BTreeMap<String, usize> = BTreeMap::new();
     let mut spirv_errs: BTreeMap<String, usize> = BTreeMap::new();
@@ -428,6 +430,52 @@ fn main() {
                             if spv.global_ptr_offset.is_some() {
                                 global_ptr_kernels += 1;
                             }
+                            let mut has_switch = false;
+                            let mut widx = 5usize;
+                            let mut in_blk = false;
+                            let mut prev_merge = false;
+                            let mut bad_spv = false;
+                            while widx < spv.words.len() {
+                                let hdr = spv.words[widx];
+                                let wc = (hdr >> 16) as usize;
+                                let op = (hdr & 0xFFFF) as u16;
+                                if wc == 0 || widx + wc > spv.words.len() {
+                                    bad_spv = true;
+                                    break;
+                                }
+                                if prev_merge && !matches!(op, 249..=251) {
+                                    bad_spv = true;
+                                }
+                                prev_merge = matches!(op, 246 | 247);
+                                match op {
+                                    248 => {
+                                        if in_blk {
+                                            bad_spv = true;
+                                        }
+                                        in_blk = true;
+                                    }
+                                    249..=253 => {
+                                        if !in_blk {
+                                            bad_spv = true;
+                                        }
+                                        if op == 251 {
+                                            has_switch = true;
+                                        }
+                                        in_blk = false;
+                                    }
+                                    _ => {}
+                                }
+                                widx += wc;
+                            }
+                            if in_blk || prev_merge {
+                                bad_spv = true;
+                            }
+                            if bad_spv {
+                                invalid_spirv_kernels += 1;
+                            }
+                            if has_switch {
+                                opswitch_kernels += 1;
+                            }
                         }
                         Err(e) => {
                             spv_fail_k += 1;
@@ -486,6 +534,8 @@ fn main() {
         println!("  StorageBuffer ABI:  {storage_arg_kernels}");
         println!("  Dynamic shared:     {dyn_shared_kernels}");
         println!("  Global base ptr:    {global_ptr_kernels}");
+        println!("  OpSwitch state-mach:{opswitch_kernels}");
+        println!("  Invalid SPIRV CFG:  {invalid_spirv_kernels}");
 
         let print_hist = |title: &str, map: &BTreeMap<String, usize>| {
             if map.is_empty() {

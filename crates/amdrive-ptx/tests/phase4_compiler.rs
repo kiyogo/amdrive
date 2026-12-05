@@ -597,3 +597,181 @@ fn verifies_deterministic_zstd_payload_and_fatbin_pipeline() {
         body
     );
 }
+
+#[test]
+fn structurizes_reducible_rmsnorm_nested_dowhile_and_early_exit_without_opswitch() {
+    // Reproduces the exact NVCC -O3 CFG shape from ggml-cuda `rms_norm_f32`:
+    // entry early-exit -> outer do-while loop -> inner do-while loop ->
+    // divergent load -> shfl.sync.bfly reconvergence -> divergent st.shared ->
+    // bar.sync 0 -> divergent ld.shared -> shfl.sync.bfly -> divergent st.global -> bar.sync 0.
+    let ptx = r#"
+.version 7.8
+.target sm_61
+.address_size 64
+.extern .shared .align 16 .b8 s_sum[];
+
+.visible .entry rms_pattern(
+    .param .u64 p_x,
+    .param .u64 p_dst,
+    .param .s32 p_ncols,
+    .param .s32 p_nrows,
+    .param .f32 p_eps
+)
+{
+    .reg .pred %p<8>;
+    .reg .f32 %f<8>;
+    .reg .b32 %r<16>;
+    .reg .b64 %rd<8>;
+
+    ld.param.u64 %rd1, [p_x];
+    ld.param.u64 %rd2, [p_dst];
+    ld.param.s32 %r1, [p_ncols];
+    ld.param.s32 %r2, [p_nrows];
+    ld.param.f32 %f1, [p_eps];
+    mov.u32 %r3, %ctaid.y;
+    setp.ge.s32 %p1, %r3, %r2;
+    @%p1 bra L_EXIT;
+
+    mov.u32 %r4, %tid.x;
+    mov.u32 %r5, 0;
+L_OUTER:
+    mov.u32 %r6, 0;
+L_INNER:
+    setp.ge.s32 %p2, %r4, %r1;
+    mov.f32 %f2, 0f00000000;
+    @%p2 bra L_AFTER_LOAD;
+    mul.wide.s32 %rd3, %r4, 4;
+    add.s64 %rd4, %rd1, %rd3;
+    ld.global.f32 %f3, [%rd4];
+    mul.f32 %f2, %f3, %f3;
+L_AFTER_LOAD:
+    mov.b32 %r7, %f2;
+    shfl.sync.bfly.b32 %r8|%p3, %r7, 16, 31, -1;
+    mov.b32 %f4, %r8;
+    add.f32 %f5, %f2, %f4;
+    and.b32 %r9, %r4, 31;
+    setp.ne.u32 %p4, %r9, 0;
+    @%p4 bra L_BAR1;
+    mov.u32 %r10, s_sum;
+    st.shared.f32 [%r10], %f5;
+L_BAR1:
+    setp.gt.u32 %p5, %r9, 7;
+    bar.sync 0;
+    mov.f32 %f6, 0f00000000;
+    @%p5 bra L_AFTER_LDS;
+    mov.u32 %r11, s_sum;
+    ld.shared.f32 %f6, [%r11];
+L_AFTER_LDS:
+    mov.b32 %r12, %f6;
+    shfl.sync.bfly.b32 %r13|%p6, %r12, 1, 31, -1;
+    mov.b32 %f7, %r13;
+    add.f32 %f7, %f6, %f7;
+    @%p2 bra L_INNER_TAIL;
+    add.s64 %rd5, %rd2, %rd3;
+    st.global.f32 [%rd5], %f7;
+L_INNER_TAIL:
+    bar.sync 0;
+    add.s32 %r6, %r6, 1;
+    setp.lt.s32 %p7, %r6, 2;
+    @%p7 bra L_INNER;
+
+    add.s32 %r5, %r5, 1;
+    setp.lt.s32 %p7, %r5, 2;
+    @%p7 bra L_OUTER;
+
+L_EXIT:
+    ret;
+}
+"#;
+    let module = parse_ptx(ptx).expect("parse rms_pattern");
+    let cfg = ControlFlowGraph::build(&module.kernels[0]).expect("build rms_pattern CFG");
+    assert!(!cfg.is_irreducible, "rms_norm CFG must be reducible");
+
+    let spv = lower_kernel_with_module_to_spirv(Some(&module), &module.kernels[0], [64, 1, 1])
+        .expect("lower rms_pattern");
+    let audit = validate_spirv_words(&spv.words);
+    assert!(
+        !audit.opcodes.contains(&OP_SWITCH),
+        "reducible rms_norm CFG must NOT fall back to OpSwitch state machine"
+    );
+    assert!(audit.opcodes.contains(&OP_LOOP_MERGE));
+    assert!(audit.opcodes.contains(&OP_SELECTION_MERGE));
+}
+
+#[test]
+fn structurizes_short_circuit_overlapping_diamond_dag() {
+    // A -> {C, B}; B -> {C, D}; {C, D} -> E (overlapping internal join C before postdom E)
+    let ptx = r#"
+.version 7.8
+.target sm_61
+.address_size 64
+.visible .entry short_circuit_dag(.param .u64 out_ptr, .param .u32 a, .param .u32 b) {
+    .reg .pred %p<3>;
+    .reg .u32 %r<5>;
+    .reg .u64 %rd1;
+    ld.param.u64 %rd1, [out_ptr];
+    ld.param.u32 %r1, [a];
+    ld.param.u32 %r2, [b];
+    mov.u32 %r3, 0;
+    setp.gt.u32 %p1, %r1, 5;
+    @%p1 bra L_C;
+    setp.gt.u32 %p2, %r2, 10;
+    @%p2 bra L_C;
+    add.u32 %r3, %r1, %r2;
+    bra L_E;
+L_C:
+    add.u32 %r3, %r3, 100;
+L_E:
+    st.global.u32 [%rd1], %r3;
+    ret;
+}
+"#;
+    let module = parse_ptx(ptx).expect("parse diamond DAG");
+    let cfg = ControlFlowGraph::build(&module.kernels[0]).expect("CFG diamond DAG");
+    assert!(!cfg.is_irreducible);
+    let spv = lower_kernel_with_module_to_spirv(Some(&module), &module.kernels[0], [64, 1, 1])
+        .expect("lower diamond DAG");
+    let audit = validate_spirv_words(&spv.words);
+    assert!(!audit.opcodes.contains(&OP_SWITCH));
+    assert!(audit.opcodes.contains(&OP_SELECTION_MERGE));
+}
+
+#[test]
+fn structurizes_multi_exit_loop_with_early_ret_and_break() {
+    let ptx = r#"
+.version 7.8
+.target sm_61
+.address_size 64
+.visible .entry multi_exit_loop(.param .u64 out_ptr, .param .u32 n, .param .u32 magic) {
+    .reg .pred %p<4>;
+    .reg .u32 %r<6>;
+    .reg .u64 %rd1;
+    ld.param.u64 %rd1, [out_ptr];
+    ld.param.u32 %r1, [n];
+    ld.param.u32 %r2, [magic];
+    mov.u32 %r3, 0;
+L_HDR:
+    setp.ge.u32 %p1, %r3, %r1;
+    @%p1 bra L_DONE;
+    setp.eq.u32 %p2, %r3, %r2;
+    @%p2 bra L_EARLY_EXIT;
+    add.u32 %r3, %r3, 1;
+    bra L_HDR;
+L_EARLY_EXIT:
+    add.u32 %r4, %r3, 777;
+    st.global.u32 [%rd1], %r4;
+    ret;
+L_DONE:
+    st.global.u32 [%rd1], %r3;
+    ret;
+}
+"#;
+    let module = parse_ptx(ptx).expect("parse multi_exit_loop");
+    let cfg = ControlFlowGraph::build(&module.kernels[0]).expect("CFG multi_exit_loop");
+    assert!(!cfg.is_irreducible);
+    let spv = lower_kernel_with_module_to_spirv(Some(&module), &module.kernels[0], [64, 1, 1])
+        .expect("lower multi_exit_loop");
+    let audit = validate_spirv_words(&spv.words);
+    assert!(!audit.opcodes.contains(&OP_SWITCH));
+    assert!(audit.opcodes.contains(&OP_LOOP_MERGE));
+}
