@@ -140,6 +140,10 @@ pub const CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR_SUPPORTED: c_int
 pub const CU_DEVICE_ATTRIBUTE_RESERVED_SHARED_MEMORY_PER_BLOCK: c_int = 111;
 pub const CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED: c_int = 115;
 
+/// Built-in default stream sentinel handles (`CU_STREAM_LEGACY` = 0x1, `CU_STREAM_PER_THREAD` = 0x2).
+pub const CU_STREAM_LEGACY: CUstream = std::ptr::without_provenance_mut(1);
+pub const CU_STREAM_PER_THREAD: CUstream = std::ptr::without_provenance_mut(2);
+
 /// CUDA Driver VMM handle (`CUmemGenericAllocationHandle_v1` = `unsigned long long`).
 pub type CUmemGenericAllocationHandle = u64;
 

@@ -128,7 +128,7 @@ fn validate_device_ordinal(device: c_int) -> Result<(), cudaError_t> {
 }
 
 fn validate_stream_handle(stream: cudaStream_t) -> Result<(), cudaError_t> {
-    if stream.is_null() {
+    if stream.is_null() || matches!(stream as usize, 1 | 2) {
         return Ok(());
     }
     let rc = cuStreamQuery(stream);
