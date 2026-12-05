@@ -27,6 +27,8 @@ extern u64 amdrive_rust_decode_ih_iv(u32 dw0, u32 dw1, u32 dw2, u32 dw3);
 extern u64 amdrive_rust_decode_gmc8_fault_status(u32 addr_reg, u32 status_reg);
 extern int amdrive_rust_validate_ucode_common_hdr(const u8 *data, size_t len);
 extern int amdrive_rust_recovery_self_test(void);
+extern int amdrive_rust_device_lifecycle_self_test(void);
+extern int amdrive_rust_bo_sync_self_test(void);
 
 static bool allow_unsafe_bind = false;
 module_param(allow_unsafe_bind, bool, 0444);
@@ -93,14 +95,16 @@ static int __init amdrive_init(void)
     int sdma_ok = amdrive_rust_validate_sdma_v3_ib(sdma_copy_ib, ARRAY_SIZE(sdma_copy_ib));
     u64 gmc_fault = amdrive_rust_decode_gmc8_fault_status(0x005DEAD0U, 0x05048011U);
     int rec_ok = amdrive_rust_recovery_self_test();
+    int dev_ok = amdrive_rust_device_lifecycle_self_test();
+    int bo_sync_ok = amdrive_rust_bo_sync_self_test();
 
     if (cls != 2 || pte == 0 || va_ok != 0 || waves != 4 || (iv_eop & (1ULL << 33)) == 0 ||
         sdma_ok != 0 || (gmc_fault >> 32) != 0x005DEAD0ULL ||
         ((gmc_fault >> 17) & 0xFULL) != 2ULL || (gmc_fault & (1ULL << 21)) == 0 ||
-        rec_ok != 0) {
-        pr_err("amdrive: Rust no_std HAL self-check failed (cls=%d pte=%#llx va=%d waves=%d iv=%#llx sdma=%d fault=%#llx rec=%d)\n",
+        rec_ok != 0 || dev_ok != 0 || bo_sync_ok != 0) {
+        pr_err("amdrive: Rust no_std HAL self-check failed (cls=%d pte=%#llx va=%d waves=%d iv=%#llx sdma=%d fault=%#llx rec=%d dev=%d bosync=%d)\n",
                cls, (unsigned long long)pte, va_ok, waves, (unsigned long long)iv_eop,
-               sdma_ok, (unsigned long long)gmc_fault, rec_ok);
+               sdma_ok, (unsigned long long)gmc_fault, rec_ok, dev_ok, bo_sync_ok);
         return -EINVAL;
     }
 

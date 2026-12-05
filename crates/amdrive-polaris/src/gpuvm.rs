@@ -185,6 +185,64 @@ impl<const MAX_PT_BLOCKS: usize> Gmc8GpuVm<MAX_PT_BLOCKS> {
         })
     }
 
+    /// Creates an inert `const` placeholder GPUVM instance for embedding in larger
+    /// `#![no_std]` controller structs without placing an `8 KiB+` temporary on the stack.
+    /// Must be configured via [`Self::reinit`] before use.
+    pub const fn placeholder() -> Self {
+        Self {
+            vmid: 0,
+            pd_phys_base: PhysAddr::ZERO,
+            pt_pool_phys_base: PhysAddr::ZERO,
+            slots: [PageTableSlot::EMPTY; MAX_PT_BLOCKS],
+            ptes: [[0u64; GMC8_PT_ENTRIES_PER_BLOCK]; MAX_PT_BLOCKS],
+            total_mapped_pages: 0,
+            current_epoch: 0,
+            flushed_epoch: 0,
+            dirty_tlb: None,
+        }
+    }
+
+    /// Re-initializes an existing [`Gmc8GpuVm`] in place without stack allocation.
+    pub fn reinit(
+        &mut self,
+        vmid: u8,
+        pd_phys_base: PhysAddr,
+        pt_pool_phys_base: PhysAddr,
+    ) -> DriverResult<()> {
+        if MAX_PT_BLOCKS == 0 || vmid >= 16 {
+            return Err(DriverError::InvalidArgument);
+        }
+        if !pd_phys_base.is_aligned(GPU_PAGE_SIZE) || !pt_pool_phys_base.is_aligned(GPU_PAGE_SIZE) {
+            return Err(DriverError::InvalidAlignment);
+        }
+        let max_phys = 1u64 << POLARIS_MAX_VA_BITS;
+        if pd_phys_base.raw() >= max_phys {
+            return Err(DriverError::OutOfBounds);
+        }
+        let pool_bytes = (MAX_PT_BLOCKS as u64)
+            .checked_mul(GPU_PAGE_SIZE)
+            .ok_or(DriverError::AddressOverflow)?;
+        let pool_end = pt_pool_phys_base
+            .checked_add(pool_bytes)
+            .ok_or(DriverError::AddressOverflow)?;
+        if pool_end.raw() > max_phys {
+            return Err(DriverError::OutOfBounds);
+        }
+
+        self.vmid = vmid;
+        self.pd_phys_base = pd_phys_base;
+        self.pt_pool_phys_base = pt_pool_phys_base;
+        self.slots.fill(PageTableSlot::EMPTY);
+        for block in &mut self.ptes {
+            block.fill(0);
+        }
+        self.total_mapped_pages = 0;
+        self.current_epoch = 0;
+        self.flushed_epoch = 0;
+        self.dirty_tlb = None;
+        Ok(())
+    }
+
     pub const fn vmid(&self) -> u8 {
         self.vmid
     }

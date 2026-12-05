@@ -8,16 +8,35 @@
 //! classification, 40-bit GMC v8 PTE encoding, VA range validation, wave64
 //! sizing, and PM4 IB validation logic 100% in Rust.
 
+use amdrive_core::device::AMD_PCI_VENDOR_ID;
+use amdrive_core::{DeviceCapabilities, DriverError, GpuArchitecture, IsaTarget};
 use amdrive_core::{GpuVa, PciId, PhysAddr};
 use amdrive_polaris::PolarisHal;
-use amdrive_polaris::ih::decode_vi_ih_iv;
-use amdrive_polaris::mmio::{Gmc8FaultAccess, decode_gmc8_fault_status};
+use amdrive_polaris::bo::{BoPlacement, BoTable};
+use amdrive_polaris::fence::FenceTimeline;
+use amdrive_polaris::gpuvm::Gmc8GpuVm;
+use amdrive_polaris::ih::{
+    VISLANDS30_IV_SRCID_CP_EOP, VISLANDS30_IV_SRCID_SDMA_TRAP, decode_vi_ih_iv,
+};
+use amdrive_polaris::lifecycle::{
+    BringupFaultInjection, DeviceLifecycleState, IpBlockStatus, PolarisDeviceConfig,
+    PolarisDeviceController, PolarisUcodeSet,
+};
+use amdrive_polaris::mmio::{
+    BIF_FB_EN_READ_MASK, BIF_FB_EN_WRITE_MASK, Gmc8FaultAccess, MM_BIF_FB_EN,
+    MM_VM_INVALIDATE_RESPONSE, MockMmioBus, decode_gmc8_fault_status,
+};
 use amdrive_polaris::pci::{PolarisVariant, classify_polaris10};
 use amdrive_polaris::pm4_validator::validate_polaris_compute_ib;
 use amdrive_polaris::recovery::{RecoveryController, RecoveryEvent, RecoveryState};
+use amdrive_polaris::ring::PolarisRingKind;
+use amdrive_polaris::scheduler::ContextPriority;
 use amdrive_polaris::sdma::validate_sdma_v3_ib;
-use amdrive_polaris::ucode::parse_and_validate_common_header;
-use amdrive_polaris::vm::{POLARIS_MAX_VA_BITS, PteFlags, encode_pte, validate_va_range};
+use amdrive_polaris::sync::{SyncTimelineTable, TimelinePoint};
+use amdrive_polaris::ucode::{crc32_ieee, parse_and_validate_common_header};
+use amdrive_polaris::vm::{
+    GPU_PAGE_SIZE, POLARIS_MAX_VA_BITS, PteFlags, encode_pte, validate_va_range,
+};
 
 #[cfg(all(not(test), feature = "kernel-panic-handler"))]
 #[panic_handler]
@@ -254,6 +273,310 @@ pub extern "C" fn amdrive_rust_recovery_self_test() -> i32 {
     }
 }
 
+fn kmod_fill_synth_fw(img: &mut [u8; 320], hdr_size: u32, maj: u16, ip_maj: u16, ip_min: u16) {
+    img.fill(0);
+    img[0..4].copy_from_slice(&320u32.to_le_bytes());
+    img[4..8].copy_from_slice(&hdr_size.to_le_bytes());
+    img[8..10].copy_from_slice(&maj.to_le_bytes());
+    img[12..14].copy_from_slice(&ip_maj.to_le_bytes());
+    img[14..16].copy_from_slice(&ip_min.to_le_bytes());
+    img[20..24].copy_from_slice(&64u32.to_le_bytes());
+    img[24..28].copy_from_slice(&256u32.to_le_bytes());
+    let crc = crc32_ieee(&img[32..]);
+    img[28..32].copy_from_slice(&crc.to_le_bytes());
+}
+
+#[repr(transparent)]
+struct KmodBssCell<T>(core::cell::UnsafeCell<T>);
+
+// SAFETY: Access to `KMOD_LIFECYCLE_SCRATCH` and `KMOD_BO_SYNC_SCRATCH` is serialized
+// by `KMOD_SELF_TEST_LOCK` (`AtomicBool::compare_exchange`) during single-threaded `amdrive_init`.
+unsafe impl<T> Sync for KmodBssCell<T> {}
+
+struct KmodLifecycleScratch {
+    dev: PolarisDeviceController<32, 64, 2, 8, 8, 4, 8>,
+    bus: MockMmioBus<32, 64>,
+    mec_fw: [u8; 320],
+    sdma_fw: [u8; 320],
+    rlc_fw: [u8; 320],
+}
+
+struct KmodBoSyncScratch {
+    vm: Gmc8GpuVm<2>,
+    bos: BoTable<4>,
+    syncs: SyncTimelineTable<4, 8>,
+    sdma_fences: FenceTimeline<4>,
+    mec_fences: FenceTimeline<4>,
+}
+
+static KMOD_SELF_TEST_LOCK: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+static KMOD_LIFECYCLE_SCRATCH: KmodBssCell<KmodLifecycleScratch> =
+    KmodBssCell(core::cell::UnsafeCell::new(KmodLifecycleScratch {
+        dev: PolarisDeviceController::new(),
+        bus: MockMmioBus::new(),
+        mec_fw: [0u8; 320],
+        sdma_fw: [0u8; 320],
+        rlc_fw: [0u8; 320],
+    }));
+
+static KMOD_BO_SYNC_SCRATCH: KmodBssCell<KmodBoSyncScratch> =
+    KmodBssCell(core::cell::UnsafeCell::new(KmodBoSyncScratch {
+        vm: Gmc8GpuVm::placeholder(),
+        bos: BoTable::new(),
+        syncs: SyncTimelineTable::new(),
+        sdma_fences: FenceTimeline::new(0),
+        mec_fences: FenceTimeline::new(0),
+    }));
+
+struct LockGuard<'a>(&'a core::sync::atomic::AtomicBool);
+
+impl Drop for LockGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, core::sync::atomic::Ordering::Release);
+    }
+}
+
+fn acquire_self_test_lock() -> Option<LockGuard<'static>> {
+    if KMOD_SELF_TEST_LOCK
+        .compare_exchange(
+            false,
+            true,
+            core::sync::atomic::Ordering::Acquire,
+            core::sync::atomic::Ordering::Relaxed,
+        )
+        .is_ok()
+    {
+        Some(LockGuard(&KMOD_SELF_TEST_LOCK))
+    } else {
+        None
+    }
+}
+
+/// Exercises the `#![no_std]` Polaris 10 `PolarisDeviceController` bring-up rollback,
+/// full `Unprobed -> Operational` bring-up, `Suspending -> Operational` resume, and
+/// `Stopped` shutdown over `MockMmioBus` (returns `0` on full pass, `-22` otherwise).
+///
+/// Uses `.bss`-backed state so Linux kernel stack frame stays well below 1024 bytes.
+#[unsafe(no_mangle)]
+pub extern "C" fn amdrive_rust_device_lifecycle_self_test() -> i32 {
+    let Some(_guard) = acquire_self_test_lock() else {
+        return -22;
+    };
+    let caps = DeviceCapabilities {
+        pci: PciId {
+            vendor_id: AMD_PCI_VENDOR_ID,
+            device_id: 0x6FDF,
+            revision_id: 0xE7,
+            subsystem_vendor_id: 0x1DA2,
+            subsystem_device_id: 0xE353,
+        },
+        architecture: GpuArchitecture::PolarisGcn4,
+        isa: IsaTarget::Gfx803,
+        compute_units: 36,
+        shader_engines: 4,
+        simds_per_cu: 4,
+        wavefront_size: 64,
+        max_waves_per_simd: 10,
+        lds_bytes_per_cu: 65_536,
+        vram_total_bytes: 8 * 1024 * 1024 * 1024,
+        vis_vram_bytes: 256 * 1024 * 1024,
+        gtt_total_bytes: 16 * 1024 * 1024 * 1024,
+        max_engine_clock_mhz: 1380,
+        max_memory_clock_mhz: 2000,
+        vm_address_bits: 40,
+        page_size_bytes: 4096,
+        num_cp_queues: 24,
+        num_sdma_engines: 2,
+    };
+    let cfg = PolarisDeviceConfig {
+        vmid: 2,
+        pd_phys_base: PhysAddr::new(0x0000_0000_1000_0000),
+        pt_pool_phys_base: PhysAddr::new(0x0000_0000_2000_0000),
+        ih_ring_gpu_addr: PhysAddr::new(0x0000_0000_3000_0000),
+        sdma_ring_gpu_addr: PhysAddr::new(0x0000_0000_3100_0000),
+        fence_writeback_va: GpuVa::new(0x0000_0001_0080_0000),
+        max_consecutive_resets: 2,
+    };
+
+    // SAFETY: Protected exclusively by `KMOD_SELF_TEST_LOCK` (`_guard`).
+    let scratch = unsafe { &mut *KMOD_LIFECYCLE_SCRATCH.0.get() };
+    kmod_fill_synth_fw(&mut scratch.mec_fw, 44, 1, 8, 0);
+    kmod_fill_synth_fw(&mut scratch.sdma_fw, 52, 1, 3, 1);
+    kmod_fill_synth_fw(&mut scratch.rlc_fw, 104, 2, 8, 0);
+    let ucode = PolarisUcodeSet {
+        mec_fw: &scratch.mec_fw,
+        sdma_fw: &scratch.sdma_fw,
+        rlc_fw: &scratch.rlc_fw,
+    };
+    scratch.bus.reset();
+    let dev = &mut scratch.dev;
+    let bus = &mut scratch.bus;
+    if bus
+        .seed(MM_BIF_FB_EN, BIF_FB_EN_READ_MASK | BIF_FB_EN_WRITE_MASK)
+        .is_err()
+        || bus.seed(MM_VM_INVALIDATE_RESPONSE, 1u32 << 2).is_err()
+    {
+        return -22;
+    }
+
+    // Verify rollback on failure at Sdma stage leaves clean Stopped state
+    if dev
+        .bring_up(caps, cfg, ucode, bus, BringupFaultInjection::FailAtSdma)
+        .is_ok()
+        || dev.state() != DeviceLifecycleState::Stopped
+        || dev.ip_status() != IpBlockStatus::EMPTY
+    {
+        return -22;
+    }
+
+    // Verify full bring-up -> suspend -> resume -> register context -> shutdown
+    if dev
+        .bring_up(caps, cfg, ucode, bus, BringupFaultInjection::None)
+        .is_err()
+        || dev.state() != DeviceLifecycleState::Operational
+    {
+        return -22;
+    }
+    if dev.register_context(10, ContextPriority::Normal).is_err() {
+        return -22;
+    }
+    if dev.suspend(bus).is_err() || dev.state() != DeviceLifecycleState::Suspending {
+        return -22;
+    }
+    if dev.resume(bus).is_err() || dev.state() != DeviceLifecycleState::Operational {
+        return -22;
+    }
+    match dev.shutdown(bus) {
+        Ok(_) if dev.state() == DeviceLifecycleState::Stopped => 0,
+        _ => -22,
+    }
+}
+
+/// Exercises the `#![no_std]` BO ownership/fence-residency table + timeline syncobj
+/// cross-ring dependency gating (SDMA upload `SDMA_TRAP=224` -> Compute `CP_EOP=181`).
+/// Returns `0` iff all invariants pass, `-22` otherwise.
+///
+/// Uses `.bss`-backed state so Linux kernel stack frame stays well below 1024 bytes.
+#[unsafe(no_mangle)]
+pub extern "C" fn amdrive_rust_bo_sync_self_test() -> i32 {
+    let Some(_guard) = acquire_self_test_lock() else {
+        return -22;
+    };
+    // SAFETY: Protected exclusively by `KMOD_SELF_TEST_LOCK` (`_guard`).
+    let scratch = unsafe { &mut *KMOD_BO_SYNC_SCRATCH.0.get() };
+    if scratch
+        .vm
+        .reinit(
+            2,
+            PhysAddr::new(0x0000_0000_1000_0000),
+            PhysAddr::new(0x0000_0000_2000_0000),
+        )
+        .is_err()
+    {
+        return -22;
+    }
+    scratch.bos = BoTable::new();
+    scratch.syncs = SyncTimelineTable::new();
+    scratch.sdma_fences = FenceTimeline::new(0);
+    scratch.mec_fences = FenceTimeline::new(0);
+
+    let vm = &mut scratch.vm;
+    let bos = &mut scratch.bos;
+    let syncs = &mut scratch.syncs;
+    let sdma_fences = &mut scratch.sdma_fences;
+    let mec_fences = &mut scratch.mec_fences;
+
+    let Ok(h_vram) = bos.create_bo(
+        10,
+        BoPlacement::Vram,
+        PhysAddr::new(0x0000_0000_4000_0000),
+        GPU_PAGE_SIZE,
+    ) else {
+        return -22;
+    };
+    let rw = PteFlags::VALID
+        .with(PteFlags::READABLE)
+        .with(PteFlags::WRITEABLE);
+    if bos
+        .map_bo(h_vram, 10, GpuVa::new(0x0000_0001_0000_0000), rw, vm)
+        .is_err()
+    {
+        return -22;
+    }
+    let Ok(sem) = syncs.create(10, 0) else {
+        return -22;
+    };
+    let wait_upload = [TimelinePoint::new(sem, 1)];
+    if syncs.can_admit_job(&wait_upload) != Ok(false) {
+        return -22;
+    }
+    let Ok(f_sdma) = sdma_fences.emit(10, 10, 1_000) else {
+        return -22;
+    };
+    if bos
+        .pin_to_fence(h_vram, 10, PolarisRingKind::Sdma(0), f_sdma.seq)
+        .is_err()
+        || syncs
+            .bind_signal(sem, 1, PolarisRingKind::Sdma(0), f_sdma.seq)
+            .is_err()
+    {
+        return -22;
+    }
+    // Premature free while SDMA fence pins BO must fail
+    if bos.release_bo(h_vram, 10, vm) != Err(DriverError::PermissionDenied) {
+        return -22;
+    }
+    // Deliver IH SDMA_TRAP (224)
+    let iv_sdma = decode_vi_ih_iv([
+        u32::from(VISLANDS30_IV_SRCID_SDMA_TRAP),
+        f_sdma.seq,
+        (10u32 << 16) | (2u32 << 8),
+        0,
+    ]);
+    if syncs
+        .process_ih_completion(iv_sdma, None, sdma_fences, mec_fences)
+        .is_err()
+    {
+        return -22;
+    }
+    let _ = bos.retire_fences(PolarisRingKind::Sdma(0), f_sdma.seq);
+    if syncs.can_admit_job(&wait_upload) != Ok(true) {
+        return -22;
+    }
+    // Deliver IH CP_EOP (181) for a Compute fence
+    let Ok(f_mec) = mec_fences.emit(10, 20, 1_000) else {
+        return -22;
+    };
+    if syncs
+        .bind_signal(sem, 2, PolarisRingKind::ComputeMec(0), f_mec.seq)
+        .is_err()
+    {
+        return -22;
+    }
+    let iv_eop = decode_vi_ih_iv([
+        u32::from(VISLANDS30_IV_SRCID_CP_EOP),
+        f_mec.seq,
+        (10u32 << 16) | (2u32 << 8) | 1,
+        0,
+    ]);
+    if syncs
+        .process_ih_completion(iv_eop, None, sdma_fences, mec_fences)
+        .is_err()
+        || syncs.can_admit_job(&[TimelinePoint::new(sem, 2)]) != Ok(true)
+    {
+        return -22;
+    }
+    if bos.release_bo(h_vram, 10, vm) != Ok(0) {
+        return -22;
+    }
+    if syncs.destroy(sem, 10, false).is_err() {
+        return -22;
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,5 +662,8 @@ mod tests {
         assert_ne!(fault_packed & (1u64 << 23), 0); // prot_valid
         assert_ne!(fault_packed & (1u64 << 25), 0); // prot_write
         assert_eq!(fault_packed >> 32, 0x005D_EAD0);
+
+        assert_eq!(amdrive_rust_device_lifecycle_self_test(), 0);
+        assert_eq!(amdrive_rust_bo_sync_self_test(), 0);
     }
 }

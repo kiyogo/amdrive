@@ -28,6 +28,8 @@ rust-obj:
 		-u amdrive_rust_decode_gmc8_fault_status \
 		-u amdrive_rust_validate_ucode_common_hdr \
 		-u amdrive_rust_recovery_self_test \
+		-u amdrive_rust_device_lifecycle_self_test \
+		-u amdrive_rust_bo_sync_self_test \
 		$(RUST_LIB) \
 		-o $(PWD)/amdrive_kmod_rust.o_shipped
 	objcopy --remove-section=.llvmbc --remove-section=.llvmcmd --remove-section=.eh_frame \

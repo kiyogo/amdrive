@@ -9,9 +9,11 @@
 //! - `torvalds/linux@693c2e04`: `amdgpu_drv.c`, `gmc_v8_0.c`, `amdgpu_vm.h`, `vid.h`
 //! - `llvm/llvm-project@2158560a`: `ELF.h` (`EF_AMDGPU_MACH_AMDGCN_GFX803 = 0x2a`)
 
+pub mod bo;
 pub mod fence;
 pub mod gpuvm;
 pub mod ih;
+pub mod lifecycle;
 pub mod mmio;
 pub mod pci;
 pub mod pm4;
@@ -20,6 +22,7 @@ pub mod recovery;
 pub mod ring;
 pub mod scheduler;
 pub mod sdma;
+pub mod sync;
 pub mod ucode;
 pub mod vm;
 
