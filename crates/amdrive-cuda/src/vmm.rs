@@ -13,7 +13,9 @@ use std::ffi::c_int;
 /// Multiple of Polaris RADV sparse buffer alignment (4 KiB).
 pub(crate) const VMM_GRANULARITY: u64 = 2 * 1024 * 1024;
 
-/// Dedicated VMM virtual address aperture disjoint from `GpuMemoryManager` (`0x0001_0000_0000`).
+/// Dedicated VMM virtual address aperture (`1 TiB..16 TiB`), disjoint from both RADV's
+/// low-address Vulkan `bufferDeviceAddress` space (`~0x0001_0000_0000`) and
+/// `GpuMemoryManager` (`0x1000_0000_0000`, `16 TiB..`).
 pub(crate) const VMM_APERTURE_BASE: u64 = 0x0100_0000_0000;
 pub(crate) const VMM_APERTURE_SIZE: u64 = 0x0F00_0000_0000; // 15 TiB
 

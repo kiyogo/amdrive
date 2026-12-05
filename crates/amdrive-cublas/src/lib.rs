@@ -3638,4 +3638,399 @@ mod tests {
             cublasStatus_t::CUBLAS_STATUS_SUCCESS
         );
     }
+
+    #[test]
+    fn cublas_gemm_batched_ex_gpu_written_bda_ptrs_and_vmm_live_rx590() {
+        use amdrive_cuda::abi::{
+            CU_MEM_ACCESS_FLAGS_PROT_READWRITE, CU_MEM_ALLOC_GRANULARITY_MINIMUM,
+            CU_MEM_ALLOCATION_TYPE_PINNED, CU_MEM_HANDLE_TYPE_NONE, CU_MEM_LOCATION_TYPE_DEVICE,
+            CUmemAccessDesc, CUmemAllocationProp, CUmemAllocationPropAllocFlags,
+            CUmemGenericAllocationHandle, CUmemLocation,
+        };
+        use amdrive_cuda::{
+            cuMemAddressFree, cuMemAddressReserve, cuMemCreate, cuMemGetAllocationGranularity,
+            cuMemMap, cuMemRelease, cuMemSetAccess, cuMemUnmap,
+        };
+
+        const SET_BATCH_PTRS_PTX: &[u8] = concat!(
+            ".version 7.0\n",
+            ".target sm_61\n",
+            ".address_size 64\n",
+            ".visible .entry set_batch_ptrs(\n",
+            "    .param .u64 p_a_arr,\n",
+            "    .param .u64 p_b_arr,\n",
+            "    .param .u64 p_c_arr,\n",
+            "    .param .u64 p_a_base,\n",
+            "    .param .u64 p_b_base,\n",
+            "    .param .u64 p_c_base,\n",
+            "    .param .u64 p_sa,\n",
+            "    .param .u64 p_sb,\n",
+            "    .param .u64 p_sc,\n",
+            "    .param .u32 p_batch\n",
+            ") {\n",
+            "    .reg .pred %p<2>;\n",
+            "    .reg .u32 %r<4>;\n",
+            "    .reg .u64 %rd<16>;\n",
+            "    ld.param.u32 %r0, [p_batch];\n",
+            "    mov.u32 %r1, %tid.x;\n",
+            "    setp.ge.u32 %p0, %r1, %r0;\n",
+            "    @%p0 bra DONE;\n",
+            "    ld.param.u64 %rd0, [p_a_arr];\n",
+            "    ld.param.u64 %rd1, [p_b_arr];\n",
+            "    ld.param.u64 %rd2, [p_c_arr];\n",
+            "    ld.param.u64 %rd3, [p_a_base];\n",
+            "    ld.param.u64 %rd4, [p_b_base];\n",
+            "    ld.param.u64 %rd5, [p_c_base];\n",
+            "    ld.param.u64 %rd6, [p_sa];\n",
+            "    ld.param.u64 %rd7, [p_sb];\n",
+            "    ld.param.u64 %rd8, [p_sc];\n",
+            "    cvta.to.global.u64 %rd0, %rd0;\n",
+            "    cvta.to.global.u64 %rd1, %rd1;\n",
+            "    cvta.to.global.u64 %rd2, %rd2;\n",
+            "    cvt.u64.u32 %rd9, %r1;\n",
+            "    shl.b64 %rd10, %rd9, 3;\n",
+            "    mul.lo.u64 %rd11, %rd9, %rd6;\n",
+            "    add.u64 %rd11, %rd3, %rd11;\n",
+            "    add.u64 %rd12, %rd0, %rd10;\n",
+            "    st.global.u64 [%rd12], %rd11;\n",
+            "    mul.lo.u64 %rd11, %rd9, %rd7;\n",
+            "    add.u64 %rd11, %rd4, %rd11;\n",
+            "    add.u64 %rd12, %rd1, %rd10;\n",
+            "    st.global.u64 [%rd12], %rd11;\n",
+            "    mul.lo.u64 %rd11, %rd9, %rd8;\n",
+            "    add.u64 %rd11, %rd5, %rd11;\n",
+            "    add.u64 %rd12, %rd2, %rd10;\n",
+            "    st.global.u64 [%rd12], %rd11;\n",
+            "DONE:\n",
+            "    ret;\n",
+            "}\n\0",
+        )
+        .as_bytes();
+
+        assert_eq!(cuInit(0), CUresult::CUDA_SUCCESS);
+        let mut dev_count = 0;
+        assert_eq!(
+            unsafe { cuDeviceGetCount(&mut dev_count) },
+            CUresult::CUDA_SUCCESS
+        );
+        if dev_count == 0 {
+            return;
+        }
+        let mut handle: cublasHandle_t = ptr::null_mut();
+        assert_eq!(
+            unsafe { cublasCreate_v2(&mut handle) },
+            cublasStatus_t::CUBLAS_STATUS_SUCCESS
+        );
+
+        // Exact ggml-cuda 16-token prefill shape: m=256, n=16, k=64, batch_count=9,
+        // with A in a VMM-mapped 2 MiB buffer and B/C in cuMemAlloc_v2 buffers!
+        let (m, n, k, batch) = (256usize, 16usize, 64usize, 9usize);
+        let (lda, ldb, ldc) = (k, k, m); // TN layout: A is (k x m), B is (k x n), C is (m x n)
+        let (sa, sb, sc) = (k * m, k * n, m * n);
+
+        let prop = CUmemAllocationProp {
+            type_: CU_MEM_ALLOCATION_TYPE_PINNED,
+            requestedHandleTypes: CU_MEM_HANDLE_TYPE_NONE,
+            location: CUmemLocation {
+                type_: CU_MEM_LOCATION_TYPE_DEVICE,
+                id: 0,
+            },
+            win32HandleMetaData: ptr::null_mut(),
+            allocFlags: CUmemAllocationPropAllocFlags::default(),
+        };
+        let mut gran = 0usize;
+        unsafe {
+            assert_eq!(
+                cuMemGetAllocationGranularity(&mut gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM),
+                CUresult::CUDA_SUCCESS
+            );
+            let mut vmm_a: CUdeviceptr = 0;
+            let mut vmm_h: CUmemGenericAllocationHandle = 0;
+            assert_eq!(
+                cuMemAddressReserve(&mut vmm_a, gran, gran, 0, 0),
+                CUresult::CUDA_SUCCESS
+            );
+            assert_eq!(
+                cuMemCreate(&mut vmm_h, gran, &prop, 0),
+                CUresult::CUDA_SUCCESS
+            );
+            assert_eq!(cuMemMap(vmm_a, gran, 0, vmm_h, 0), CUresult::CUDA_SUCCESS);
+            let desc_rw = CUmemAccessDesc {
+                location: CUmemLocation {
+                    type_: CU_MEM_LOCATION_TYPE_DEVICE,
+                    id: 0,
+                },
+                flags: CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
+            };
+            assert_eq!(
+                cuMemSetAccess(vmm_a, gran, &desc_rw, 1),
+                CUresult::CUDA_SUCCESS
+            );
+
+            let mut m_set: CUmodule = ptr::null_mut();
+            let mut f_set: CUfunction = ptr::null_mut();
+            assert_eq!(
+                cuModuleLoadData(&mut m_set, SET_BATCH_PTRS_PTX.as_ptr().cast()),
+                CUresult::CUDA_SUCCESS
+            );
+            assert_eq!(
+                cuModuleGetFunction(&mut f_set, m_set, c"set_batch_ptrs".as_ptr()),
+                CUresult::CUDA_SUCCESS
+            );
+
+            // Test BOTH FP32 and FP16 (ggml-cuda uses both in prefill attention)!
+            let ha32 = lcg_f32(101, batch * sa, 64.0);
+            let hb32 = lcg_f32(202, batch * sb, 64.0);
+
+            for &(is_fp16, elem_bytes, dtype, tol) in &[
+                (false, 4usize, cudaDataType_t::CUDA_R_32F, 1e-3f64),
+                (true, 2usize, cudaDataType_t::CUDA_R_16F, 2e-2f64),
+            ] {
+                let mut d_b: CUdeviceptr = 0;
+                let mut d_c_gpu_ptrs: CUdeviceptr = 0;
+                let mut d_c_host_ptrs: CUdeviceptr = 0;
+                let mut d_a_arr: CUdeviceptr = 0;
+                let mut d_b_arr: CUdeviceptr = 0;
+                let mut d_c_arr: CUdeviceptr = 0;
+                assert_eq!(
+                    cuMemAlloc_v2(&mut d_b, batch * sb * elem_bytes),
+                    CUresult::CUDA_SUCCESS
+                );
+                assert_eq!(
+                    cuMemAlloc_v2(&mut d_c_gpu_ptrs, batch * sc * elem_bytes),
+                    CUresult::CUDA_SUCCESS
+                );
+                assert_eq!(
+                    cuMemAlloc_v2(&mut d_c_host_ptrs, batch * sc * elem_bytes),
+                    CUresult::CUDA_SUCCESS
+                );
+                assert_eq!(
+                    cuMemAlloc_v2(&mut d_a_arr, batch * 8),
+                    CUresult::CUDA_SUCCESS
+                );
+                assert_eq!(
+                    cuMemAlloc_v2(&mut d_b_arr, batch * 8),
+                    CUresult::CUDA_SUCCESS
+                );
+                assert_eq!(
+                    cuMemAlloc_v2(&mut d_c_arr, batch * 8),
+                    CUresult::CUDA_SUCCESS
+                );
+
+                if !is_fp16 {
+                    assert_eq!(
+                        cuMemcpyHtoD_v2(vmm_a, ha32.as_ptr().cast(), batch * sa * 4),
+                        CUresult::CUDA_SUCCESS
+                    );
+                    assert_eq!(
+                        cuMemcpyHtoD_v2(d_b, hb32.as_ptr().cast(), batch * sb * 4),
+                        CUresult::CUDA_SUCCESS
+                    );
+                } else {
+                    let ha16: Vec<u16> = ha32.iter().map(|&v| f32_to_f16(v)).collect();
+                    let hb16: Vec<u16> = hb32.iter().map(|&v| f32_to_f16(v)).collect();
+                    assert_eq!(
+                        cuMemcpyHtoD_v2(vmm_a, ha16.as_ptr().cast(), batch * sa * 2),
+                        CUresult::CUDA_SUCCESS
+                    );
+                    assert_eq!(
+                        cuMemcpyHtoD_v2(d_b, hb16.as_ptr().cast(), batch * sb * 2),
+                        CUresult::CUDA_SUCCESS
+                    );
+                }
+
+                // 1) GPU kernel writes raw Vulkan BDA pointer arrays (exact ggml-cuda set_tensor_ptrs flow)
+                let mut p_a_arr = d_a_arr;
+                let mut p_b_arr = d_b_arr;
+                let mut p_c_arr = d_c_arr;
+                let mut p_a_base = vmm_a;
+                let mut p_b_base = d_b;
+                let mut p_c_base = d_c_gpu_ptrs;
+                let mut p_sa = (sa * elem_bytes) as u64;
+                let mut p_sb = (sb * elem_bytes) as u64;
+                let mut p_sc = (sc * elem_bytes) as u64;
+                let mut p_batch = batch as u32;
+                let mut params: [*mut c_void; 10] = [
+                    (&mut p_a_arr as *mut u64).cast(),
+                    (&mut p_b_arr as *mut u64).cast(),
+                    (&mut p_c_arr as *mut u64).cast(),
+                    (&mut p_a_base as *mut u64).cast(),
+                    (&mut p_b_base as *mut u64).cast(),
+                    (&mut p_c_base as *mut u64).cast(),
+                    (&mut p_sa as *mut u64).cast(),
+                    (&mut p_sb as *mut u64).cast(),
+                    (&mut p_sc as *mut u64).cast(),
+                    (&mut p_batch as *mut u32).cast(),
+                ];
+                assert_eq!(
+                    cuLaunchKernel(
+                        f_set,
+                        1,
+                        1,
+                        1,
+                        32,
+                        1,
+                        1,
+                        0,
+                        ptr::null_mut(),
+                        params.as_mut_ptr(),
+                        ptr::null_mut(),
+                    ),
+                    CUresult::CUDA_SUCCESS
+                );
+                assert_eq!(cuCtxSynchronize(), CUresult::CUDA_SUCCESS);
+
+                let alpha = 1.0f32;
+                let beta = 0.0f32;
+                assert_eq!(
+                    cublasGemmBatchedEx(
+                        handle,
+                        cublasOperation_t::CUBLAS_OP_T,
+                        cublasOperation_t::CUBLAS_OP_N,
+                        m as c_int,
+                        n as c_int,
+                        k as c_int,
+                        (&alpha as *const f32).cast(),
+                        d_a_arr as *const *const c_void,
+                        dtype,
+                        lda as c_int,
+                        d_b_arr as *const *const c_void,
+                        dtype,
+                        ldb as c_int,
+                        (&beta as *const f32).cast(),
+                        d_c_arr as *const *mut c_void,
+                        dtype,
+                        ldc as c_int,
+                        batch as c_int,
+                        cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                        -1,
+                    ),
+                    cublasStatus_t::CUBLAS_STATUS_SUCCESS
+                );
+                assert_eq!(cuCtxSynchronize(), CUresult::CUDA_SUCCESS);
+
+                // 2) Host-copied synthetic CUdeviceptr arrays (including synthetic VMM VA for A)
+                let h_a_ptrs: Vec<u64> = (0..batch)
+                    .map(|b| vmm_a + (b * sa * elem_bytes) as u64)
+                    .collect();
+                let h_b_ptrs: Vec<u64> = (0..batch)
+                    .map(|b| d_b + (b * sb * elem_bytes) as u64)
+                    .collect();
+                let h_c_ptrs: Vec<u64> = (0..batch)
+                    .map(|b| d_c_host_ptrs + (b * sc * elem_bytes) as u64)
+                    .collect();
+                assert_eq!(
+                    cuMemcpyHtoD_v2(d_a_arr, h_a_ptrs.as_ptr().cast(), batch * 8),
+                    CUresult::CUDA_SUCCESS
+                );
+                assert_eq!(
+                    cuMemcpyHtoD_v2(d_b_arr, h_b_ptrs.as_ptr().cast(), batch * 8),
+                    CUresult::CUDA_SUCCESS
+                );
+                assert_eq!(
+                    cuMemcpyHtoD_v2(d_c_arr, h_c_ptrs.as_ptr().cast(), batch * 8),
+                    CUresult::CUDA_SUCCESS
+                );
+                assert_eq!(
+                    cublasGemmBatchedEx(
+                        handle,
+                        cublasOperation_t::CUBLAS_OP_T,
+                        cublasOperation_t::CUBLAS_OP_N,
+                        m as c_int,
+                        n as c_int,
+                        k as c_int,
+                        (&alpha as *const f32).cast(),
+                        d_a_arr as *const *const c_void,
+                        dtype,
+                        lda as c_int,
+                        d_b_arr as *const *const c_void,
+                        dtype,
+                        ldb as c_int,
+                        (&beta as *const f32).cast(),
+                        d_c_arr as *const *mut c_void,
+                        dtype,
+                        ldc as c_int,
+                        batch as c_int,
+                        cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                        -1,
+                    ),
+                    cublasStatus_t::CUBLAS_STATUS_SUCCESS
+                );
+                assert_eq!(cuCtxSynchronize(), CUresult::CUDA_SUCCESS);
+
+                // Compare GPU-written BDA run vs host-written synthetic run (bit-identical!) and CPU f64 oracle
+                let mut raw_gpu = vec![0u8; batch * sc * elem_bytes];
+                let mut raw_host = vec![0u8; batch * sc * elem_bytes];
+                assert_eq!(
+                    cuMemcpyDtoH_v2(raw_gpu.as_mut_ptr().cast(), d_c_gpu_ptrs, raw_gpu.len()),
+                    CUresult::CUDA_SUCCESS
+                );
+                assert_eq!(
+                    cuMemcpyDtoH_v2(raw_host.as_mut_ptr().cast(), d_c_host_ptrs, raw_host.len()),
+                    CUresult::CUDA_SUCCESS
+                );
+                assert_eq!(
+                    raw_gpu, raw_host,
+                    "GPU-written BDA ptrs vs synthetic CUdeviceptr mismatch (is_fp16={is_fp16})"
+                );
+
+                for b in 0..batch {
+                    for col in 0..n {
+                        for row in 0..m {
+                            let mut acc = 0.0f64;
+                            for p in 0..k {
+                                let av = if is_fp16 {
+                                    f64::from(f16_bits_to_f32(f32_to_f16(
+                                        ha32[b * sa + p + row * lda],
+                                    )))
+                                } else {
+                                    f64::from(ha32[b * sa + p + row * lda])
+                                };
+                                let bv = if is_fp16 {
+                                    f64::from(f16_bits_to_f32(f32_to_f16(
+                                        hb32[b * sb + p + col * ldb],
+                                    )))
+                                } else {
+                                    f64::from(hb32[b * sb + p + col * ldb])
+                                };
+                                acc += av * bv;
+                            }
+                            let idx = b * sc + row + col * ldc;
+                            let got = if is_fp16 {
+                                let bits =
+                                    u16::from_le_bytes([raw_gpu[idx * 2], raw_gpu[idx * 2 + 1]]);
+                                f64::from(f16_bits_to_f32(bits))
+                            } else {
+                                f64::from(f32::from_le_bytes([
+                                    raw_gpu[idx * 4],
+                                    raw_gpu[idx * 4 + 1],
+                                    raw_gpu[idx * 4 + 2],
+                                    raw_gpu[idx * 4 + 3],
+                                ]))
+                            };
+                            let err = (got - acc).abs();
+                            assert!(
+                                err <= tol,
+                                "batched GEMM mismatch (is_fp16={is_fp16}) b={b} r={row} c={col}: got={got} exp={acc} err={err}"
+                            );
+                        }
+                    }
+                }
+
+                for p in [d_c_arr, d_b_arr, d_a_arr, d_c_host_ptrs, d_c_gpu_ptrs, d_b] {
+                    assert_eq!(cuMemFree_v2(p), CUresult::CUDA_SUCCESS);
+                }
+            }
+
+            assert_eq!(cuModuleUnload(m_set), CUresult::CUDA_SUCCESS);
+            assert_eq!(cuMemUnmap(vmm_a, gran), CUresult::CUDA_SUCCESS);
+            assert_eq!(cuMemRelease(vmm_h), CUresult::CUDA_SUCCESS);
+            assert_eq!(cuMemAddressFree(vmm_a, gran), CUresult::CUDA_SUCCESS);
+        }
+
+        assert_eq!(
+            cublasDestroy_v2(handle),
+            cublasStatus_t::CUBLAS_STATUS_SUCCESS
+        );
+    }
 }

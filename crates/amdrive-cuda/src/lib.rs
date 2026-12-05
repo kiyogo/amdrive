@@ -53,6 +53,12 @@ use vulkan_dev_backend::{
 type LoweredSpvKey = (u64, String, [u32; 3]);
 type PipelineCacheKey = (u64, String, [u32; 3], u32);
 
+/// Synthetic `GpuMemoryManager` VA aperture (`16 TiB..16 TiB + 64 GiB`), disjoint from both
+/// Mesa RADV's low Vulkan `bufferDeviceAddress` allocations (`~0x0001_0000_0000`) and VMM
+/// (`0x0100_0000_0000..0x1000_0000_0000`).
+const GPU_MEM_APERTURE_BASE: u64 = 0x1000_0000_0000;
+const GPU_MEM_APERTURE_SIZE: u64 = 64 * 1024 * 1024 * 1024;
+
 #[derive(Clone, Copy, Debug)]
 struct HostPinnedEntry {
     handle: BufferHandle,
@@ -74,6 +80,8 @@ struct ContextState {
     pure_device_local_allocs: u64,
     bar2_fallback_allocs: u64,
     buffers: BTreeMap<BufferHandle, VulkanBuffer>,
+    /// Reverse lookup from live Vulkan `bufferDeviceAddress` base -> `(BufferHandle, max_len)`.
+    bda_index: BTreeMap<u64, (BufferHandle, u64)>,
     /// Pinned host allocations keyed by host pointer base address.
     host_allocs: BTreeMap<usize, HostPinnedEntry>,
     lowered_spv: BTreeMap<LoweredSpvKey, CompiledSpirvKernel>,
@@ -82,6 +90,92 @@ struct ContextState {
 }
 
 impl ContextState {
+    fn insert_buffer(&mut self, handle: BufferHandle, buf: VulkanBuffer) {
+        let bda = buf.device_address;
+        let max_len = buf.as_view().max_len;
+        if bda != 0 && max_len > 0 {
+            self.bda_index.insert(bda, (handle, max_len));
+        }
+        self.buffers.insert(handle, buf);
+    }
+
+    fn remove_buffer(&mut self, handle: BufferHandle) -> Option<VulkanBuffer> {
+        let buf = self.buffers.remove(&handle)?;
+        if buf.device_address != 0 {
+            self.bda_index.remove(&buf.device_address);
+        }
+        Some(buf)
+    }
+
+    fn resolve_raw_bda(
+        &self,
+        bda: u64,
+        byte_count: u64,
+        need_write: bool,
+    ) -> Option<(VkBufferView, u64)> {
+        if bda == 0 {
+            return None;
+        }
+        if let Some((&base, &(handle, max_len))) = self.bda_index.range(..=bda).next_back() {
+            let off = bda - base;
+            if let Some(end) = off.checked_add(byte_count)
+                && end <= max_len
+                && let Some(buf) = self.buffers.get(&handle)
+            {
+                return Some((buf.as_view(), off));
+            }
+        }
+        for res in self.vmm.reservations.values() {
+            let base = res.sparse_buf.device_address;
+            if base == 0 || bda < base {
+                continue;
+            }
+            let off = bda - base;
+            if let Some(end) = off.checked_add(byte_count)
+                && end <= res.size
+            {
+                let vmm_va = res.va.checked_add(off)?;
+                if res.check_access(vmm_va, byte_count, need_write) {
+                    return Some((res.sparse_buf.as_view(), off));
+                }
+                return None;
+            }
+        }
+        None
+    }
+
+    fn resolve_address_range(&self, dptr: CUdeviceptr) -> Option<(CUdeviceptr, usize)> {
+        if dptr == 0 {
+            return None;
+        }
+        if is_vmm_aperture_addr(dptr) {
+            let res = self.vmm.find_reservation_containing(dptr, 0)?;
+            return Some((res.va, res.size as usize));
+        }
+        let (ap_base, ap_size) = self.mem.aperture_bounds();
+        let ap_start = ap_base.raw();
+        let ap_end = ap_start.saturating_add(ap_size);
+        if dptr >= ap_start && dptr < ap_end {
+            let (alloc, _off) = self.mem.resolve_range(self.id, GpuVa::new(dptr), 0).ok()?;
+            return Some((
+                alloc.va.to_cu_device_ptr().raw(),
+                alloc.mapped_size as usize,
+            ));
+        }
+        if let Some((&base, &(_handle, max_len))) = self.bda_index.range(..=dptr).next_back()
+            && dptr < base.saturating_add(max_len)
+        {
+            return Some((base, max_len as usize));
+        }
+        for res in self.vmm.reservations.values() {
+            let base = res.sparse_buf.device_address;
+            if base != 0 && dptr >= base && dptr < base.saturating_add(res.size) {
+                return Some((base, res.size as usize));
+            }
+        }
+        None
+    }
+
     fn resolve_buffer_view(
         &self,
         dptr: CUdeviceptr,
@@ -93,15 +187,22 @@ impl ContextState {
                 .vmm
                 .resolve_transfer_range(dptr, byte_count, need_write);
         }
-        let (alloc, off) = self
-            .mem
-            .resolve_range(self.id, GpuVa::new(dptr), byte_count)
-            .map_err(|_| CUresult::CUDA_ERROR_INVALID_VALUE)?;
-        let buf = self
-            .buffers
-            .get(&alloc.handle)
-            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
-        Ok((buf.as_view(), off))
+        let (ap_base, ap_size) = self.mem.aperture_bounds();
+        let ap_start = ap_base.raw();
+        let ap_end = ap_start.saturating_add(ap_size);
+        if dptr >= ap_start && dptr < ap_end {
+            let (alloc, off) = self
+                .mem
+                .resolve_range(self.id, GpuVa::new(dptr), byte_count)
+                .map_err(|_| CUresult::CUDA_ERROR_INVALID_VALUE)?;
+            let buf = self
+                .buffers
+                .get(&alloc.handle)
+                .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+            return Ok((buf.as_view(), off));
+        }
+        self.resolve_raw_bda(dptr, byte_count, need_write)
+            .ok_or(CUresult::CUDA_ERROR_INVALID_VALUE)
     }
     fn resolve_pinned_host_range(
         &self,
@@ -132,6 +233,7 @@ impl ContextState {
         }
         self.lowered_spv.clear();
         self.host_allocs.clear();
+        self.bda_index.clear();
         let handles: Vec<BufferHandle> = self.buffers.keys().copied().collect();
         for h in handles {
             if let Some(buf) = self.buffers.remove(&h) {
@@ -523,8 +625,8 @@ impl DriverRuntime {
         let gtt_cap = dev.caps.gtt_total_bytes.max(256 * 1024 * 1024);
         let va_capacity = vram_cap.saturating_add(gtt_cap);
         let mem = GpuMemoryManager::new(
-            GpuVa::new(0x0001_0000_0000),
-            64 * 1024 * 1024 * 1024,
+            GpuVa::new(GPU_MEM_APERTURE_BASE),
+            GPU_MEM_APERTURE_SIZE,
             va_capacity,
             DEFAULT_GPU_PAGE_SIZE,
         )
@@ -546,6 +648,7 @@ impl DriverRuntime {
                 pure_device_local_allocs: 0,
                 bar2_fallback_allocs: 0,
                 buffers: BTreeMap::new(),
+                bda_index: BTreeMap::new(),
                 host_allocs: BTreeMap::new(),
                 lowered_spv: BTreeMap::new(),
                 pipelines: BTreeMap::new(),
@@ -1087,7 +1190,7 @@ pub unsafe extern "C" fn cuMemAlloc_v2(dptr: *mut CUdeviceptr, bytesize: usize) 
             _ => {}
         }
         ctx.device_vram_allocated = ctx.device_vram_allocated.saturating_add(alloc.mapped_size);
-        ctx.buffers.insert(alloc.handle, buf);
+        ctx.insert_buffer(alloc.handle, buf);
         // SAFETY: `dptr` was checked non-null.
         unsafe { *dptr = alloc.va.to_cu_device_ptr().raw() };
         Ok(())
@@ -1112,12 +1215,45 @@ pub extern "C" fn cuMemFree_v2(dptr: CUdeviceptr) -> CUresult {
             .free(ctx.id, alloc.handle)
             .map_err(|_| CUresult::CUDA_ERROR_INVALID_VALUE)?;
         ctx.device_vram_allocated = ctx.device_vram_allocated.saturating_sub(alloc.mapped_size);
-        if let Some(buf) = ctx.buffers.remove(&alloc.handle) {
+        if let Some(buf) = ctx.remove_buffer(alloc.handle) {
             let _ = ctx.vk.synchronize();
             ctx.vk.destroy_buffer(buf);
         }
         Ok(())
     })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuMemGetAddressRange_v2(
+    pbase: *mut CUdeviceptr,
+    psize: *mut usize,
+    dptr: CUdeviceptr,
+) -> CUresult {
+    with_rt(|rt| {
+        let ctx = rt.current_context_mut()?;
+        let (base, size) = ctx
+            .resolve_address_range(dptr)
+            .ok_or(CUresult::CUDA_ERROR_NOT_FOUND)?;
+        if !pbase.is_null() {
+            // SAFETY: `pbase` checked non-null.
+            unsafe { *pbase = base };
+        }
+        if !psize.is_null() {
+            // SAFETY: `psize` checked non-null.
+            unsafe { *psize = size };
+        }
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuMemGetAddressRange(
+    pbase: *mut CUdeviceptr,
+    psize: *mut usize,
+    dptr: CUdeviceptr,
+) -> CUresult {
+    // SAFETY: Delegates directly to `cuMemGetAddressRange_v2`.
+    unsafe { cuMemGetAddressRange_v2(pbase, psize, dptr) }
 }
 
 #[unsafe(no_mangle)]
@@ -1337,7 +1473,7 @@ pub unsafe extern "C" fn cuMemHostAlloc(
         let host_ptr = buf.mapped_host_ptr();
         let dptr = alloc.va.to_cu_device_ptr().raw();
         ctx.pinned_host_bytes = ctx.pinned_host_bytes.saturating_add(alloc.mapped_size);
-        ctx.buffers.insert(alloc.handle, buf);
+        ctx.insert_buffer(alloc.handle, buf);
         ctx.host_allocs.insert(
             host_ptr as usize,
             HostPinnedEntry {
@@ -1377,7 +1513,7 @@ pub extern "C" fn cuMemFreeHost(p: *mut c_void) -> CUresult {
             .free(ctx.id, entry.handle)
             .map_err(|_| CUresult::CUDA_ERROR_INVALID_VALUE)?;
         ctx.pinned_host_bytes = ctx.pinned_host_bytes.saturating_sub(alloc.mapped_size);
-        if let Some(buf) = ctx.buffers.remove(&entry.handle) {
+        if let Some(buf) = ctx.remove_buffer(entry.handle) {
             let _ = ctx.vk.synchronize();
             ctx.vk.destroy_buffer(buf);
         }
@@ -2235,7 +2371,7 @@ pub unsafe extern "C" fn cuModuleLoadData(module: *mut CUmodule, image: *const c
             }
             let _ = &mut buf;
             ctx.device_vram_allocated = ctx.device_vram_allocated.saturating_add(mapped_size);
-            ctx.buffers.insert(alloc.handle, buf);
+            ctx.insert_buffer(alloc.handle, buf);
             ModuleGlobalAlloc {
                 layout: global_layout,
                 handle: Some(alloc.handle),
@@ -2403,7 +2539,7 @@ pub extern "C" fn cuModuleUnload(hmod: CUmodule) -> CUresult {
                     ctx.device_vram_allocated = ctx
                         .device_vram_allocated
                         .saturating_sub(removed.globals.mapped_size);
-                    if let Some(buf) = ctx.buffers.remove(&gh) {
+                    if let Some(buf) = ctx.remove_buffer(gh) {
                         let _ = ctx.vk.synchronize();
                         ctx.vk.destroy_buffer(buf);
                     }
@@ -3359,6 +3495,9 @@ fn lookup_driver_proc(symbol: &str, cuda_version: c_int) -> Result<*mut c_void, 
         }
         "cuMemAlloc" | "cuMemAlloc_v2" => cuMemAlloc_v2 as *const () as *mut c_void,
         "cuMemFree" | "cuMemFree_v2" => cuMemFree_v2 as *const () as *mut c_void,
+        "cuMemGetAddressRange" | "cuMemGetAddressRange_v2" => {
+            cuMemGetAddressRange_v2 as *const () as *mut c_void
+        }
         "cuMemGetInfo" | "cuMemGetInfo_v2" => cuMemGetInfo_v2 as *const () as *mut c_void,
         "cuMemHostAlloc" => cuMemHostAlloc as *const () as *mut c_void,
         "cuMemAllocHost" | "cuMemAllocHost_v2" => cuMemAllocHost_v2 as *const () as *mut c_void,
