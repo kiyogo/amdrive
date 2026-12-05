@@ -1,8 +1,9 @@
 //! Recursive-descent PTX parser building a typed `PtxModule`.
 
 use crate::ast::{
-    CallStmt, DeviceFunc, GuardPred, Instruction, KernelEntry, KernelParam, LocalDecl, Operand,
-    PtxModule, PtxType, RegDecl, SharedDecl, Statement,
+    CallStmt, DeviceFunc, ExternFuncDecl, GlobalSpace, GuardPred, Instruction, KernelEntry,
+    KernelParam, LocalDecl, Operand, ParamDecl, PtxGlobal, PtxModule, PtxType, RegDecl, SharedDecl,
+    Statement, Visibility,
 };
 use crate::error::{PtxError, PtxResult};
 use crate::lexer::{Token, TokenKind, tokenize};
@@ -28,7 +29,85 @@ const SPECIAL_REGS: &[&str] = &[
     "%lanemask_le",
     "%lanemask_gt",
     "%lanemask_ge",
+    "%globaltimer",
 ];
+
+enum ParsedFunc {
+    Def(DeviceFunc),
+    Extern(ExternFuncDecl),
+}
+
+struct BlockScope {
+    id: u32,
+    reg_renames: BTreeMap<String, String>,
+    param_renames: BTreeMap<String, String>,
+}
+
+fn lookup_reg_rename<'a>(scopes: &'a [BlockScope], name: &str) -> Option<&'a str> {
+    scopes
+        .iter()
+        .rev()
+        .find_map(|s| s.reg_renames.get(name).map(String::as_str))
+}
+
+fn lookup_param_rename<'a>(scopes: &'a [BlockScope], name: &str) -> Option<&'a str> {
+    scopes
+        .iter()
+        .rev()
+        .find_map(|s| s.param_renames.get(name).map(String::as_str))
+}
+
+fn resolve_scoped_operand(op: Operand, scopes: &[BlockScope]) -> Operand {
+    match op {
+        Operand::Reg(ref r) => {
+            if let Some(mapped) = lookup_reg_rename(scopes, r) {
+                Operand::Reg(mapped.to_string())
+            } else {
+                op
+            }
+        }
+        Operand::Symbol(ref s) => {
+            if let Some(mapped) = lookup_reg_rename(scopes, s) {
+                Operand::Reg(mapped.to_string())
+            } else if let Some(pm) = lookup_param_rename(scopes, s) {
+                Operand::Symbol(pm.to_string())
+            } else {
+                op
+            }
+        }
+        Operand::Address { base, offset } => {
+            let new_base = if let Some(mapped) = lookup_reg_rename(scopes, &base) {
+                mapped.to_string()
+            } else if let Some(pm) = lookup_param_rename(scopes, &base) {
+                pm.to_string()
+            } else {
+                base
+            };
+            Operand::Address {
+                base: new_base,
+                offset,
+            }
+        }
+        Operand::Vector(elems) => Operand::Vector(
+            elems
+                .into_iter()
+                .map(|e| resolve_scoped_operand(e, scopes))
+                .collect(),
+        ),
+        Operand::PairedDst { val, pred } => Operand::PairedDst {
+            val: lookup_reg_rename(scopes, &val)
+                .map(str::to_string)
+                .unwrap_or(val),
+            pred: lookup_reg_rename(scopes, &pred)
+                .map(str::to_string)
+                .unwrap_or(pred),
+        },
+        Operand::NegPred(inner) => {
+            Operand::NegPred(Box::new(resolve_scoped_operand(*inner, scopes)))
+        }
+        other => other,
+    }
+}
 
 struct Parser {
     tokens: Vec<Token>,
@@ -103,6 +182,8 @@ impl Parser {
         let mut version_minor = 0u32;
         let mut target = String::new();
         let mut address_size = 64u32;
+        let mut globals = Vec::new();
+        let mut extern_funcs = Vec::new();
         let mut functions = Vec::new();
         let mut kernels = Vec::new();
 
@@ -186,47 +267,83 @@ impl Parser {
                     }
                 }
                 TokenKind::Directive(ref d)
-                    if d == ".visible" || d == ".entry" || d == ".func" || d == ".weak" =>
+                    if matches!(
+                        d.as_str(),
+                        ".visible"
+                            | ".weak"
+                            | ".extern"
+                            | ".entry"
+                            | ".func"
+                            | ".global"
+                            | ".const"
+                            | ".shared"
+                    ) =>
                 {
-                    let mut is_func = d == ".func";
-                    if d == ".visible" || d == ".weak" {
-                        self.next();
-                        match self.next() {
-                            Some(Token {
-                                kind: TokenKind::Directive(ref e),
-                                ..
-                            }) if e == ".entry" => {
-                                is_func = false;
+                    let mut visibility = Visibility::Default;
+                    while let Some(Token {
+                        kind: TokenKind::Directive(ref kw),
+                        ..
+                    }) = self.peek().cloned()
+                    {
+                        match kw.as_str() {
+                            ".visible" => {
+                                visibility = Visibility::Visible;
+                                self.next();
                             }
-                            Some(Token {
-                                kind: TokenKind::Directive(ref e),
-                                ..
-                            }) if e == ".func" => {
-                                is_func = true;
+                            ".weak" => {
+                                visibility = Visibility::Weak;
+                                self.next();
                             }
-                            Some(other) => {
-                                return Err(PtxError::ParseError {
-                                    line: other.line,
-                                    msg: format!(
-                                        "expected .entry or .func after {d}, found {:?}",
-                                        other.kind
-                                    ),
-                                });
+                            ".extern" => {
+                                visibility = Visibility::Extern;
+                                self.next();
                             }
-                            None => {
-                                return Err(PtxError::ParseError {
-                                    line: tok.line,
-                                    msg: format!("unexpected EOF after {d}"),
-                                });
+                            _ => break,
+                        }
+                    }
+                    let next_tok = self.next().ok_or_else(|| PtxError::ParseError {
+                        line: tok.line,
+                        msg: format!("unexpected EOF after {d}"),
+                    })?;
+                    match next_tok.kind {
+                        TokenKind::Directive(ref e) if e == ".entry" => {
+                            kernels.push(self.parse_kernel()?);
+                        }
+                        TokenKind::Directive(ref e) if e == ".func" => {
+                            match self.parse_func_or_extern(visibility == Visibility::Extern)? {
+                                ParsedFunc::Def(f) => functions.push(f),
+                                ParsedFunc::Extern(ef) => extern_funcs.push(ef),
                             }
                         }
-                    } else {
-                        self.next();
-                    }
-                    if is_func {
-                        functions.push(self.parse_device_func()?);
-                    } else {
-                        kernels.push(self.parse_kernel()?);
+                        TokenKind::Directive(ref e) if e == ".global" => {
+                            globals.push(self.parse_global_decl(
+                                GlobalSpace::Global,
+                                visibility,
+                                next_tok.line,
+                            )?);
+                        }
+                        TokenKind::Directive(ref e) if e == ".const" => {
+                            globals.push(self.parse_global_decl(
+                                GlobalSpace::Const,
+                                visibility,
+                                next_tok.line,
+                            )?);
+                        }
+                        TokenKind::Directive(ref e) if e == ".shared" => {
+                            globals.push(self.parse_global_decl(
+                                GlobalSpace::Shared,
+                                visibility,
+                                next_tok.line,
+                            )?);
+                        }
+                        other => {
+                            return Err(PtxError::ParseError {
+                                line: next_tok.line,
+                                msg: format!(
+                                    "expected .entry, .func, .global, .const, or .shared, found {other:?}"
+                                ),
+                            });
+                        }
                     }
                 }
                 _ => {
@@ -254,10 +371,17 @@ impl Parser {
             version_minor,
             target,
             address_size,
+            globals,
+            extern_funcs,
             functions,
             kernels,
         };
-        if !module.functions.is_empty() {
+        if !module.functions.is_empty()
+            || module
+                .kernels
+                .iter()
+                .any(|k| k.body.iter().any(|s| matches!(s, Statement::Call(_))))
+        {
             inline_all_device_functions(&mut module)?;
         }
         Ok(module)
@@ -287,12 +411,30 @@ impl Parser {
                 }
             }
             // Optional `.align N` inside parameter declaration
+            let mut align = 0u32;
             if matches!(
                 self.peek().map(|t| &t.kind),
                 Some(TokenKind::Directive(ad)) if ad == ".align"
             ) {
                 self.next();
-                let _ = self.next();
+                match self.next() {
+                    Some(Token {
+                        kind: TokenKind::Int(v),
+                        ..
+                    }) if v > 0 && (v as u32).is_power_of_two() => align = v as u32,
+                    Some(other) => {
+                        return Err(PtxError::ParseError {
+                            line: other.line,
+                            msg: format!("invalid parameter .align value {:?}", other.kind),
+                        });
+                    }
+                    None => {
+                        return Err(PtxError::ParseError {
+                            line,
+                            msg: "missing value after .align".to_string(),
+                        });
+                    }
+                }
             }
             let ty_tok = self.next().ok_or_else(|| PtxError::ParseError {
                 line,
@@ -313,9 +455,36 @@ impl Parser {
                 }
             };
             let (param_name, _) = self.expect_ident()?;
+            let array_len = if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LBracket)) {
+                self.next();
+                let n = match self.next() {
+                    Some(Token {
+                        kind: TokenKind::Int(v),
+                        ..
+                    }) if v > 0 => v as u32,
+                    Some(other) => {
+                        return Err(PtxError::ParseError {
+                            line: other.line,
+                            msg: format!("invalid parameter array length {:?}", other.kind),
+                        });
+                    }
+                    None => {
+                        return Err(PtxError::ParseError {
+                            line,
+                            msg: "missing parameter array length".to_string(),
+                        });
+                    }
+                };
+                self.expect(&TokenKind::RBracket)?;
+                Some(n)
+            } else {
+                None
+            };
             params.push(KernelParam {
                 ty,
                 name: param_name,
+                align: align.max(ty.byte_size()),
+                array_len,
             });
             if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Comma)) {
                 self.next();
@@ -343,13 +512,15 @@ impl Parser {
                         break;
                     }
                 }
+            } else if d == ".noreturn" {
+                self.next();
             } else {
                 break;
             }
         }
     }
 
-    fn parse_device_func(&mut self) -> PtxResult<DeviceFunc> {
+    fn parse_func_or_extern(&mut self, is_extern: bool) -> PtxResult<ParsedFunc> {
         let ret_params = if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LParen)) {
             self.parse_param_list(true)?
         } else {
@@ -358,40 +529,237 @@ impl Parser {
         let (name, _) = self.expect_ident()?;
         let params = self.parse_param_list(true)?;
         self.skip_performance_directives();
+        if is_extern || matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Semicolon)) {
+            self.expect(&TokenKind::Semicolon)?;
+            return Ok(ParsedFunc::Extern(ExternFuncDecl {
+                name,
+                ret_params,
+                params,
+            }));
+        }
         self.expect(&TokenKind::LBrace)?;
-        let mut body = Vec::new();
-        let mut depth = 1usize;
-        while let Some(tok) = self.peek() {
-            match tok.kind {
-                TokenKind::LBrace => {
-                    self.next();
-                    depth += 1;
-                }
-                TokenKind::RBrace => {
-                    self.next();
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
-                }
-                _ => {
-                    if let Some(stmt) = self.parse_statement_opt()? {
-                        body.push(stmt);
-                    }
-                }
-            }
-        }
-        if depth != 0 {
-            return Err(PtxError::ParseError {
-                line: self.current_line(),
-                msg: "unclosed brace in device function body".to_string(),
-            });
-        }
-        Ok(DeviceFunc {
+        let body = self.parse_block_body("device function")?;
+        Ok(ParsedFunc::Def(DeviceFunc {
             name,
             ret_params,
             params,
             body,
+        }))
+    }
+
+    fn push_init_scalar(
+        &mut self,
+        ty: PtxType,
+        out: &mut Vec<u8>,
+        start_line: usize,
+    ) -> PtxResult<()> {
+        let neg = if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Minus)) {
+            self.next();
+            true
+        } else {
+            false
+        };
+        let tok = self.next().ok_or_else(|| PtxError::ParseError {
+            line: start_line,
+            msg: "unexpected EOF in global initializer".to_string(),
+        })?;
+        match tok.kind {
+            TokenKind::Int(v) => {
+                let val = if neg { v.wrapping_neg() } else { v };
+                match ty.byte_size() {
+                    1 => out.push(val as u8),
+                    2 => {
+                        out.extend_from_slice(&(val as u16).to_le_bytes());
+                    }
+                    4 => {
+                        if ty == PtxType::F32 {
+                            out.extend_from_slice(&(val as f32).to_bits().to_le_bytes());
+                        } else {
+                            out.extend_from_slice(&(val as u32).to_le_bytes());
+                        }
+                    }
+                    8 => {
+                        if ty == PtxType::F64 {
+                            out.extend_from_slice(&(val as f64).to_bits().to_le_bytes());
+                        } else {
+                            out.extend_from_slice(&(val as u64).to_le_bytes());
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            TokenKind::Float(fv) => {
+                let v = if neg { -fv } else { fv };
+                match ty.byte_size() {
+                    4 => out.extend_from_slice(&(v as f32).to_bits().to_le_bytes()),
+                    8 => out.extend_from_slice(&v.to_bits().to_le_bytes()),
+                    _ => {
+                        return Err(PtxError::ParseError {
+                            line: tok.line,
+                            msg: format!("float initializer incompatible with {ty:?}"),
+                        });
+                    }
+                }
+            }
+            other => {
+                return Err(PtxError::ParseError {
+                    line: tok.line,
+                    msg: format!("unexpected token {other:?} in global initializer"),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_init_list(
+        &mut self,
+        ty: PtxType,
+        out: &mut Vec<u8>,
+        start_line: usize,
+    ) -> PtxResult<()> {
+        if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LBrace)) {
+            self.next();
+            while !matches!(self.peek().map(|t| &t.kind), Some(TokenKind::RBrace) | None) {
+                self.parse_init_list(ty, out, start_line)?;
+                if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Comma)) {
+                    self.next();
+                }
+            }
+            self.expect(&TokenKind::RBrace)?;
+        } else {
+            self.push_init_scalar(ty, out, start_line)?;
+        }
+        Ok(())
+    }
+
+    fn parse_global_decl(
+        &mut self,
+        space: GlobalSpace,
+        visibility: Visibility,
+        start_line: usize,
+    ) -> PtxResult<PtxGlobal> {
+        let mut align = 0u32;
+        if matches!(
+            self.peek().map(|t| &t.kind),
+            Some(TokenKind::Directive(ad)) if ad == ".align"
+        ) {
+            self.next();
+            match self.next() {
+                Some(Token {
+                    kind: TokenKind::Int(v),
+                    ..
+                }) if v > 0 && (v as u32).is_power_of_two() => align = v as u32,
+                Some(other) => {
+                    return Err(PtxError::ParseError {
+                        line: other.line,
+                        msg: format!("invalid global .align value {:?}", other.kind),
+                    });
+                }
+                None => {
+                    return Err(PtxError::ParseError {
+                        line: start_line,
+                        msg: "missing value after .align".to_string(),
+                    });
+                }
+            }
+        }
+        let ty_tok = self.next().ok_or_else(|| PtxError::ParseError {
+            line: start_line,
+            msg: "missing type in global declaration".to_string(),
+        })?;
+        let ty = match &ty_tok.kind {
+            TokenKind::Directive(td) => {
+                PtxType::from_directive(td).ok_or_else(|| PtxError::ParseError {
+                    line: ty_tok.line,
+                    msg: format!("unsupported global type `{td}`"),
+                })?
+            }
+            other => {
+                return Err(PtxError::ParseError {
+                    line: ty_tok.line,
+                    msg: format!("expected type directive in global declaration, found {other:?}"),
+                });
+            }
+        };
+        let (name, _) = self.expect_ident()?;
+        let mut elem_count = if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LBracket)) {
+            self.next();
+            if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::RBracket)) {
+                self.next();
+                None
+            } else {
+                let n = match self.next() {
+                    Some(Token {
+                        kind: TokenKind::Int(v),
+                        ..
+                    }) if v > 0 => v as u32,
+                    Some(other) => {
+                        return Err(PtxError::ParseError {
+                            line: other.line,
+                            msg: format!("invalid global array length {:?}", other.kind),
+                        });
+                    }
+                    None => {
+                        return Err(PtxError::ParseError {
+                            line: start_line,
+                            msg: "missing global array length".to_string(),
+                        });
+                    }
+                };
+                self.expect(&TokenKind::RBracket)?;
+                Some(n)
+            }
+        } else {
+            Some(1)
+        };
+
+        let is_extern = visibility == Visibility::Extern;
+        let mut init_bytes = Vec::new();
+        if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Eq)) {
+            if is_extern || space == GlobalSpace::Shared {
+                return Err(PtxError::ParseError {
+                    line: self.current_line(),
+                    msg: format!("cannot initialize .extern or .shared global `{name}`"),
+                });
+            }
+            self.next();
+            self.parse_init_list(ty, &mut init_bytes, start_line)?;
+            if elem_count.is_none() {
+                let cnt = (init_bytes.len() as u32).div_ceil(ty.byte_size());
+                elem_count = Some(cnt);
+            }
+        }
+        self.expect(&TokenKind::Semicolon)?;
+
+        let byte_size = match elem_count {
+            Some(cnt) => cnt.saturating_mul(ty.byte_size()),
+            None => 0,
+        };
+        if !init_bytes.is_empty() {
+            if init_bytes.len() > byte_size as usize {
+                return Err(PtxError::ParseError {
+                    line: start_line,
+                    msg: format!(
+                        "initializer for `{name}` ({} bytes) exceeds declared size ({byte_size} bytes)",
+                        init_bytes.len()
+                    ),
+                });
+            }
+            init_bytes.resize(byte_size as usize, 0);
+        } else if !is_extern && space != GlobalSpace::Shared && byte_size > 0 {
+            init_bytes.resize(byte_size as usize, 0);
+        }
+
+        Ok(PtxGlobal {
+            name,
+            space,
+            visibility,
+            align: align.max(ty.byte_size()),
+            ty,
+            elem_count,
+            byte_size,
+            init_bytes,
+            is_extern,
         })
     }
 
@@ -400,37 +768,50 @@ impl Parser {
         let params = self.parse_param_list(false)?;
         self.skip_performance_directives();
         self.expect(&TokenKind::LBrace)?;
+        let body = self.parse_block_body("kernel")?;
+        Ok(KernelEntry { name, params, body })
+    }
 
+    fn parse_block_body(&mut self, kind_name: &str) -> PtxResult<Vec<Statement>> {
         let mut body = Vec::new();
-        let mut depth = 1usize;
+        let mut scopes = vec![BlockScope {
+            id: 0,
+            reg_renames: BTreeMap::new(),
+            param_renames: BTreeMap::new(),
+        }];
+        let mut next_scope_id = 1u32;
+
         while let Some(tok) = self.peek() {
             match tok.kind {
                 TokenKind::LBrace => {
                     self.next();
-                    depth += 1;
+                    scopes.push(BlockScope {
+                        id: next_scope_id,
+                        reg_renames: BTreeMap::new(),
+                        param_renames: BTreeMap::new(),
+                    });
+                    next_scope_id += 1;
                 }
                 TokenKind::RBrace => {
                     self.next();
-                    depth -= 1;
-                    if depth == 0 {
+                    scopes.pop();
+                    if scopes.is_empty() {
                         break;
                     }
                 }
                 _ => {
-                    if let Some(stmt) = self.parse_statement_opt()? {
-                        body.push(stmt);
-                    }
+                    let stmts = self.parse_statement_batch(&mut scopes)?;
+                    body.extend(stmts);
                 }
             }
         }
-        if depth != 0 {
+        if !scopes.is_empty() {
             return Err(PtxError::ParseError {
                 line: self.current_line(),
-                msg: "unclosed brace in kernel body".to_string(),
+                msg: format!("unclosed brace in {kind_name} body"),
             });
         }
-
-        Ok(KernelEntry { name, params, body })
+        Ok(body)
     }
 
     fn parse_mem_decl(
@@ -511,17 +892,11 @@ impl Parser {
         Ok((align.max(ty.byte_size()), ty, name, count))
     }
 
-    fn parse_statement_opt(&mut self) -> PtxResult<Option<Statement>> {
+    fn parse_statement_batch(&mut self, scopes: &mut [BlockScope]) -> PtxResult<Vec<Statement>> {
         let tok = self.peek().cloned().ok_or_else(|| PtxError::ParseError {
             line: self.current_line(),
             msg: "unexpected EOF inside kernel body".to_string(),
         })?;
-
-        // Nested scope `{ ... }` emitted by nvcc around debug/call blocks
-        if tok.kind == TokenKind::LBrace {
-            self.next();
-            return Ok(None);
-        }
 
         // Directives inside kernel body
         if let TokenKind::Directive(ref d) = tok.kind {
@@ -535,7 +910,7 @@ impl Parser {
                         break;
                     }
                 }
-                return Ok(None);
+                return Ok(Vec::new());
             }
             if d == ".pragma" {
                 self.next();
@@ -544,7 +919,7 @@ impl Parser {
                         break;
                     }
                 }
-                return Ok(None);
+                return Ok(Vec::new());
             }
             if d == ".reg" {
                 self.next();
@@ -566,54 +941,139 @@ impl Parser {
                         });
                     }
                 };
-                let (prefix, _) = self.expect_ident()?;
-                let count = if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LAngle)) {
-                    self.next();
-                    let n = match self.next() {
-                        Some(Token {
-                            kind: TokenKind::Int(v),
-                            ..
-                        }) if v > 0 => v as u32,
-                        Some(other) => {
-                            return Err(PtxError::ParseError {
-                                line: other.line,
-                                msg: format!("invalid register count {:?}", other.kind),
-                            });
-                        }
-                        None => {
-                            return Err(PtxError::ParseError {
-                                line: tok.line,
-                                msg: "missing register count".to_string(),
-                            });
-                        }
+                let is_nested = scopes.len() > 1;
+                let mut decls = Vec::new();
+                loop {
+                    let (raw_prefix, _) = self.expect_ident()?;
+                    let count = if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LAngle)) {
+                        self.next();
+                        let n = match self.next() {
+                            Some(Token {
+                                kind: TokenKind::Int(v),
+                                ..
+                            }) if v > 0 => v as u32,
+                            Some(other) => {
+                                return Err(PtxError::ParseError {
+                                    line: other.line,
+                                    msg: format!("invalid register count {:?}", other.kind),
+                                });
+                            }
+                            None => {
+                                return Err(PtxError::ParseError {
+                                    line: tok.line,
+                                    msg: "missing register count".to_string(),
+                                });
+                            }
+                        };
+                        self.expect(&TokenKind::RAngle)?;
+                        Some(n)
+                    } else {
+                        None
                     };
-                    self.expect(&TokenKind::RAngle)?;
-                    Some(n)
-                } else {
-                    None
-                };
+                    let emitted_prefix = if is_nested {
+                        if let Some(cur) = scopes.last_mut() {
+                            let renamed =
+                                format!("%__blk{}_{}", cur.id, raw_prefix.trim_start_matches('%'));
+                            match count {
+                                Some(n) => {
+                                    for idx in 0..n {
+                                        cur.reg_renames.insert(
+                                            format!("{raw_prefix}{idx}"),
+                                            format!("{renamed}{idx}"),
+                                        );
+                                    }
+                                }
+                                None => {
+                                    cur.reg_renames.insert(raw_prefix, renamed.clone());
+                                }
+                            }
+                            renamed
+                        } else {
+                            raw_prefix
+                        }
+                    } else {
+                        if !raw_prefix.starts_with('%')
+                            && let Some(cur) = scopes.last_mut()
+                        {
+                            let renamed = format!("%{raw_prefix}");
+                            match count {
+                                Some(n) => {
+                                    for idx in 0..n {
+                                        cur.reg_renames.insert(
+                                            format!("{raw_prefix}{idx}"),
+                                            format!("{renamed}{idx}"),
+                                        );
+                                    }
+                                }
+                                None => {
+                                    cur.reg_renames.insert(raw_prefix, renamed.clone());
+                                }
+                            }
+                            decls.push(Statement::RegDecl(RegDecl {
+                                ty,
+                                prefix: renamed,
+                                count,
+                            }));
+                            if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Comma)) {
+                                self.next();
+                                continue;
+                            }
+                            break;
+                        }
+                        raw_prefix
+                    };
+                    decls.push(Statement::RegDecl(RegDecl {
+                        ty,
+                        prefix: emitted_prefix,
+                        count,
+                    }));
+                    if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Comma)) {
+                        self.next();
+                    } else {
+                        break;
+                    }
+                }
                 self.expect(&TokenKind::Semicolon)?;
-                return Ok(Some(Statement::RegDecl(RegDecl { ty, prefix, count })));
+                return Ok(decls);
             }
             if d == ".shared" {
                 self.next();
                 let (align, ty, name, count) = self.parse_mem_decl(".shared", tok.line)?;
-                return Ok(Some(Statement::SharedDecl(SharedDecl {
+                return Ok(vec![Statement::SharedDecl(SharedDecl {
                     align,
                     ty,
                     name,
                     count,
-                })));
+                })]);
             }
             if d == ".local" {
                 self.next();
                 let (align, ty, name, count) = self.parse_mem_decl(".local", tok.line)?;
-                return Ok(Some(Statement::LocalDecl(LocalDecl {
+                return Ok(vec![Statement::LocalDecl(LocalDecl {
                     align,
                     ty,
                     name,
                     count,
-                })));
+                })]);
+            }
+            if d == ".param" {
+                self.next();
+                let (align, ty, raw_name, count) = self.parse_mem_decl(".param", tok.line)?;
+                let name = if scopes.len() > 1
+                    && let Some(cur) = scopes.last_mut()
+                {
+                    let renamed = format!("__sp{}_{raw_name}", cur.id);
+                    cur.param_renames.insert(raw_name, renamed.clone());
+                    renamed
+                } else {
+                    raw_name
+                };
+                return Ok(vec![Statement::ParamDecl(ParamDecl {
+                    align,
+                    ty,
+                    name,
+                    count,
+                })]);
             }
             return Err(PtxError::UnsupportedInstruction {
                 line: tok.line,
@@ -627,7 +1087,7 @@ impl Parser {
         {
             let (label, _) = self.expect_ident()?;
             self.expect(&TokenKind::Colon)?;
-            return Ok(Some(Statement::Label(label)));
+            return Ok(vec![Statement::Label(label)]);
         }
 
         // Optional predicate guard: @%p1 or @!%p1
@@ -639,7 +1099,10 @@ impl Parser {
             } else {
                 false
             };
-            let (reg, _) = self.expect_ident()?;
+            let (raw_reg, _) = self.expect_ident()?;
+            let reg = lookup_reg_rename(scopes, &raw_reg)
+                .map(str::to_string)
+                .unwrap_or(raw_reg);
             Some(GuardPred { negated, reg })
         } else {
             None
@@ -668,7 +1131,10 @@ impl Parser {
                 self.next();
                 while !matches!(self.peek().map(|t| &t.kind), Some(TokenKind::RParen) | None) {
                     let (r, _) = self.expect_ident()?;
-                    ret_regs.push(r);
+                    let mapped = lookup_reg_rename(scopes, &r)
+                        .map(str::to_string)
+                        .unwrap_or(r);
+                    ret_regs.push(mapped);
                     if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Comma)) {
                         self.next();
                     }
@@ -682,7 +1148,8 @@ impl Parser {
                 self.next();
                 self.expect(&TokenKind::LParen)?;
                 while !matches!(self.peek().map(|t| &t.kind), Some(TokenKind::RParen) | None) {
-                    args.push(self.parse_operand()?);
+                    let op = self.parse_operand()?;
+                    args.push(resolve_scoped_operand(op, scopes));
                     if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Comma)) {
                         self.next();
                     }
@@ -690,13 +1157,13 @@ impl Parser {
                 self.expect(&TokenKind::RParen)?;
             }
             self.expect(&TokenKind::Semicolon)?;
-            return Ok(Some(Statement::Call(CallStmt {
+            return Ok(vec![Statement::Call(CallStmt {
                 line,
                 guard,
                 ret_regs,
                 callee,
                 args,
-            })));
+            })]);
         }
 
         let mut operands = Vec::new();
@@ -704,20 +1171,21 @@ impl Parser {
             self.peek().map(|t| &t.kind),
             Some(TokenKind::Semicolon) | None
         ) {
-            operands.push(self.parse_operand()?);
+            let op = self.parse_operand()?;
+            operands.push(resolve_scoped_operand(op, scopes));
             if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Comma)) {
                 self.next();
             }
         }
         self.expect(&TokenKind::Semicolon)?;
 
-        Ok(Some(Statement::Inst(Instruction {
+        Ok(vec![Statement::Inst(Instruction {
             line,
             guard,
             opcode,
             modifiers,
             operands,
-        })))
+        })])
     }
 
     fn parse_operand(&mut self) -> PtxResult<Operand> {
@@ -792,29 +1260,13 @@ impl Parser {
                 Ok(Operand::NegPred(Box::new(inner)))
             }
             TokenKind::Ident(s) => {
-                // Paired destination operand `d|p` (e.g. `shfl.sync.down.b32 %r1|%p1, ...`)
+                // Paired destination operand `d|p` (e.g. `shfl.sync.down.b32 %r1|%p1, ...` or `r0|p`)
                 if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Pipe)) {
                     self.next();
-                    let (pred, pred_line) = self.expect_ident()?;
-                    if !(s.starts_with('%') || s == "_") {
-                        return Err(PtxError::ParseError {
-                            line: tok.line,
-                            msg: format!(
-                                "paired destination value must be register or `_`, found `{s}`"
-                            ),
-                        });
-                    }
-                    if !(pred.starts_with('%') || pred == "_") {
-                        return Err(PtxError::ParseError {
-                            line: pred_line,
-                            msg: format!(
-                                "paired destination predicate must be register or `_`, found `{pred}`"
-                            ),
-                        });
-                    }
+                    let (pred, _pred_line) = self.expect_ident()?;
                     return Ok(Operand::PairedDst { val: s, pred });
                 }
-                if SPECIAL_REGS.contains(&s.as_str()) {
+                if SPECIAL_REGS.contains(&s.as_str()) || s.starts_with("%envreg") {
                     Ok(Operand::SpecialReg(s))
                 } else if s.starts_with('%') {
                     Ok(Operand::Reg(s))
@@ -916,6 +1368,7 @@ fn rename_operand(
 fn inline_body_recursive(
     body: &[Statement],
     funcs: &BTreeMap<String, DeviceFunc>,
+    extern_funcs: &BTreeSet<String>,
     call_stack: &mut Vec<String>,
     counter: &mut u32,
 ) -> PtxResult<Vec<Statement>> {
@@ -925,6 +1378,10 @@ fn inline_body_recursive(
             out.push(stmt.clone());
             continue;
         };
+        if !funcs.contains_key(&call.callee) && extern_funcs.contains(&call.callee) {
+            out.push(Statement::Call(call.clone()));
+            continue;
+        }
         if call_stack.contains(&call.callee) {
             return Err(PtxError::SemanticError {
                 msg: format!(
@@ -965,7 +1422,8 @@ fn inline_body_recursive(
         }
 
         call_stack.push(call.callee.clone());
-        let expanded_callee_body = inline_body_recursive(&callee.body, funcs, call_stack, counter)?;
+        let expanded_callee_body =
+            inline_body_recursive(&callee.body, funcs, extern_funcs, call_stack, counter)?;
         call_stack.pop();
 
         let id = *counter;
@@ -1055,7 +1513,7 @@ fn inline_body_recursive(
         });
         for s in &expanded_callee_body {
             match s {
-                Statement::RegDecl(_) | Statement::LocalDecl(_) => {}
+                Statement::RegDecl(_) | Statement::LocalDecl(_) | Statement::ParamDecl(_) => {}
                 Statement::SharedDecl(sd) => out.push(Statement::SharedDecl(sd.clone())),
                 Statement::Label(l) => out.push(Statement::Label(format!("{prefix}_{l}"))),
                 Statement::Inst(inst) => {
@@ -1166,10 +1624,18 @@ fn inline_all_device_functions(module: &mut PtxModule) -> PtxResult<()> {
         .iter()
         .map(|f| (f.name.clone(), f.clone()))
         .collect();
+    let extern_funcs: BTreeSet<String> =
+        module.extern_funcs.iter().map(|f| f.name.clone()).collect();
     let mut counter = 0u32;
     for kernel in &mut module.kernels {
         let mut stack = Vec::new();
-        kernel.body = inline_body_recursive(&kernel.body, &funcs, &mut stack, &mut counter)?;
+        kernel.body = inline_body_recursive(
+            &kernel.body,
+            &funcs,
+            &extern_funcs,
+            &mut stack,
+            &mut counter,
+        )?;
     }
     Ok(())
 }

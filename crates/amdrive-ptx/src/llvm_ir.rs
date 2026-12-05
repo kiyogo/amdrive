@@ -6,11 +6,25 @@
 //!   `@llvm.amdgcn.workitem.id.*`, `@llvm.amdgcn.workgroup.id.*`,
 //!   `@llvm.amdgcn.dispatch.ptr()`, `@llvm.amdgcn.s.barrier()`.
 
-use crate::ast::{Instruction, KernelEntry, Operand, PtxModule, PtxType, Statement};
+use crate::ast::{GlobalSpace, Instruction, KernelEntry, Operand, PtxModule, PtxType, Statement};
 use crate::error::{PtxError, PtxResult};
 use std::collections::{BTreeMap, BTreeSet};
 
 const WARP32_OPCODES: &[&str] = &["match", "redux"];
+
+fn format_llvm_byte_array(bytes: &[u8]) -> String {
+    if bytes.iter().all(|&b| b == 0) {
+        return "zeroinitializer".to_string();
+    }
+    let mut s = String::with_capacity(bytes.len() * 3 + 4);
+    s.push_str("c\"");
+    for &b in bytes {
+        use std::fmt::Write;
+        let _ = write!(s, "\\{b:02X}");
+    }
+    s.push('"');
+    s
+}
 
 /// Lowers an entire `PtxModule` to LLVM 21 IR targeting `amdgcn-amd-amdhsa` (`gfx803`).
 pub fn lower_module_to_amdgpu_llvm_ir(module: &PtxModule) -> PtxResult<String> {
@@ -35,9 +49,68 @@ pub fn lower_module_to_amdgpu_llvm_ir(module: &PtxModule) -> PtxResult<String> {
 
     let mut used_intrinsics = BTreeSet::new();
     let mut shared_globals_ir = String::new();
+    let mut module_globals: BTreeMap<String, String> = BTreeMap::new();
+    let mut module_shared_globals: BTreeMap<String, String> = BTreeMap::new();
+    let mut dyn_shared_name: Option<String> = None;
+
+    for g in &module.globals {
+        let san = sanitize_ident(&g.name);
+        match g.space {
+            GlobalSpace::Global | GlobalSpace::Const => {
+                let gname = format!("@__amdrive_g_{san}");
+                if g.is_extern {
+                    shared_globals_ir.push_str(&format!(
+                        "{gname} = external addrspace(1) global [0 x i8], align {}\n",
+                        g.align
+                    ));
+                } else {
+                    let linkage = if g.space == GlobalSpace::Const {
+                        "internal addrspace(1) constant"
+                    } else {
+                        "internal addrspace(1) global"
+                    };
+                    let init_lit = format_llvm_byte_array(&g.init_bytes);
+                    shared_globals_ir.push_str(&format!(
+                        "{gname} = {linkage} [{} x i8] {init_lit}, align {}\n",
+                        g.byte_size.max(1),
+                        g.align
+                    ));
+                }
+                module_globals.insert(g.name.clone(), gname);
+            }
+            GlobalSpace::Shared => {
+                if g.is_extern {
+                    let dname = dyn_shared_name.get_or_insert_with(|| {
+                        let n = "@__amdrive_dyn_lds".to_string();
+                        shared_globals_ir.push_str(&format!(
+                            "{n} = external addrspace(3) global [0 x i8], align {}\n",
+                            g.align.max(16)
+                        ));
+                        n
+                    });
+                    module_shared_globals.insert(g.name.clone(), dname.clone());
+                } else {
+                    let sname = format!("@__amdrive_mod_lds_{san}");
+                    shared_globals_ir.push_str(&format!(
+                        "{sname} = internal addrspace(3) global [{} x i8] undef, align {}\n",
+                        g.byte_size.max(1),
+                        g.align
+                    ));
+                    module_shared_globals.insert(g.name.clone(), sname);
+                }
+            }
+        }
+    }
+
     let mut kernels_ir = String::new();
     for kernel in &module.kernels {
-        let kir = lower_kernel(kernel, &mut used_intrinsics, &mut shared_globals_ir)?;
+        let kir = lower_kernel(
+            kernel,
+            &module_globals,
+            &module_shared_globals,
+            &mut used_intrinsics,
+            &mut shared_globals_ir,
+        )?;
         kernels_ir.push_str(&kir);
         kernels_ir.push('\n');
     }
@@ -75,8 +148,11 @@ fn format_llvm_f64(v: f64) -> String {
 struct KernelLowerer<'a> {
     reg_types: BTreeMap<String, PtxType>,
     param_types: BTreeMap<String, PtxType>,
+    param_slots: BTreeMap<String, String>,
+    module_globals: &'a BTreeMap<String, String>,
     shared_globals: BTreeMap<String, String>,
     local_slots: BTreeMap<String, String>,
+    bar_red_scratch: Option<String>,
     tmp_counter: u32,
     used_intrinsics: &'a mut BTreeSet<&'static str>,
     ir: String,
@@ -107,6 +183,78 @@ impl<'a> KernelLowerer<'a> {
             })
     }
 
+    fn coerce_reg_loaded(
+        &mut self,
+        val: String,
+        rty: PtxType,
+        expected_ty: PtxType,
+        line: usize,
+    ) -> PtxResult<String> {
+        if rty.llvm_type() == expected_ty.llvm_type() {
+            return Ok(val);
+        }
+        if rty.bit_width() == expected_ty.bit_width() {
+            let cast = self.next_tmp();
+            self.ir.push_str(&format!(
+                "  {cast} = bitcast {} {val} to {}\n",
+                rty.llvm_type(),
+                expected_ty.llvm_type()
+            ));
+            return Ok(cast);
+        }
+        // PTX ISA relaxed integer/bit width conversion (e.g. .b32/.b64 reg used as .u8/.u16/.s32).
+        if !rty.is_float()
+            && !expected_ty.is_float()
+            && rty != PtxType::Pred
+            && expected_ty != PtxType::Pred
+        {
+            let tmp = self.next_tmp();
+            let op = if rty.bit_width() > expected_ty.bit_width() {
+                "trunc"
+            } else if rty.is_signed_int() {
+                "sext"
+            } else {
+                "zext"
+            };
+            self.ir.push_str(&format!(
+                "  {tmp} = {op} {} {val} to {}\n",
+                rty.llvm_type(),
+                expected_ty.llvm_type()
+            ));
+            return Ok(tmp);
+        }
+        if expected_ty == PtxType::F16 && !rty.is_float() && rty != PtxType::Pred {
+            let bits16 = if rty.bit_width() == 16 {
+                val
+            } else if rty.bit_width() > 16 {
+                let t = self.next_tmp();
+                self.ir
+                    .push_str(&format!("  {t} = trunc {} {val} to i16\n", rty.llvm_type()));
+                t
+            } else {
+                let t = self.next_tmp();
+                self.ir
+                    .push_str(&format!("  {t} = zext {} {val} to i16\n", rty.llvm_type()));
+                t
+            };
+            let h = self.next_tmp();
+            self.ir
+                .push_str(&format!("  {h} = bitcast i16 {bits16} to half\n"));
+            return Ok(h);
+        }
+        if rty == PtxType::F16 && !expected_ty.is_float() && expected_ty != PtxType::Pred {
+            let bits16 = self.next_tmp();
+            self.ir
+                .push_str(&format!("  {bits16} = bitcast half {val} to i16\n"));
+            return self.coerce_reg_loaded(bits16, PtxType::U16, expected_ty, line);
+        }
+        Err(PtxError::SemanticError {
+            msg: format!(
+                "incompatible register type {rty:?} for expected {expected_ty:?} at line {line}"
+            ),
+        })
+    }
+
     fn load_operand(
         &mut self,
         op: &Operand,
@@ -122,37 +270,72 @@ impl<'a> KernelLowerer<'a> {
                     "  {tmp} = load {}, ptr addrspace(5) {slot}\n",
                     rty.llvm_type()
                 ));
-                if rty.llvm_type() == expected_ty.llvm_type() {
-                    Ok(tmp)
-                } else if rty.bit_width() == expected_ty.bit_width() {
-                    let cast = self.next_tmp();
-                    self.ir.push_str(&format!(
-                        "  {cast} = bitcast {} {tmp} to {}\n",
-                        rty.llvm_type(),
-                        expected_ty.llvm_type()
-                    ));
-                    Ok(cast)
-                } else {
-                    Err(PtxError::SemanticError {
-                        msg: format!(
-                            "incompatible register type {rty:?} for expected {expected_ty:?} at line {line}"
-                        ),
-                    })
-                }
+                self.coerce_reg_loaded(tmp, rty, expected_ty, line)
             }
-            Operand::SpecialReg(sr) => self.load_special_reg(sr, line),
+            Operand::SpecialReg(sr) => {
+                let v = self.load_special_reg(sr, line)?;
+                let sr_ty = if sr == "%globaltimer" {
+                    PtxType::U64
+                } else {
+                    PtxType::U32
+                };
+                self.coerce_reg_loaded(v, sr_ty, expected_ty, line)
+            }
             Operand::Symbol(sym) => {
-                if let Some(gname) = self.shared_globals.get(sym).cloned() {
-                    let p32 = self.next_tmp();
+                if let Some(gname) = self.module_globals.get(sym).cloned() {
+                    let p64 = self.next_tmp();
                     self.ir.push_str(&format!(
-                        "  {p32} = ptrtoint ptr addrspace(3) {gname} to i32\n"
+                        "  {p64} = ptrtoint ptr addrspace(1) {gname} to i64\n"
                     ));
+                    if expected_ty.bit_width() == 64 {
+                        Ok(p64)
+                    } else if expected_ty.bit_width() == 32 {
+                        let p32 = self.next_tmp();
+                        self.ir
+                            .push_str(&format!("  {p32} = trunc i64 {p64} to i32\n"));
+                        Ok(p32)
+                    } else {
+                        Err(PtxError::SemanticError {
+                            msg: format!(
+                                "cannot load global address `{sym}` into {expected_ty:?} at line {line}"
+                            ),
+                        })
+                    }
+                } else if let Some(pslot) = self.param_slots.get(sym).cloned() {
+                    let flat = self.next_tmp();
+                    let p64 = self.next_tmp();
+                    self.ir.push_str(&format!(
+                        "  {flat} = addrspacecast ptr addrspace(5) {pslot} to ptr\n\
+                         \x20 {p64} = ptrtoint ptr {flat} to i64\n"
+                    ));
+                    if expected_ty.bit_width() == 64 {
+                        Ok(p64)
+                    } else if expected_ty.bit_width() == 32 {
+                        let p32 = self.next_tmp();
+                        self.ir
+                            .push_str(&format!("  {p32} = trunc i64 {p64} to i32\n"));
+                        Ok(p32)
+                    } else {
+                        Err(PtxError::SemanticError {
+                            msg: format!(
+                                "cannot load param address `{sym}` into {expected_ty:?} at line {line}"
+                            ),
+                        })
+                    }
+                } else if let Some(gname) = self.shared_globals.get(sym).cloned() {
                     if expected_ty.bit_width() == 32 {
+                        let p32 = self.next_tmp();
+                        self.ir.push_str(&format!(
+                            "  {p32} = ptrtoint ptr addrspace(3) {gname} to i32\n"
+                        ));
                         Ok(p32)
                     } else if expected_ty.bit_width() == 64 {
+                        let flat = self.next_tmp();
                         let p64 = self.next_tmp();
-                        self.ir
-                            .push_str(&format!("  {p64} = zext i32 {p32} to i64\n"));
+                        self.ir.push_str(&format!(
+                            "  {flat} = addrspacecast ptr addrspace(3) {gname} to ptr\n\
+                             \x20 {p64} = ptrtoint ptr {flat} to i64\n"
+                        ));
                         Ok(p64)
                     } else {
                         Err(PtxError::SemanticError {
@@ -162,16 +345,19 @@ impl<'a> KernelLowerer<'a> {
                         })
                     }
                 } else if let Some(lname) = self.local_slots.get(sym).cloned() {
-                    let p32 = self.next_tmp();
-                    self.ir.push_str(&format!(
-                        "  {p32} = ptrtoint ptr addrspace(5) {lname} to i32\n"
-                    ));
                     if expected_ty.bit_width() == 32 {
+                        let p32 = self.next_tmp();
+                        self.ir.push_str(&format!(
+                            "  {p32} = ptrtoint ptr addrspace(5) {lname} to i32\n"
+                        ));
                         Ok(p32)
                     } else if expected_ty.bit_width() == 64 {
+                        let flat = self.next_tmp();
                         let p64 = self.next_tmp();
-                        self.ir
-                            .push_str(&format!("  {p64} = zext i32 {p32} to i64\n"));
+                        self.ir.push_str(&format!(
+                            "  {flat} = addrspacecast ptr addrspace(5) {lname} to ptr\n\
+                             \x20 {p64} = ptrtoint ptr {flat} to i64\n"
+                        ));
                         Ok(p64)
                     } else {
                         Err(PtxError::SemanticError {
@@ -201,7 +387,13 @@ impl<'a> KernelLowerer<'a> {
                     ));
                     Ok(t)
                 } else {
-                    Ok(format!("{v}"))
+                    let masked = match expected_ty.bit_width() {
+                        8 => (*v as i8).to_string(),
+                        16 => (*v as i16).to_string(),
+                        32 => (*v as i32).to_string(),
+                        _ => v.to_string(),
+                    };
+                    Ok(masked)
                 }
             }
             Operand::FloatLit(v) => {
@@ -385,6 +577,15 @@ impl<'a> KernelLowerer<'a> {
                 ));
                 Ok(tmp)
             }
+            "%globaltimer" => {
+                self.used_intrinsics
+                    .insert("declare i64 @llvm.amdgcn.s.memrealtime() nounwind");
+                self.ir.push_str(&format!(
+                    "  {tmp} = call i64 @llvm.amdgcn.s.memrealtime()\n"
+                ));
+                Ok(tmp)
+            }
+            s if s.starts_with("%envreg") => Ok("0".to_string()),
             "%warpid" => Err(PtxError::UnsupportedWarpOperation {
                 line,
                 opcode: sr.to_string(),
@@ -476,6 +677,57 @@ impl<'a> KernelLowerer<'a> {
                 rty.llvm_type()
             ));
             Ok(())
+        } else if !rty.is_float()
+            && !val_ty.is_float()
+            && rty != PtxType::Pred
+            && val_ty != PtxType::Pred
+        {
+            // PTX ISA allows storing narrower or wider scalar values into integer/bit registers.
+            let conv = self.next_tmp();
+            let op = if rty.bit_width() > val_ty.bit_width() {
+                if val_ty.is_signed_int() {
+                    "sext"
+                } else {
+                    "zext"
+                }
+            } else {
+                "trunc"
+            };
+            self.ir.push_str(&format!(
+                "  {conv} = {op} {} {val} to {}\n  store {} {conv}, ptr addrspace(5) {slot}\n",
+                val_ty.llvm_type(),
+                rty.llvm_type(),
+                rty.llvm_type()
+            ));
+            Ok(())
+        } else if val_ty == PtxType::F16 && !rty.is_float() && rty != PtxType::Pred {
+            let bits16 = self.next_tmp();
+            self.ir
+                .push_str(&format!("  {bits16} = bitcast half {val} to i16\n"));
+            self.store_reg(reg, &bits16, PtxType::U16, line)
+        } else if rty == PtxType::F16 && !val_ty.is_float() && val_ty != PtxType::Pred {
+            let bits16 = if val_ty.bit_width() == 16 {
+                val.to_string()
+            } else if val_ty.bit_width() > 16 {
+                let t = self.next_tmp();
+                self.ir.push_str(&format!(
+                    "  {t} = trunc {} {val} to i16\n",
+                    val_ty.llvm_type()
+                ));
+                t
+            } else {
+                let t = self.next_tmp();
+                self.ir.push_str(&format!(
+                    "  {t} = zext {} {val} to i16\n",
+                    val_ty.llvm_type()
+                ));
+                t
+            };
+            let h = self.next_tmp();
+            self.ir.push_str(&format!(
+                "  {h} = bitcast i16 {bits16} to half\n  store half {h}, ptr addrspace(5) {slot}\n"
+            ));
+            Ok(())
         } else {
             Err(PtxError::SemanticError {
                 msg: format!(
@@ -483,6 +735,90 @@ impl<'a> KernelLowerer<'a> {
                 ),
             })
         }
+    }
+
+    fn int_ty_for_bits(bits: u32) -> Option<PtxType> {
+        match bits {
+            8 => Some(PtxType::U8),
+            16 => Some(PtxType::U16),
+            32 => Some(PtxType::U32),
+            64 => Some(PtxType::U64),
+            _ => None,
+        }
+    }
+
+    fn load_raw_bits(&mut self, op: &Operand, bits: u32, line: usize) -> PtxResult<String> {
+        let target_ty = Self::int_ty_for_bits(bits).ok_or_else(|| PtxError::SemanticError {
+            msg: format!("unsupported vector element bit width {bits} at line {line}"),
+        })?;
+        match op {
+            Operand::Reg(r) => {
+                let rty = self.reg_ty(r, line)?;
+                let tmp = self.next_tmp();
+                let slot = Self::slot_name(r);
+                self.ir.push_str(&format!(
+                    "  {tmp} = load {}, ptr addrspace(5) {slot}\n",
+                    rty.llvm_type()
+                ));
+                let raw_same = if rty.is_float() {
+                    let int_ty = Self::int_ty_for_bits(rty.bit_width()).ok_or_else(|| {
+                        PtxError::SemanticError {
+                            msg: format!("unexpected float bit width at line {line}"),
+                        }
+                    })?;
+                    let bc = self.next_tmp();
+                    self.ir.push_str(&format!(
+                        "  {bc} = bitcast {} {tmp} to {}\n",
+                        rty.llvm_type(),
+                        int_ty.llvm_type()
+                    ));
+                    (bc, int_ty)
+                } else {
+                    (tmp, rty)
+                };
+                if raw_same.1.bit_width() == bits {
+                    Ok(raw_same.0)
+                } else if raw_same.1.bit_width() > bits {
+                    let tr = self.next_tmp();
+                    self.ir.push_str(&format!(
+                        "  {tr} = trunc {} {} to {}\n",
+                        raw_same.1.llvm_type(),
+                        raw_same.0,
+                        target_ty.llvm_type()
+                    ));
+                    Ok(tr)
+                } else {
+                    let zx = self.next_tmp();
+                    self.ir.push_str(&format!(
+                        "  {zx} = zext {} {} to {}\n",
+                        raw_same.1.llvm_type(),
+                        raw_same.0,
+                        target_ty.llvm_type()
+                    ));
+                    Ok(zx)
+                }
+            }
+            Operand::IntLit(v) => {
+                let masked = match bits {
+                    8 => (*v as u8) as i64,
+                    16 => (*v as u16) as i64,
+                    32 => (*v as u32) as i64,
+                    _ => *v,
+                };
+                Ok(format!("{masked}"))
+            }
+            _ => self.load_operand(op, target_ty, line),
+        }
+    }
+
+    fn store_raw_bits(&mut self, reg: &str, val: &str, bits: u32, line: usize) -> PtxResult<()> {
+        if reg == "_" {
+            return Ok(());
+        }
+        let val_ty = Self::int_ty_for_bits(bits).ok_or_else(|| PtxError::SemanticError {
+            msg: format!("unsupported vector element bit width {bits} at line {line}"),
+        })?;
+        self.store_reg(reg, val, val_ty, line)
     }
 
     fn inst_type(inst: &Instruction) -> PtxResult<PtxType> {
@@ -511,42 +847,47 @@ impl<'a> KernelLowerer<'a> {
     }
 
     fn resolve_shared_ptr(&mut self, base: &str, offset: i64, line: usize) -> PtxResult<String> {
-        let addr32 = if let Some(gname) = self.shared_globals.get(base).cloned() {
-            let p32 = self.next_tmp();
-            self.ir.push_str(&format!(
-                "  {p32} = ptrtoint ptr addrspace(3) {gname} to i32\n"
-            ));
-            p32
-        } else {
-            let rty = self.reg_ty(base, line)?;
-            if rty.bit_width() == 32 {
-                self.load_operand(&Operand::Reg(base.to_string()), PtxType::U32, line)?
-            } else if rty.bit_width() == 64 {
-                let raw64 =
-                    self.load_operand(&Operand::Reg(base.to_string()), PtxType::U64, line)?;
-                let t32 = self.next_tmp();
-                self.ir
-                    .push_str(&format!("  {t32} = trunc i64 {raw64} to i32\n"));
-                t32
-            } else {
-                return Err(PtxError::SemanticError {
-                    msg: format!("invalid shared address register `{base}` at line {line}"),
-                });
+        if let Some(gname) = self.shared_globals.get(base).cloned() {
+            if offset == 0 {
+                return Ok(gname);
             }
-        };
-        let eff32 = if offset != 0 {
-            let a = self.next_tmp();
-            self.ir
-                .push_str(&format!("  {a} = add i32 {addr32}, {offset}\n"));
-            a
+            let gep = self.next_tmp();
+            self.ir.push_str(&format!(
+                "  {gep} = getelementptr inbounds i8, ptr addrspace(3) {gname}, i32 {offset}\n"
+            ));
+            return Ok(gep);
+        }
+        let rty = self.reg_ty(base, line)?;
+        let base_ptr = if rty.bit_width() == 32 {
+            let raw32 = self.load_operand(&Operand::Reg(base.to_string()), PtxType::U32, line)?;
+            let p = self.next_tmp();
+            self.ir.push_str(&format!(
+                "  {p} = inttoptr i32 {raw32} to ptr addrspace(3)\n"
+            ));
+            p
+        } else if rty.bit_width() == 64 {
+            let raw64 = self.load_operand(&Operand::Reg(base.to_string()), PtxType::U64, line)?;
+            let flat = self.next_tmp();
+            let p = self.next_tmp();
+            self.ir.push_str(&format!(
+                "  {flat} = inttoptr i64 {raw64} to ptr\n\
+                 \x20 {p} = addrspacecast ptr {flat} to ptr addrspace(3)\n"
+            ));
+            p
         } else {
-            addr32
+            return Err(PtxError::SemanticError {
+                msg: format!("invalid shared address register `{base}` at line {line}"),
+            });
         };
-        let ptr = self.next_tmp();
-        self.ir.push_str(&format!(
-            "  {ptr} = inttoptr i32 {eff32} to ptr addrspace(3)\n"
-        ));
-        Ok(ptr)
+        if offset != 0 {
+            let gep = self.next_tmp();
+            self.ir.push_str(&format!(
+                "  {gep} = getelementptr inbounds i8, ptr addrspace(3) {base_ptr}, i32 {offset}\n"
+            ));
+            Ok(gep)
+        } else {
+            Ok(base_ptr)
+        }
     }
 
     fn resolve_local_ptr(&mut self, base: &str, offset: i64, line: usize) -> PtxResult<String> {
@@ -561,30 +902,77 @@ impl<'a> KernelLowerer<'a> {
             return Ok(gep);
         }
         let rty = self.reg_ty(base, line)?;
-        let addr32 = if rty.bit_width() == 32 {
-            self.load_operand(&Operand::Reg(base.to_string()), PtxType::U32, line)?
+        let base_ptr = if rty.bit_width() == 32 {
+            let raw32 = self.load_operand(&Operand::Reg(base.to_string()), PtxType::U32, line)?;
+            let p = self.next_tmp();
+            self.ir.push_str(&format!(
+                "  {p} = inttoptr i32 {raw32} to ptr addrspace(5)\n"
+            ));
+            p
         } else if rty.bit_width() == 64 {
             let raw64 = self.load_operand(&Operand::Reg(base.to_string()), PtxType::U64, line)?;
-            let t32 = self.next_tmp();
-            self.ir
-                .push_str(&format!("  {t32} = trunc i64 {raw64} to i32\n"));
-            t32
+            let flat = self.next_tmp();
+            let p = self.next_tmp();
+            self.ir.push_str(&format!(
+                "  {flat} = inttoptr i64 {raw64} to ptr\n\
+                 \x20 {p} = addrspacecast ptr {flat} to ptr addrspace(5)\n"
+            ));
+            p
         } else {
             return Err(PtxError::SemanticError {
                 msg: format!("invalid local address register `{base}` at line {line}"),
             });
         };
-        let eff32 = if offset != 0 {
+        if offset != 0 {
+            let gep = self.next_tmp();
+            self.ir.push_str(&format!(
+                "  {gep} = getelementptr inbounds i8, ptr addrspace(5) {base_ptr}, i32 {offset}\n"
+            ));
+            Ok(gep)
+        } else {
+            Ok(base_ptr)
+        }
+    }
+
+    fn resolve_global_ptr(
+        &mut self,
+        base: &str,
+        offset: i64,
+        flat: bool,
+        line: usize,
+    ) -> PtxResult<String> {
+        if let Some(gname) = self.module_globals.get(base).cloned() {
+            let gptr = if offset != 0 {
+                let g = self.next_tmp();
+                self.ir.push_str(&format!(
+                    "  {g} = getelementptr inbounds i8, ptr addrspace(1) {gname}, i64 {offset}\n"
+                ));
+                g
+            } else {
+                gname
+            };
+            if flat {
+                let fp = self.next_tmp();
+                self.ir.push_str(&format!(
+                    "  {fp} = addrspacecast ptr addrspace(1) {gptr} to ptr\n"
+                ));
+                return Ok(fp);
+            }
+            return Ok(gptr);
+        }
+        let base_val = self.load_operand(&Operand::Reg(base.to_string()), PtxType::U64, line)?;
+        let eff_addr = if offset != 0 {
             let a = self.next_tmp();
             self.ir
-                .push_str(&format!("  {a} = add i32 {addr32}, {offset}\n"));
+                .push_str(&format!("  {a} = add i64 {base_val}, {offset}\n"));
             a
         } else {
-            addr32
+            base_val
         };
         let ptr = self.next_tmp();
+        let target_ptr_ty = if flat { "ptr" } else { "ptr addrspace(1)" };
         self.ir.push_str(&format!(
-            "  {ptr} = inttoptr i32 {eff32} to ptr addrspace(5)\n"
+            "  {ptr} = inttoptr i64 {eff_addr} to {target_ptr_ty}\n"
         ));
         Ok(ptr)
     }
@@ -621,6 +1009,93 @@ impl<'a> KernelLowerer<'a> {
                 }
             }
             _ => self.load_operand(op, target_ty, line),
+        }
+    }
+
+    fn emit_mul_hi(&mut self, va: &str, vb: &str, ty: PtxType, line: usize) -> PtxResult<String> {
+        let signed = ty.is_signed_int();
+        match ty.bit_width() {
+            32 => {
+                let ext_op = if signed { "sext" } else { "zext" };
+                let ea = self.next_tmp();
+                let eb = self.next_tmp();
+                let prod = self.next_tmp();
+                let shr = self.next_tmp();
+                let hi = self.next_tmp();
+                self.ir.push_str(&format!(
+                    "  {ea} = {ext_op} i32 {va} to i64\n\
+                     \x20 {eb} = {ext_op} i32 {vb} to i64\n\
+                     \x20 {prod} = mul i64 {ea}, {eb}\n\
+                     \x20 {shr} = lshr i64 {prod}, 32\n\
+                     \x20 {hi} = trunc i64 {shr} to i32\n"
+                ));
+                Ok(hi)
+            }
+            64 => {
+                // Exact 64x64->128 high half using 32-bit partial products in i64.
+                let a0 = self.next_tmp();
+                let a1 = self.next_tmp();
+                let b0 = self.next_tmp();
+                let b1 = self.next_tmp();
+                let p00 = self.next_tmp();
+                let p01 = self.next_tmp();
+                let p10 = self.next_tmp();
+                let p11 = self.next_tmp();
+                let p00_hi = self.next_tmp();
+                let p01_lo = self.next_tmp();
+                let p10_lo = self.next_tmp();
+                let p01_hi = self.next_tmp();
+                let p10_hi = self.next_tmp();
+                let m1 = self.next_tmp();
+                let mid = self.next_tmp();
+                let mid_hi = self.next_tmp();
+                let s1 = self.next_tmp();
+                let s2 = self.next_tmp();
+                let uhi = self.next_tmp();
+                self.ir.push_str(&format!(
+                    "  {a0} = and i64 {va}, 4294967295\n\
+                     \x20 {a1} = lshr i64 {va}, 32\n\
+                     \x20 {b0} = and i64 {vb}, 4294967295\n\
+                     \x20 {b1} = lshr i64 {vb}, 32\n\
+                     \x20 {p00} = mul i64 {a0}, {b0}\n\
+                     \x20 {p01} = mul i64 {a0}, {b1}\n\
+                     \x20 {p10} = mul i64 {a1}, {b0}\n\
+                     \x20 {p11} = mul i64 {a1}, {b1}\n\
+                     \x20 {p00_hi} = lshr i64 {p00}, 32\n\
+                     \x20 {p01_lo} = and i64 {p01}, 4294967295\n\
+                     \x20 {p10_lo} = and i64 {p10}, 4294967295\n\
+                     \x20 {p01_hi} = lshr i64 {p01}, 32\n\
+                     \x20 {p10_hi} = lshr i64 {p10}, 32\n\
+                     \x20 {m1} = add i64 {p00_hi}, {p01_lo}\n\
+                     \x20 {mid} = add i64 {m1}, {p10_lo}\n\
+                     \x20 {mid_hi} = lshr i64 {mid}, 32\n\
+                     \x20 {s1} = add i64 {p11}, {p01_hi}\n\
+                     \x20 {s2} = add i64 {s1}, {p10_hi}\n\
+                     \x20 {uhi} = add i64 {s2}, {mid_hi}\n"
+                ));
+                if !signed {
+                    return Ok(uhi);
+                }
+                let a_neg = self.next_tmp();
+                let b_neg = self.next_tmp();
+                let corr_a = self.next_tmp();
+                let corr_b = self.next_tmp();
+                let t1 = self.next_tmp();
+                let shi = self.next_tmp();
+                self.ir.push_str(&format!(
+                    "  {a_neg} = icmp slt i64 {va}, 0\n\
+                     \x20 {b_neg} = icmp slt i64 {vb}, 0\n\
+                     \x20 {corr_a} = select i1 {a_neg}, i64 {vb}, i64 0\n\
+                     \x20 {corr_b} = select i1 {b_neg}, i64 {va}, i64 0\n\
+                     \x20 {t1} = sub i64 {uhi}, {corr_a}\n\
+                     \x20 {shi} = sub i64 {t1}, {corr_b}\n"
+                ));
+                Ok(shi)
+            }
+            _ => Err(PtxError::UnsupportedInstruction {
+                line,
+                opcode: format!("mul.hi.{ty:?}"),
+            }),
         }
     }
 
@@ -671,15 +1146,134 @@ impl<'a> KernelLowerer<'a> {
         match inst.opcode.as_str() {
             "mov" => {
                 let ty = Self::inst_type(inst)?;
-                let dst = Self::expect_dst_reg(inst)?.to_string();
-                let src = inst
+                let dst_op = inst
+                    .operands
+                    .first()
+                    .ok_or_else(|| PtxError::SemanticError {
+                        msg: format!("mov missing destination at line {}", inst.line),
+                    })?;
+                let src_op = inst
                     .operands
                     .get(1)
                     .ok_or_else(|| PtxError::SemanticError {
                         msg: format!("mov missing source operand at line {}", inst.line),
                     })?;
-                let val = self.load_operand(src, ty, inst.line)?;
-                self.store_reg(&dst, &val, ty, inst.line)?;
+                match (dst_op, src_op) {
+                    (Operand::Vector(elems), _) => {
+                        let total_bits = ty.bit_width();
+                        if elems.is_empty() || total_bits % (elems.len() as u32) != 0 {
+                            return Err(PtxError::SemanticError {
+                                msg: format!(
+                                    "invalid mov vector unpack width at line {}",
+                                    inst.line
+                                ),
+                            });
+                        }
+                        let elem_bits = total_bits / (elems.len() as u32);
+                        let src_bits = self.load_raw_bits(src_op, total_bits, inst.line)?;
+                        let total_ity = Self::int_ty_for_bits(total_bits).ok_or_else(|| {
+                            PtxError::SemanticError {
+                                msg: format!("invalid mov vector width at line {}", inst.line),
+                            }
+                        })?;
+                        let elem_ity = Self::int_ty_for_bits(elem_bits).ok_or_else(|| {
+                            PtxError::SemanticError {
+                                msg: format!("invalid mov element width at line {}", inst.line),
+                            }
+                        })?;
+                        for (i, el) in elems.iter().enumerate() {
+                            let dst_reg = match el {
+                                Operand::Reg(r) => r.as_str(),
+                                Operand::Symbol(s) if s == "_" => "_",
+                                _ => {
+                                    return Err(PtxError::SemanticError {
+                                        msg: format!(
+                                            "mov vector unpack requires register elements at line {}",
+                                            inst.line
+                                        ),
+                                    });
+                                }
+                            };
+                            let shifted = if i == 0 {
+                                src_bits.clone()
+                            } else {
+                                let t = self.next_tmp();
+                                self.ir.push_str(&format!(
+                                    "  {t} = lshr {} {src_bits}, {}\n",
+                                    total_ity.llvm_type(),
+                                    (i as u32) * elem_bits
+                                ));
+                                t
+                            };
+                            let piece = self.next_tmp();
+                            self.ir.push_str(&format!(
+                                "  {piece} = trunc {} {shifted} to {}\n",
+                                total_ity.llvm_type(),
+                                elem_ity.llvm_type()
+                            ));
+                            self.store_raw_bits(dst_reg, &piece, elem_bits, inst.line)?;
+                        }
+                    }
+                    (Operand::Reg(dst), Operand::Vector(elems)) => {
+                        let total_bits = ty.bit_width();
+                        if elems.is_empty() || total_bits % (elems.len() as u32) != 0 {
+                            return Err(PtxError::SemanticError {
+                                msg: format!("invalid mov vector pack width at line {}", inst.line),
+                            });
+                        }
+                        let elem_bits = total_bits / (elems.len() as u32);
+                        let total_ity = Self::int_ty_for_bits(total_bits).ok_or_else(|| {
+                            PtxError::SemanticError {
+                                msg: format!("invalid mov vector width at line {}", inst.line),
+                            }
+                        })?;
+                        let elem_ity = Self::int_ty_for_bits(elem_bits).ok_or_else(|| {
+                            PtxError::SemanticError {
+                                msg: format!("invalid mov element width at line {}", inst.line),
+                            }
+                        })?;
+                        let mut acc = "0".to_string();
+                        for (i, el) in elems.iter().enumerate() {
+                            let raw_el = self.load_raw_bits(el, elem_bits, inst.line)?;
+                            let wide = self.next_tmp();
+                            self.ir.push_str(&format!(
+                                "  {wide} = zext {} {raw_el} to {}\n",
+                                elem_ity.llvm_type(),
+                                total_ity.llvm_type()
+                            ));
+                            let placed = if i == 0 {
+                                wide
+                            } else {
+                                let sh = self.next_tmp();
+                                self.ir.push_str(&format!(
+                                    "  {sh} = shl {} {wide}, {}\n",
+                                    total_ity.llvm_type(),
+                                    (i as u32) * elem_bits
+                                ));
+                                sh
+                            };
+                            let next_acc = self.next_tmp();
+                            self.ir.push_str(&format!(
+                                "  {next_acc} = or {} {acc}, {placed}\n",
+                                total_ity.llvm_type()
+                            ));
+                            acc = next_acc;
+                        }
+                        self.store_raw_bits(dst, &acc, total_bits, inst.line)?;
+                    }
+                    (Operand::Reg(dst), _) => {
+                        let val = self.load_operand(src_op, ty, inst.line)?;
+                        self.store_reg(dst, &val, ty, inst.line)?;
+                    }
+                    _ => {
+                        return Err(PtxError::SemanticError {
+                            msg: format!(
+                                "instruction `mov` requires destination register at line {}",
+                                inst.line
+                            ),
+                        });
+                    }
+                }
             }
             "ld" => {
                 let ty = Self::inst_type(inst)?;
@@ -715,52 +1309,79 @@ impl<'a> KernelLowerer<'a> {
                             msg: format!("ld.param expects [param_name] at line {}", inst.line),
                         });
                     };
-                    if *offset != 0 || dst_regs.len() != 1 {
-                        return Err(PtxError::UnsupportedInstruction {
-                            line: inst.line,
-                            opcode: "ld.param+offset".to_string(),
-                        });
-                    }
-                    let pty =
-                        *self
-                            .param_types
-                            .get(base)
-                            .ok_or_else(|| PtxError::SemanticError {
-                                msg: format!(
-                                    "unknown kernel parameter `{base}` at line {}",
-                                    inst.line
-                                ),
-                            })?;
-                    let arg = Self::param_arg_name(base);
-                    self.store_reg(&dst_regs[0], &arg, pty, inst.line)?;
-                } else if inst.modifiers.iter().any(|m| m == ".global") {
-                    let Operand::Address { base, offset } = addr else {
-                        return Err(PtxError::SemanticError {
-                            msg: format!("ld.global expects [%rd] at line {}", inst.line),
-                        });
-                    };
-                    let base_val =
-                        self.load_operand(&Operand::Reg(base.clone()), PtxType::U64, inst.line)?;
                     let stride = i64::from(ty.byte_size());
-                    for (lane, dst_r) in dst_regs.iter().enumerate() {
-                        let lane_off = *offset + (lane as i64) * stride;
-                        let eff_addr = if lane_off != 0 {
-                            let a = self.next_tmp();
-                            self.ir
-                                .push_str(&format!("  {a} = add i64 {base_val}, {lane_off}\n"));
-                            a
-                        } else {
-                            base_val.clone()
-                        };
-                        let ptr = self.next_tmp();
-                        let val = self.next_tmp();
-                        self.ir.push_str(&format!(
-                            "  {ptr} = inttoptr i64 {eff_addr} to ptr addrspace(1)\n\
-                             \x20 {val} = load {}, ptr addrspace(1) {ptr}, align {}\n",
-                            ty.llvm_type(),
-                            ty.byte_size()
-                        ));
-                        self.store_reg(dst_r, &val, ty, inst.line)?;
+                    if let Some(pslot) = self.param_slots.get(base).cloned() {
+                        for (lane, dst_r) in dst_regs.iter().enumerate() {
+                            let lane_off = *offset + (lane as i64) * stride;
+                            let ptr = if lane_off == 0 {
+                                pslot.clone()
+                            } else {
+                                let g = self.next_tmp();
+                                self.ir.push_str(&format!(
+                                    "  {g} = getelementptr inbounds i8, ptr addrspace(5) {pslot}, i32 {lane_off}\n"
+                                ));
+                                g
+                            };
+                            let val = self.next_tmp();
+                            self.ir.push_str(&format!(
+                                "  {val} = load {}, ptr addrspace(5) {ptr}, align {}\n",
+                                ty.llvm_type(),
+                                ty.byte_size()
+                            ));
+                            self.store_reg(dst_r, &val, ty, inst.line)?;
+                        }
+                    } else if self.local_slots.contains_key(base) {
+                        for (lane, dst_r) in dst_regs.iter().enumerate() {
+                            let lane_off = *offset + (lane as i64) * stride;
+                            let ptr = self.resolve_local_ptr(base, lane_off, inst.line)?;
+                            let val = self.next_tmp();
+                            self.ir.push_str(&format!(
+                                "  {val} = load {}, ptr addrspace(5) {ptr}, align {}\n",
+                                ty.llvm_type(),
+                                ty.byte_size()
+                            ));
+                            self.store_reg(dst_r, &val, ty, inst.line)?;
+                        }
+                    } else if let Some(&pty) = self.param_types.get(base) {
+                        if *offset != 0 || dst_regs.len() != 1 {
+                            return Err(PtxError::UnsupportedInstruction {
+                                line: inst.line,
+                                opcode: "ld.param+offset".to_string(),
+                            });
+                        }
+                        let arg = Self::param_arg_name(base);
+                        let coerced = self.coerce_reg_loaded(arg, pty, ty, inst.line)?;
+                        self.store_reg(&dst_regs[0], &coerced, ty, inst.line)?;
+                    } else if self.reg_types.contains_key(base) {
+                        let base_val = self.load_operand(
+                            &Operand::Reg(base.clone()),
+                            PtxType::U64,
+                            inst.line,
+                        )?;
+                        for (lane, dst_r) in dst_regs.iter().enumerate() {
+                            let lane_off = *offset + (lane as i64) * stride;
+                            let eff_addr = if lane_off != 0 {
+                                let a = self.next_tmp();
+                                self.ir
+                                    .push_str(&format!("  {a} = add i64 {base_val}, {lane_off}\n"));
+                                a
+                            } else {
+                                base_val.clone()
+                            };
+                            let ptr = self.next_tmp();
+                            let val = self.next_tmp();
+                            self.ir.push_str(&format!(
+                                "  {ptr} = inttoptr i64 {eff_addr} to ptr\n\
+                                 \x20 {val} = load {}, ptr {ptr}, align {}\n",
+                                ty.llvm_type(),
+                                ty.byte_size()
+                            ));
+                            self.store_reg(dst_r, &val, ty, inst.line)?;
+                        }
+                    } else {
+                        return Err(PtxError::SemanticError {
+                            msg: format!("unknown parameter `{base}` at line {}", inst.line),
+                        });
                     }
                 } else if inst.modifiers.iter().any(|m| m == ".shared") {
                     let Operand::Address { base, offset } = addr else {
@@ -799,23 +1420,38 @@ impl<'a> KernelLowerer<'a> {
                         self.store_reg(dst_r, &val, ty, inst.line)?;
                     }
                 } else {
-                    return Err(PtxError::UnsupportedInstruction {
-                        line: inst.line,
-                        opcode: format!("ld{}", inst.modifiers.concat()),
-                    });
+                    // .global, .const, or generic flat memory load
+                    let is_explicit_global = inst
+                        .modifiers
+                        .iter()
+                        .any(|m| matches!(m.as_str(), ".global" | ".const"));
+                    let flat = !is_explicit_global;
+                    let Operand::Address { base, offset } = addr else {
+                        return Err(PtxError::SemanticError {
+                            msg: format!("ld expects [addr] at line {}", inst.line),
+                        });
+                    };
+                    let stride = i64::from(ty.byte_size());
+                    let ptr_as = if flat { "ptr" } else { "ptr addrspace(1)" };
+                    for (lane, dst_r) in dst_regs.iter().enumerate() {
+                        let lane_off = *offset + (lane as i64) * stride;
+                        let ptr = self.resolve_global_ptr(base, lane_off, flat, inst.line)?;
+                        let val = self.next_tmp();
+                        self.ir.push_str(&format!(
+                            "  {val} = load {}, {ptr_as} {ptr}, align {}\n",
+                            ty.llvm_type(),
+                            ty.byte_size()
+                        ));
+                        self.store_reg(dst_r, &val, ty, inst.line)?;
+                    }
                 }
             }
             "st" => {
                 let ty = Self::inst_type(inst)?;
-                let is_global = inst.modifiers.iter().any(|m| m == ".global");
                 let is_shared = inst.modifiers.iter().any(|m| m == ".shared");
                 let is_local = inst.modifiers.iter().any(|m| m == ".local");
-                if !is_global && !is_shared && !is_local {
-                    return Err(PtxError::UnsupportedInstruction {
-                        line: inst.line,
-                        opcode: format!("st{}", inst.modifiers.concat()),
-                    });
-                }
+                let is_param = inst.modifiers.iter().any(|m| m == ".param");
+                let is_explicit_global = inst.modifiers.iter().any(|m| m == ".global");
                 let Some(Operand::Address { base, offset }) = inst.operands.first() else {
                     return Err(PtxError::SemanticError {
                         msg: format!("st expects [addr] destination at line {}", inst.line),
@@ -842,7 +1478,7 @@ impl<'a> KernelLowerer<'a> {
                             ty.byte_size()
                         ));
                     }
-                } else if is_local {
+                } else if is_local || is_param {
                     for (lane, src) in src_ops.iter().enumerate() {
                         let val = self.load_operand(src, ty, inst.line)?;
                         let lane_off = *offset + (lane as i64) * stride;
@@ -854,23 +1490,14 @@ impl<'a> KernelLowerer<'a> {
                         ));
                     }
                 } else {
-                    let base_val =
-                        self.load_operand(&Operand::Reg(base.clone()), PtxType::U64, inst.line)?;
+                    let flat = !is_explicit_global;
+                    let ptr_as = if flat { "ptr" } else { "ptr addrspace(1)" };
                     for (lane, src) in src_ops.iter().enumerate() {
                         let val = self.load_operand(src, ty, inst.line)?;
                         let lane_off = *offset + (lane as i64) * stride;
-                        let eff_addr = if lane_off != 0 {
-                            let a = self.next_tmp();
-                            self.ir
-                                .push_str(&format!("  {a} = add i64 {base_val}, {lane_off}\n"));
-                            a
-                        } else {
-                            base_val.clone()
-                        };
-                        let ptr = self.next_tmp();
+                        let ptr = self.resolve_global_ptr(base, lane_off, flat, inst.line)?;
                         self.ir.push_str(&format!(
-                            "  {ptr} = inttoptr i64 {eff_addr} to ptr addrspace(1)\n\
-                             \x20 store {} {val}, ptr addrspace(1) {ptr}, align {}\n",
+                            "  store {} {val}, {ptr_as} {ptr}, align {}\n",
                             ty.llvm_type(),
                             ty.byte_size()
                         ));
@@ -891,6 +1518,41 @@ impl<'a> KernelLowerer<'a> {
                 self.store_reg(&dst, &val, ty, inst.line)?;
             }
             "add" | "sub" | "and" | "or" | "xor" | "shl" | "shr" => {
+                if inst.opcode == "add" && inst.modifiers.iter().any(|m| m == ".f16x2") {
+                    let dst = Self::expect_dst_reg(inst)?.to_string();
+                    let a = inst
+                        .operands
+                        .get(1)
+                        .ok_or_else(|| PtxError::SemanticError {
+                            msg: format!("add.f16x2 missing lhs at line {}", inst.line),
+                        })?;
+                    let b = inst
+                        .operands
+                        .get(2)
+                        .ok_or_else(|| PtxError::SemanticError {
+                            msg: format!("add.f16x2 missing rhs at line {}", inst.line),
+                        })?;
+                    let va = self.load_operand(a, PtxType::B32, inst.line)?;
+                    let vb = self.load_operand(b, PtxType::B32, inst.line)?;
+                    let ha = self.next_tmp();
+                    let hb = self.next_tmp();
+                    let fa = self.next_tmp();
+                    let fb = self.next_tmp();
+                    let fsum = self.next_tmp();
+                    let hsum = self.next_tmp();
+                    let res = self.next_tmp();
+                    self.ir.push_str(&format!(
+                        "  {ha} = bitcast i32 {va} to <2 x half>\n\
+                         \x20 {hb} = bitcast i32 {vb} to <2 x half>\n\
+                         \x20 {fa} = fpext <2 x half> {ha} to <2 x float>\n\
+                         \x20 {fb} = fpext <2 x half> {hb} to <2 x float>\n\
+                         \x20 {fsum} = fadd <2 x float> {fa}, {fb}\n\
+                         \x20 {hsum} = fptrunc <2 x float> {fsum} to <2 x half>\n\
+                         \x20 {res} = bitcast <2 x half> {hsum} to i32\n"
+                    ));
+                    self.store_reg(&dst, &res, PtxType::B32, inst.line)?;
+                    return Ok(());
+                }
                 let ty = Self::inst_type(inst)?;
                 let dst = Self::expect_dst_reg(inst)?.to_string();
                 let a = inst
@@ -950,6 +1612,41 @@ impl<'a> KernelLowerer<'a> {
                 }
             }
             "mul" => {
+                if inst.modifiers.iter().any(|m| m == ".f16x2") {
+                    let dst = Self::expect_dst_reg(inst)?.to_string();
+                    let a = inst
+                        .operands
+                        .get(1)
+                        .ok_or_else(|| PtxError::SemanticError {
+                            msg: format!("mul.f16x2 missing lhs at line {}", inst.line),
+                        })?;
+                    let b = inst
+                        .operands
+                        .get(2)
+                        .ok_or_else(|| PtxError::SemanticError {
+                            msg: format!("mul.f16x2 missing rhs at line {}", inst.line),
+                        })?;
+                    let va = self.load_operand(a, PtxType::B32, inst.line)?;
+                    let vb = self.load_operand(b, PtxType::B32, inst.line)?;
+                    let ha = self.next_tmp();
+                    let hb = self.next_tmp();
+                    let fa = self.next_tmp();
+                    let fb = self.next_tmp();
+                    let fprod = self.next_tmp();
+                    let hprod = self.next_tmp();
+                    let res = self.next_tmp();
+                    self.ir.push_str(&format!(
+                        "  {ha} = bitcast i32 {va} to <2 x half>\n\
+                         \x20 {hb} = bitcast i32 {vb} to <2 x half>\n\
+                         \x20 {fa} = fpext <2 x half> {ha} to <2 x float>\n\
+                         \x20 {fb} = fpext <2 x half> {hb} to <2 x float>\n\
+                         \x20 {fprod} = fmul <2 x float> {fa}, {fb}\n\
+                         \x20 {hprod} = fptrunc <2 x float> {fprod} to <2 x half>\n\
+                         \x20 {res} = bitcast <2 x half> {hprod} to i32\n"
+                    ));
+                    self.store_reg(&dst, &res, PtxType::B32, inst.line)?;
+                    return Ok(());
+                }
                 let ty = Self::inst_type(inst)?;
                 let dst = Self::expect_dst_reg(inst)?.to_string();
                 let a = inst
@@ -968,9 +1665,11 @@ impl<'a> KernelLowerer<'a> {
                 let vb = self.load_operand(b, ty, inst.line)?;
                 if inst.modifiers.iter().any(|m| m == ".wide") {
                     let ext_op = if ty.is_signed_int() { "sext" } else { "zext" };
-                    let dst_ty = match ty {
-                        PtxType::U32 => PtxType::U64,
-                        PtxType::S32 => PtxType::S64,
+                    let (src_lt, dst_ty) = match ty {
+                        PtxType::U16 => ("i16", PtxType::U32),
+                        PtxType::S16 => ("i16", PtxType::S32),
+                        PtxType::U32 => ("i32", PtxType::U64),
+                        PtxType::S32 => ("i32", PtxType::S64),
                         _ => {
                             return Err(PtxError::UnsupportedInstruction {
                                 line: inst.line,
@@ -978,15 +1677,19 @@ impl<'a> KernelLowerer<'a> {
                             });
                         }
                     };
+                    let dst_lt = dst_ty.llvm_type();
                     let ea = self.next_tmp();
                     let eb = self.next_tmp();
                     let res = self.next_tmp();
                     self.ir.push_str(&format!(
-                        "  {ea} = {ext_op} i32 {va} to i64\n\
-                         \x20 {eb} = {ext_op} i32 {vb} to i64\n\
-                         \x20 {res} = mul i64 {ea}, {eb}\n"
+                        "  {ea} = {ext_op} {src_lt} {va} to {dst_lt}\n\
+                         \x20 {eb} = {ext_op} {src_lt} {vb} to {dst_lt}\n\
+                         \x20 {res} = mul {dst_lt} {ea}, {eb}\n"
                     ));
                     self.store_reg(&dst, &res, dst_ty, inst.line)?;
+                } else if inst.modifiers.iter().any(|m| m == ".hi") {
+                    let hi = self.emit_mul_hi(&va, &vb, ty, inst.line)?;
+                    self.store_reg(&dst, &hi, ty, inst.line)?;
                 } else if ty == PtxType::F16 {
                     let fa = self.next_tmp();
                     let fb = self.next_tmp();
@@ -1031,9 +1734,11 @@ impl<'a> KernelLowerer<'a> {
                 let vb = self.load_operand(b, ty, inst.line)?;
                 if inst.modifiers.iter().any(|m| m == ".wide") {
                     let ext_op = if ty.is_signed_int() { "sext" } else { "zext" };
-                    let dst_ty = match ty {
-                        PtxType::U32 => PtxType::U64,
-                        PtxType::S32 => PtxType::S64,
+                    let (src_lt, dst_ty) = match ty {
+                        PtxType::U16 => ("i16", PtxType::U32),
+                        PtxType::S16 => ("i16", PtxType::S32),
+                        PtxType::U32 => ("i32", PtxType::U64),
+                        PtxType::S32 => ("i32", PtxType::S64),
                         _ => {
                             return Err(PtxError::UnsupportedInstruction {
                                 line: inst.line,
@@ -1041,15 +1746,23 @@ impl<'a> KernelLowerer<'a> {
                             });
                         }
                     };
+                    let dst_lt = dst_ty.llvm_type();
                     let vc = self.load_operand(c, dst_ty, inst.line)?;
                     let ea = self.next_tmp();
                     let eb = self.next_tmp();
                     let prod = self.next_tmp();
                     let res = self.next_tmp();
                     self.ir.push_str(&format!(
-                        "  {ea} = {ext_op} i32 {va} to i64\n  {eb} = {ext_op} i32 {vb} to i64\n  {prod} = mul i64 {ea}, {eb}\n  {res} = add i64 {prod}, {vc}\n"
+                        "  {ea} = {ext_op} {src_lt} {va} to {dst_lt}\n  {eb} = {ext_op} {src_lt} {vb} to {dst_lt}\n  {prod} = mul {dst_lt} {ea}, {eb}\n  {res} = add {dst_lt} {prod}, {vc}\n"
                     ));
                     self.store_reg(&dst, &res, dst_ty, inst.line)?;
+                } else if inst.modifiers.iter().any(|m| m == ".hi") {
+                    let hi = self.emit_mul_hi(&va, &vb, ty, inst.line)?;
+                    let vc = self.load_operand(c, ty, inst.line)?;
+                    let res = self.next_tmp();
+                    self.ir
+                        .push_str(&format!("  {res} = add {} {hi}, {vc}\n", ty.llvm_type()));
+                    self.store_reg(&dst, &res, ty, inst.line)?;
                 } else {
                     let vc = self.load_operand(c, ty, inst.line)?;
                     let prod = self.next_tmp();
@@ -1263,7 +1976,7 @@ impl<'a> KernelLowerer<'a> {
             }
             "sqrt" | "rsqrt" | "ex2" | "rcp" | "lg2" | "sin" | "cos" => {
                 let ty = Self::inst_type(inst)?;
-                if ty != PtxType::F32 {
+                if ty != PtxType::F32 && !(inst.opcode == "rcp" && ty == PtxType::F64) {
                     return Err(PtxError::UnsupportedInstruction {
                         line: inst.line,
                         opcode: format!("{}{}", inst.opcode, inst.modifiers.concat()),
@@ -1295,8 +2008,13 @@ impl<'a> KernelLowerer<'a> {
                         ));
                     }
                     "rcp" => {
-                        self.ir
-                            .push_str(&format!("  {res} = fdiv float 1.000000e+00, {va}\n"));
+                        if ty == PtxType::F64 {
+                            self.ir
+                                .push_str(&format!("  {res} = fdiv double 1.000000e+00, {va}\n"));
+                        } else {
+                            self.ir
+                                .push_str(&format!("  {res} = fdiv float 1.000000e+00, {va}\n"));
+                        }
                     }
                     "lg2" => {
                         self.used_intrinsics
@@ -1400,7 +2118,66 @@ impl<'a> KernelLowerer<'a> {
                     })?;
                 let vs = self.load_operand(src, src_ty, inst.line)?;
                 let res = if dst_ty.llvm_type() == src_ty.llvm_type() {
-                    vs
+                    if src_ty.is_float() {
+                        if let Some(rmod) = inst
+                            .modifiers
+                            .iter()
+                            .find(|m| matches!(m.as_str(), ".rzi" | ".rni" | ".rmi" | ".rpi"))
+                        {
+                            let (intr_f32, intr_f64, intr_name) = match rmod.as_str() {
+                                ".rzi" => (
+                                    "declare float @llvm.trunc.f32(float) nounwind readnone",
+                                    "declare double @llvm.trunc.f64(double) nounwind readnone",
+                                    "@llvm.trunc",
+                                ),
+                                ".rmi" => (
+                                    "declare float @llvm.floor.f32(float) nounwind readnone",
+                                    "declare double @llvm.floor.f64(double) nounwind readnone",
+                                    "@llvm.floor",
+                                ),
+                                ".rpi" => (
+                                    "declare float @llvm.ceil.f32(float) nounwind readnone",
+                                    "declare double @llvm.ceil.f64(double) nounwind readnone",
+                                    "@llvm.ceil",
+                                ),
+                                _ => (
+                                    "declare float @llvm.rint.f32(float) nounwind readnone",
+                                    "declare double @llvm.rint.f64(double) nounwind readnone",
+                                    "@llvm.rint",
+                                ),
+                            };
+                            if src_ty == PtxType::F64 {
+                                self.used_intrinsics.insert(intr_f64);
+                                let t = self.next_tmp();
+                                self.ir.push_str(&format!(
+                                    "  {t} = call double {intr_name}.f64(double {vs})\n"
+                                ));
+                                t
+                            } else if src_ty == PtxType::F32 {
+                                self.used_intrinsics.insert(intr_f32);
+                                let t = self.next_tmp();
+                                self.ir.push_str(&format!(
+                                    "  {t} = call float {intr_name}.f32(float {vs})\n"
+                                ));
+                                t
+                            } else {
+                                self.used_intrinsics.insert(intr_f32);
+                                let f = self.next_tmp();
+                                let r = self.next_tmp();
+                                let h = self.next_tmp();
+                                self.ir.push_str(&format!(
+                                    "  {f} = fpext half {vs} to float\n\
+                                     \x20 {r} = call float {intr_name}.f32(float {f})\n\
+                                     \x20 {h} = fptrunc float {r} to half\n"
+                                ));
+                                h
+                            }
+                        } else {
+                            vs
+                        }
+                    } else {
+                        vs
+                    }
                 } else {
                     let op = match (src_ty.is_float(), dst_ty.is_float()) {
                         (false, true) => {
@@ -1455,7 +2232,7 @@ impl<'a> KernelLowerer<'a> {
                     });
                 }
                 let is_shared = inst.modifiers.iter().any(|m| m == ".shared");
-                let is_global = inst.modifiers.iter().any(|m| m == ".global") || !is_shared;
+                let is_global = inst.modifiers.iter().any(|m| m == ".global");
                 let op_mod = if inst.modifiers.iter().any(|m| m == ".add") {
                     "add"
                 } else if inst.modifiers.iter().any(|m| m == ".min") {
@@ -1464,6 +2241,12 @@ impl<'a> KernelLowerer<'a> {
                     if ty.is_signed_int() { "max" } else { "umax" }
                 } else if inst.modifiers.iter().any(|m| m == ".exch") {
                     "xchg"
+                } else if inst.modifiers.iter().any(|m| m == ".or") {
+                    "or"
+                } else if inst.modifiers.iter().any(|m| m == ".and") {
+                    "and"
+                } else if inst.modifiers.iter().any(|m| m == ".xor") {
+                    "xor"
                 } else {
                     return Err(PtxError::UnsupportedInstruction {
                         line: inst.line,
@@ -1489,31 +2272,53 @@ impl<'a> KernelLowerer<'a> {
                     self.ir.push_str(&format!(
                         "  {res} = atomicrmw {op_mod} ptr addrspace(3) {ptr}, i32 {val} syncscope(\"workgroup\") monotonic\n"
                     ));
-                } else if is_global {
-                    let base_val =
-                        self.load_operand(&Operand::Reg(base.clone()), PtxType::U64, inst.line)?;
-                    let eff_addr = if *offset != 0 {
-                        let a = self.next_tmp();
-                        self.ir
-                            .push_str(&format!("  {a} = add i64 {base_val}, {offset}\n"));
-                        a
-                    } else {
-                        base_val
-                    };
-                    let ptr = self.next_tmp();
+                } else {
+                    let flat = !is_global;
+                    let ptr = self.resolve_global_ptr(base, *offset, flat, inst.line)?;
+                    let ptr_as = if flat { "ptr" } else { "ptr addrspace(1)" };
                     self.ir.push_str(&format!(
-                        "  {ptr} = inttoptr i64 {eff_addr} to ptr addrspace(1)\n  {res} = atomicrmw {op_mod} ptr addrspace(1) {ptr}, i32 {val} syncscope(\"agent\") monotonic\n"
+                        "  {res} = atomicrmw {op_mod} {ptr_as} {ptr}, i32 {val} syncscope(\"agent\") monotonic\n"
                     ));
                 }
                 self.store_reg(&dst, &res, ty, inst.line)?;
             }
             "setp" => {
                 let ty = Self::inst_type(inst)?;
-                let cmp_mod = inst.modifiers.first().map(String::as_str).ok_or_else(|| {
-                    PtxError::SemanticError {
+                let cmp_mod = inst
+                    .modifiers
+                    .iter()
+                    .find(|m| {
+                        matches!(
+                            m.as_str(),
+                            ".eq"
+                                | ".ne"
+                                | ".lt"
+                                | ".le"
+                                | ".gt"
+                                | ".ge"
+                                | ".equ"
+                                | ".neu"
+                                | ".ltu"
+                                | ".leu"
+                                | ".gtu"
+                                | ".geu"
+                                | ".num"
+                                | ".nan"
+                                | ".lo"
+                                | ".ls"
+                                | ".hi"
+                                | ".hs"
+                        )
+                    })
+                    .map(String::as_str)
+                    .ok_or_else(|| PtxError::SemanticError {
                         msg: format!("setp missing comparison modifier at line {}", inst.line),
-                    }
-                })?;
+                    })?;
+                let bool_comb = inst
+                    .modifiers
+                    .iter()
+                    .find(|m| matches!(m.as_str(), ".and" | ".or" | ".xor"))
+                    .map(String::as_str);
                 let dst = Self::expect_dst_reg(inst)?.to_string();
                 let a = inst
                     .operands
@@ -1529,7 +2334,7 @@ impl<'a> KernelLowerer<'a> {
                     })?;
                 let va = self.load_operand(a, ty, inst.line)?;
                 let vb = self.load_operand(b, ty, inst.line)?;
-                let pred = self.next_tmp();
+                let cmp_pred = self.next_tmp();
                 if ty.is_float() {
                     let fpred = match cmp_mod {
                         ".eq" => "oeq",
@@ -1538,6 +2343,14 @@ impl<'a> KernelLowerer<'a> {
                         ".le" => "ole",
                         ".gt" => "ogt",
                         ".ge" => "oge",
+                        ".equ" => "ueq",
+                        ".neu" => "une",
+                        ".ltu" => "ult",
+                        ".leu" => "ule",
+                        ".gtu" => "ugt",
+                        ".geu" => "uge",
+                        ".num" => "ord",
+                        ".nan" => "uno",
                         _ => {
                             return Err(PtxError::UnsupportedInstruction {
                                 line: inst.line,
@@ -1546,7 +2359,7 @@ impl<'a> KernelLowerer<'a> {
                         }
                     };
                     self.ir.push_str(&format!(
-                        "  {pred} = fcmp {fpred} {} {va}, {vb}\n",
+                        "  {cmp_pred} = fcmp {fpred} {} {va}, {vb}\n",
                         ty.llvm_type()
                     ));
                 } else {
@@ -1557,10 +2370,10 @@ impl<'a> KernelLowerer<'a> {
                         (".le", true) => "sle",
                         (".gt", true) => "sgt",
                         (".ge", true) => "sge",
-                        (".lt", false) => "ult",
-                        (".le", false) => "ule",
-                        (".gt", false) => "ugt",
-                        (".ge", false) => "uge",
+                        (".lt" | ".lo", false) => "ult",
+                        (".le" | ".ls", false) => "ule",
+                        (".gt" | ".hi", false) => "ugt",
+                        (".ge" | ".hs", false) => "uge",
                         _ => {
                             return Err(PtxError::UnsupportedInstruction {
                                 line: inst.line,
@@ -1569,11 +2382,34 @@ impl<'a> KernelLowerer<'a> {
                         }
                     };
                     self.ir.push_str(&format!(
-                        "  {pred} = icmp {ipred} {} {va}, {vb}\n",
+                        "  {cmp_pred} = icmp {ipred} {} {va}, {vb}\n",
                         ty.llvm_type()
                     ));
                 }
-                self.store_reg(&dst, &pred, PtxType::Pred, inst.line)?;
+                let final_pred = if let Some(comb) = bool_comb {
+                    let c_op = inst
+                        .operands
+                        .get(3)
+                        .ok_or_else(|| PtxError::SemanticError {
+                            msg: format!(
+                                "setp.{comb} missing predicate operand at line {}",
+                                inst.line
+                            ),
+                        })?;
+                    let vc = self.load_operand(c_op, PtxType::Pred, inst.line)?;
+                    let llvm_bop = match comb {
+                        ".and" => "and",
+                        ".or" => "or",
+                        _ => "xor",
+                    };
+                    let combined = self.next_tmp();
+                    self.ir
+                        .push_str(&format!("  {combined} = {llvm_bop} i1 {cmp_pred}, {vc}\n"));
+                    combined
+                } else {
+                    cmp_pred
+                };
+                self.store_reg(&dst, &final_pred, PtxType::Pred, inst.line)?;
             }
             "membar" => {
                 if inst.modifiers.iter().any(|m| m == ".cta") {
@@ -1613,7 +2449,85 @@ impl<'a> KernelLowerer<'a> {
                 }
             }
             "bar" => {
-                if inst.modifiers.iter().any(|m| m == ".warp")
+                if inst.modifiers.iter().any(|m| m == ".red") {
+                    let red_op = if inst.modifiers.iter().any(|m| m == ".and") {
+                        "and"
+                    } else if inst.modifiers.iter().any(|m| m == ".or") {
+                        "or"
+                    } else if inst.modifiers.iter().any(|m| m == ".popc") {
+                        "add"
+                    } else {
+                        return Err(PtxError::UnsupportedInstruction {
+                            line: inst.line,
+                            opcode: format!("bar{}", inst.modifiers.concat()),
+                        });
+                    };
+                    let dst = Self::expect_dst_reg(inst)?.to_string();
+                    let pred_op = inst
+                        .operands
+                        .get(2)
+                        .ok_or_else(|| PtxError::SemanticError {
+                            msg: format!("bar.red missing predicate operand at line {}", inst.line),
+                        })?;
+                    let vp = self.load_operand(pred_op, PtxType::Pred, inst.line)?;
+                    let scratch =
+                        self.bar_red_scratch
+                            .clone()
+                            .ok_or_else(|| PtxError::SemanticError {
+                                msg: format!(
+                                    "internal missing bar.red scratch at line {}",
+                                    inst.line
+                                ),
+                            })?;
+                    self.used_intrinsics
+                        .insert("declare void @llvm.amdgcn.s.barrier() nounwind convergent");
+                    self.used_intrinsics
+                        .insert("declare i32 @llvm.amdgcn.workitem.id.x() nounwind readnone");
+                    self.used_intrinsics
+                        .insert("declare i32 @llvm.amdgcn.workitem.id.y() nounwind readnone");
+                    self.used_intrinsics
+                        .insert("declare i32 @llvm.amdgcn.workitem.id.z() nounwind readnone");
+                    let tx = self.next_tmp();
+                    let ty_id = self.next_tmp();
+                    let tz = self.next_tmp();
+                    let o1 = self.next_tmp();
+                    let o2 = self.next_tmp();
+                    let is_t0 = self.next_tmp();
+                    let init_lbl = format!("bar_red_init_{}", self.tmp_counter);
+                    let join_lbl = format!("bar_red_join_{}", self.tmp_counter);
+                    self.tmp_counter += 1;
+                    let init_val = if red_op == "and" { 1 } else { 0 };
+                    let vp32 = self.next_tmp();
+                    let old = self.next_tmp();
+                    let final32 = self.next_tmp();
+                    self.ir.push_str(&format!(
+                        "  call void @llvm.amdgcn.s.barrier()\n\
+                         \x20 {tx} = call i32 @llvm.amdgcn.workitem.id.x()\n\
+                         \x20 {ty_id} = call i32 @llvm.amdgcn.workitem.id.y()\n\
+                         \x20 {tz} = call i32 @llvm.amdgcn.workitem.id.z()\n\
+                         \x20 {o1} = or i32 {tx}, {ty_id}\n\
+                         \x20 {o2} = or i32 {o1}, {tz}\n\
+                         \x20 {is_t0} = icmp eq i32 {o2}, 0\n\
+                         \x20 br i1 {is_t0}, label %{init_lbl}, label %{join_lbl}\n\
+                         {init_lbl}:\n\
+                         \x20 store i32 {init_val}, ptr addrspace(3) {scratch}, align 4\n\
+                         \x20 br label %{join_lbl}\n\
+                         {join_lbl}:\n\
+                         \x20 call void @llvm.amdgcn.s.barrier()\n\
+                         \x20 {vp32} = zext i1 {vp} to i32\n\
+                         \x20 {old} = atomicrmw {red_op} ptr addrspace(3) {scratch}, i32 {vp32} syncscope(\"workgroup\") monotonic\n\
+                         \x20 call void @llvm.amdgcn.s.barrier()\n\
+                         \x20 {final32} = load i32, ptr addrspace(3) {scratch}, align 4\n"
+                    ));
+                    if red_op == "add" {
+                        self.store_reg(&dst, &final32, PtxType::U32, inst.line)?;
+                    } else {
+                        let res_p = self.next_tmp();
+                        self.ir
+                            .push_str(&format!("  {res_p} = icmp ne i32 {final32}, 0\n"));
+                        self.store_reg(&dst, &res_p, PtxType::Pred, inst.line)?;
+                    }
+                } else if inst.modifiers.iter().any(|m| m == ".warp")
                     && inst.modifiers.iter().any(|m| m == ".sync")
                 {
                     let mask_op = inst
@@ -1915,6 +2829,13 @@ impl<'a> KernelLowerer<'a> {
             }
             "ret" | "exit" => {
                 self.ir.push_str("  ret void\n");
+                self.terminated = true;
+            }
+            "trap" => {
+                self.used_intrinsics
+                    .insert("declare void @llvm.trap() noreturn nounwind");
+                self.ir
+                    .push_str("  call void @llvm.trap()\n  unreachable\n");
                 self.terminated = true;
             }
             "popc" => {
@@ -2350,25 +3271,72 @@ impl<'a> KernelLowerer<'a> {
     }
 }
 
+fn operand_mentions_symbol(op: &Operand, name: &str) -> bool {
+    match op {
+        Operand::Symbol(s) => s == name,
+        Operand::Vector(elems) => elems.iter().any(|e| operand_mentions_symbol(e, name)),
+        Operand::NegPred(inner) => operand_mentions_symbol(inner, name),
+        _ => false,
+    }
+}
+
 fn lower_kernel(
     kernel: &KernelEntry,
+    module_globals: &BTreeMap<String, String>,
+    module_shared_globals: &BTreeMap<String, String>,
     used_intrinsics: &mut BTreeSet<&'static str>,
     shared_globals_ir: &mut String,
 ) -> PtxResult<String> {
+    let param_names: BTreeSet<String> = kernel.params.iter().map(|p| p.name.clone()).collect();
+    let mut slot_backed_params: BTreeSet<String> = kernel
+        .params
+        .iter()
+        .filter(|p| p.array_len.is_some())
+        .map(|p| p.name.clone())
+        .collect();
+    let mut uses_bar_red = false;
+    for stmt in &kernel.body {
+        if let Statement::Inst(inst) = stmt {
+            if inst.opcode == "bar" && inst.modifiers.iter().any(|m| m == ".red") {
+                uses_bar_red = true;
+            }
+            for op in &inst.operands {
+                for pname in &param_names {
+                    if operand_mentions_symbol(op, pname) {
+                        slot_backed_params.insert(pname.clone());
+                    }
+                }
+            }
+            if inst.opcode == "ld"
+                && inst.modifiers.iter().any(|m| m == ".param")
+                && let Some(Operand::Address { base, offset }) = inst.operands.get(1)
+                && param_names.contains(base)
+                && (*offset != 0 || matches!(inst.operands.first(), Some(Operand::Vector(_))))
+            {
+                slot_backed_params.insert(base.clone());
+            }
+        }
+    }
+
     let mut param_types = BTreeMap::new();
     let mut sig_params = Vec::new();
     for p in &kernel.params {
         param_types.insert(p.name.clone(), p.ty);
+        let arg_ty = if p.array_len.is_some() {
+            format!("[{} x i8]", p.total_bytes())
+        } else {
+            p.ty.llvm_type().to_string()
+        };
         sig_params.push(format!(
-            "{} {}",
-            p.ty.llvm_type(),
+            "{arg_ty} {}",
             KernelLowerer::param_arg_name(&p.name)
         ));
     }
 
     let mut reg_types = BTreeMap::new();
-    let mut shared_globals = BTreeMap::new();
+    let mut shared_globals = module_shared_globals.clone();
     let mut local_decls = Vec::new();
+    let mut param_decls = Vec::new();
     for stmt in &kernel.body {
         match stmt {
             Statement::RegDecl(decl) => match decl.count {
@@ -2398,6 +3366,9 @@ fn lower_kernel(
             Statement::LocalDecl(ldecl) => {
                 local_decls.push(ldecl.clone());
             }
+            Statement::ParamDecl(pdecl) => {
+                param_decls.push(pdecl.clone());
+            }
             _ => {}
         }
     }
@@ -2407,6 +3378,26 @@ fn lower_kernel(
         kernel.name,
         sig_params.join(", ")
     );
+
+    let mut param_slots = BTreeMap::new();
+    for p in &kernel.params {
+        if slot_backed_params.contains(&p.name) {
+            let pslot = format!("%pslot_{}", sanitize_ident(&p.name));
+            let total_bytes = p.total_bytes().max(1);
+            let align = p.effective_align();
+            let arg_ty = if p.array_len.is_some() {
+                format!("[{total_bytes} x i8]")
+            } else {
+                p.ty.llvm_type().to_string()
+            };
+            let arg_name = KernelLowerer::param_arg_name(&p.name);
+            ir.push_str(&format!(
+                "  {pslot} = alloca [{total_bytes} x i8], align {align}, addrspace(5)\n\
+                 \x20 store {arg_ty} {arg_name}, ptr addrspace(5) {pslot}, align {align}\n"
+            ));
+            param_slots.insert(p.name.clone(), pslot);
+        }
+    }
 
     // Allocate PTX virtual registers in AMDGPU private address space 5 (stack/SGPR/VGPR promoted by LLVM).
     for (rname, rty) in &reg_types {
@@ -2429,12 +3420,35 @@ fn lower_kernel(
         ));
         local_slots.insert(ldecl.name.clone(), sname);
     }
+    for pdecl in &param_decls {
+        let sname = format!("%lparam_{}", sanitize_ident(&pdecl.name));
+        ir.push_str(&format!(
+            "  {sname} = alloca [{} x {}], align {}, addrspace(5)\n",
+            pdecl.count,
+            pdecl.ty.llvm_type(),
+            pdecl.align
+        ));
+        local_slots.insert(pdecl.name.clone(), sname);
+    }
+
+    let bar_red_scratch = if uses_bar_red {
+        let g = format!("@__amdrive_bar_red_{}", sanitize_ident(&kernel.name));
+        shared_globals_ir.push_str(&format!(
+            "{g} = internal addrspace(3) global i32 undef, align 4\n"
+        ));
+        Some(g)
+    } else {
+        None
+    };
 
     let mut lowerer = KernelLowerer {
         reg_types,
         param_types,
+        param_slots,
+        module_globals,
         shared_globals,
         local_slots,
+        bar_red_scratch,
         tmp_counter: 0,
         used_intrinsics,
         ir,
@@ -2443,11 +3457,28 @@ fn lower_kernel(
 
     for stmt in &kernel.body {
         match stmt {
-            Statement::RegDecl(_) | Statement::SharedDecl(_) | Statement::LocalDecl(_) => {}
+            Statement::RegDecl(_)
+            | Statement::SharedDecl(_)
+            | Statement::LocalDecl(_)
+            | Statement::ParamDecl(_) => {}
             Statement::Call(c) => {
-                return Err(PtxError::SemanticError {
-                    msg: format!("uninlined call to `{}` at line {}", c.callee, c.line),
-                });
+                if !lowerer.terminated {
+                    if c.callee == "vprintf" {
+                        for ret in &c.ret_regs {
+                            if let Some(lslot) = lowerer.local_slots.get(ret).cloned() {
+                                lowerer.ir.push_str(&format!(
+                                    "  store i32 -1, ptr addrspace(5) {lslot}, align 4\n"
+                                ));
+                            } else if lowerer.reg_types.contains_key(ret) {
+                                lowerer.store_reg(ret, "-1", PtxType::S32, c.line)?;
+                            }
+                        }
+                    } else {
+                        return Err(PtxError::SemanticError {
+                            msg: format!("uninlined call to `{}` at line {}", c.callee, c.line),
+                        });
+                    }
+                }
             }
             Statement::Label(lbl) => {
                 let san = sanitize_ident(lbl);

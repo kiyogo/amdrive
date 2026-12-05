@@ -83,6 +83,78 @@ impl PtxType {
 pub struct KernelParam {
     pub ty: PtxType,
     pub name: String,
+    pub align: u32,
+    pub array_len: Option<u32>,
+}
+
+impl KernelParam {
+    /// Total parameter size in bytes (`ty.byte_size() * array_len.unwrap_or(1)`).
+    pub fn total_bytes(&self) -> u32 {
+        self.ty
+            .byte_size()
+            .saturating_mul(self.array_len.unwrap_or(1))
+    }
+
+    /// Effective ABI alignment in bytes (at least `ty.byte_size()`, power of two).
+    pub fn effective_align(&self) -> u32 {
+        self.align.max(self.ty.byte_size()).max(1)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GlobalSpace {
+    Global,
+    Const,
+    Shared,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Visibility {
+    Default,
+    Visible,
+    Extern,
+    Weak,
+}
+
+/// Module-scope `.global`, `.const`, or `.shared` variable declaration (including
+/// initialized lookup tables and unsized `.extern .shared` dynamic shared memory).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PtxGlobal {
+    pub name: String,
+    pub space: GlobalSpace,
+    pub visibility: Visibility,
+    pub align: u32,
+    pub ty: PtxType,
+    /// Element count for sized arrays (`Some(n)`), scalar (`Some(1)`), or unsized `[]` (`None`).
+    pub elem_count: Option<u32>,
+    /// Total allocated byte size (0 for unsized `.extern .shared []`).
+    pub byte_size: u32,
+    /// Exact little-endian initializer bytes (length == `byte_size` for initialized/zero-init
+    /// `.global`/`.const`; empty for `.extern` or `.shared`).
+    pub init_bytes: Vec<u8>,
+    pub is_extern: bool,
+}
+
+/// External function signature declaration (e.g. `.extern .func (.param .b32 ...) vprintf(...)`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternFuncDecl {
+    pub name: String,
+    pub ret_params: Vec<KernelParam>,
+    pub params: Vec<KernelParam>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParamDecl {
+    pub align: u32,
+    pub ty: PtxType,
+    pub name: String,
+    pub count: u32,
+}
+
+impl ParamDecl {
+    pub fn total_bytes(&self) -> u32 {
+        self.count.saturating_mul(self.ty.byte_size())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -162,6 +234,7 @@ pub enum Statement {
     RegDecl(RegDecl),
     SharedDecl(SharedDecl),
     LocalDecl(LocalDecl),
+    ParamDecl(ParamDecl),
     Label(String),
     Inst(Instruction),
     Call(CallStmt),
@@ -188,6 +261,8 @@ pub struct PtxModule {
     pub version_minor: u32,
     pub target: String,
     pub address_size: u32,
+    pub globals: Vec<PtxGlobal>,
+    pub extern_funcs: Vec<ExternFuncDecl>,
     pub functions: Vec<DeviceFunc>,
     pub kernels: Vec<KernelEntry>,
 }
