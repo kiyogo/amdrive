@@ -31,7 +31,9 @@ use amdrive_polaris::pm4::{ComputeDispatchDesc, Pm4Builder};
 use amdrive_polaris::pm4_validator::validate_polaris_compute_ib;
 use amdrive_ptx::fatbin::{FATBIN_MAGIC, FatbinError, extract_ptx_from_fatbin, fatbin_total_size};
 use amdrive_ptx::{
-    CompiledSpirvKernel, PtxError, PtxModule, lower_kernel_to_spirv, parse_ptx, validate_ptx_source,
+    ArgAbi, CompiledSpirvKernel, GlobalSpace, ModuleGlobalLayout, PtxError, PtxModule,
+    lower_kernel_with_module_to_spirv, lower_module_to_amdgpu_llvm_ir, pack_module_globals,
+    parse_ptx, validate_ptx_source,
 };
 use drm_dev_backend::{DiscoveredPolarisDevice, discover_polaris_devices};
 use std::collections::{BTreeMap, HashMap};
@@ -48,7 +50,8 @@ use vulkan_dev_backend::{
     probe_device_sparse_vmm,
 };
 
-type PipelineCacheKey = (u64, String, [u32; 3]);
+type LoweredSpvKey = (u64, String, [u32; 3]);
+type PipelineCacheKey = (u64, String, [u32; 3], u32);
 
 #[derive(Clone, Copy, Debug)]
 struct HostPinnedEntry {
@@ -73,7 +76,8 @@ struct ContextState {
     buffers: BTreeMap<BufferHandle, VulkanBuffer>,
     /// Pinned host allocations keyed by host pointer base address.
     host_allocs: BTreeMap<usize, HostPinnedEntry>,
-    pipelines: BTreeMap<PipelineCacheKey, (VulkanComputePipeline, CompiledSpirvKernel)>,
+    lowered_spv: BTreeMap<LoweredSpvKey, CompiledSpirvKernel>,
+    pipelines: BTreeMap<PipelineCacheKey, VulkanComputePipeline>,
     vmm: ContextVmmState,
 }
 
@@ -122,10 +126,11 @@ impl ContextState {
         let _ = self.vk.synchronize();
         let pipe_keys: Vec<PipelineCacheKey> = self.pipelines.keys().cloned().collect();
         for key in pipe_keys {
-            if let Some((pipe, _)) = self.pipelines.remove(&key) {
+            if let Some(pipe) = self.pipelines.remove(&key) {
                 self.vk.destroy_pipeline(pipe);
             }
         }
+        self.lowered_spv.clear();
         self.host_allocs.clear();
         let handles: Vec<BufferHandle> = self.buffers.keys().copied().collect();
         for h in handles {
@@ -150,26 +155,85 @@ impl ContextState {
         let keys: Vec<PipelineCacheKey> = self
             .pipelines
             .keys()
-            .filter(|(m, _, _)| *m == mod_id)
+            .filter(|(m, _, _, _)| *m == mod_id)
             .cloned()
             .collect();
         if !keys.is_empty() {
             let _ = self.vk.synchronize();
         }
         for key in keys {
-            if let Some((pipe, _)) = self.pipelines.remove(&key) {
+            if let Some(pipe) = self.pipelines.remove(&key) {
                 self.vk.destroy_pipeline(pipe);
             }
         }
+        self.lowered_spv.retain(|(m, _, _), _| *m != mod_id);
     }
+}
+
+struct ModuleGlobalAlloc {
+    layout: ModuleGlobalLayout,
+    handle: Option<BufferHandle>,
+    base_cu_va: CUdeviceptr,
+    base_vk_addr: u64,
+    mapped_size: u64,
 }
 
 struct ModuleState {
     owner: ContextId,
+    ptx_text: String,
     ptx_module: PtxModule,
-    compiled: CompiledGfx803Module,
+    kernel_names: Vec<String>,
+    compiled: Option<CompiledGfx803Module>,
+    compile_attempted: bool,
+    globals: ModuleGlobalAlloc,
 }
 
+impl ModuleState {
+    fn ensure_compiled(&mut self) -> Option<&CompiledGfx803Module> {
+        if !self.compile_attempted {
+            self.compile_attempted = true;
+            if let Ok(comp) = compile_ptx_to_gfx803(&self.ptx_text) {
+                let mut pm4_ok = true;
+                for kernel in &self.ptx_module.kernels {
+                    let Some(loaded) = comp.code_object.kernels.get(&kernel.name) else {
+                        pm4_ok = false;
+                        break;
+                    };
+                    let user_sgprs = loaded.descriptor.pack_user_sgprs(UserSgprInputs {
+                        dispatch_ptr: GpuVa::new(0x0001_0001_0000),
+                        queue_ptr: GpuVa::NULL,
+                        kernarg_ptr: GpuVa::new(0x0001_0002_0000),
+                        dispatch_id: 1,
+                    });
+                    let mut ib_buf = [0u32; 128];
+                    let mut pm4 = Pm4Builder::new(&mut ib_buf);
+                    if pm4
+                        .emit_compute_dispatch_ib(&ComputeDispatchDesc {
+                            code_va: GpuVa::new(0x0001_0000_0100),
+                            pgm_rsrc1: loaded.descriptor.compute_pgm_rsrc1,
+                            pgm_rsrc2: loaded.descriptor.compute_pgm_rsrc2,
+                            total_lds_bytes: loaded.descriptor.group_segment_fixed_size,
+                            user_sgprs: &user_sgprs,
+                            grid_dim: [1, 1, 1],
+                            block_dim: [64, 1, 1],
+                        })
+                        .is_err()
+                        || validate_polaris_compute_ib(pm4.as_dwords()).is_err()
+                    {
+                        pm4_ok = false;
+                        break;
+                    }
+                }
+                if pm4_ok {
+                    self.compiled = Some(comp);
+                }
+            }
+        }
+        self.compiled.as_ref()
+    }
+}
+
+#[derive(Clone)]
 struct FunctionState {
     module_id: u64,
     name: String,
@@ -475,6 +539,7 @@ impl DriverRuntime {
                 bar2_fallback_allocs: 0,
                 buffers: BTreeMap::new(),
                 host_allocs: BTreeMap::new(),
+                lowered_spv: BTreeMap::new(),
                 pipelines: BTreeMap::new(),
                 vmm: ContextVmmState::new(),
             },
@@ -2081,47 +2146,95 @@ pub unsafe extern "C" fn cuModuleLoadData(module: *mut CUmodule, image: *const c
         let ctx_id = rt.current_context_mut()?.id;
         // 1. Parse PTX AST.
         let ptx_module = parse_ptx(ptx_text).map_err(|_| CUresult::CUDA_ERROR_INVALID_PTX)?;
-        // 2. Compile through native LLVM 21 -O2 -> gfx803 ELF64 + amdrive-codeobject.
-        let compiled =
-            compile_ptx_to_gfx803(ptx_text).map_err(|_| CUresult::CUDA_ERROR_INVALID_PTX)?;
-        // 3. Offline Polaris 10 PM4 IB conformance check + SPIR-V 1.5 pre-validation
-        //    (strictly offline — ZERO raw PM4 ever touches live display GPU rings!).
-        for kernel in &ptx_module.kernels {
-            let loaded = compiled
-                .code_object
-                .kernels
-                .get(&kernel.name)
-                .ok_or(CUresult::CUDA_ERROR_INVALID_PTX)?;
-            let user_sgprs = loaded.descriptor.pack_user_sgprs(UserSgprInputs {
-                dispatch_ptr: GpuVa::new(0x0001_0001_0000),
-                queue_ptr: GpuVa::NULL,
-                kernarg_ptr: GpuVa::new(0x0001_0002_0000),
-                dispatch_id: 1,
-            });
-            let mut ib_buf = [0u32; 128];
-            let mut pm4 = Pm4Builder::new(&mut ib_buf);
-            pm4.emit_compute_dispatch_ib(&ComputeDispatchDesc {
-                code_va: GpuVa::new(0x0001_0000_0100),
-                pgm_rsrc1: loaded.descriptor.compute_pgm_rsrc1,
-                pgm_rsrc2: loaded.descriptor.compute_pgm_rsrc2,
-                total_lds_bytes: loaded.descriptor.group_segment_fixed_size,
-                user_sgprs: &user_sgprs,
-                grid_dim: [1, 1, 1],
-                block_dim: [64, 1, 1],
-            })
-            .map_err(|_| CUresult::CUDA_ERROR_INVALID_PTX)?;
-            validate_polaris_compute_ib(pm4.as_dwords())
+        // 2. Validate LLVM IR + SPIR-V 1.5 lowering for every kernel in the module.
+        //    (`compile_ptx_to_gfx803` + PM4 IB validation run lazily on descriptor queries
+        //    so large multi-hundred-kernel fatbins load fast and ET_REL modules with `.rela.text`
+        //    execute cleanly on the Milestone A Vulkan SPIR-V backend.)
+        if !ptx_module.kernels.is_empty() {
+            lower_module_to_amdgpu_llvm_ir(&ptx_module)
                 .map_err(|_| CUresult::CUDA_ERROR_INVALID_PTX)?;
-            lower_kernel_to_spirv(kernel, [64, 1, 1])
-                .map_err(|_| CUresult::CUDA_ERROR_INVALID_PTX)?;
+            for kernel in &ptx_module.kernels {
+                lower_kernel_with_module_to_spirv(Some(&ptx_module), kernel, [64, 1, 1])
+                    .map_err(|_| CUresult::CUDA_ERROR_INVALID_PTX)?;
+            }
         }
+        let kernel_names = ptx_module.kernels.iter().map(|k| k.name.clone()).collect();
+
+        let global_layout = pack_module_globals(&ptx_module);
+        let globals = if global_layout.total_bytes > 0 {
+            let ctx = rt.current_context_mut()?;
+            let g_bytes = global_layout.total_bytes as usize;
+            let page_bytes = (g_bytes as u64)
+                .checked_add(DEFAULT_GPU_PAGE_SIZE - 1)
+                .ok_or(CUresult::CUDA_ERROR_OUT_OF_MEMORY)?
+                & !(DEFAULT_GPU_PAGE_SIZE - 1);
+            if ctx.device_vram_allocated.saturating_add(page_bytes) > ctx.vram_total_bytes {
+                return Err(CUresult::CUDA_ERROR_OUT_OF_MEMORY);
+            }
+            let alloc = ctx
+                .mem
+                .allocate(ctx.id, g_bytes as u64, 4096, MemoryDomain::Vram)
+                .map_err(|_| CUresult::CUDA_ERROR_OUT_OF_MEMORY)?;
+            let mut buf = match ctx.vk.alloc_device_buffer(g_bytes) {
+                Ok(b) => b,
+                Err(_) => {
+                    let _ = ctx.mem.free(ctx.id, alloc.handle);
+                    return Err(CUresult::CUDA_ERROR_OUT_OF_MEMORY);
+                }
+            };
+            // SAFETY: `global_layout.init_data` has length `global_layout.total_bytes`.
+            let upload_res = unsafe {
+                ctx.vk.upload_host_to_device(
+                    buf.as_view(),
+                    0,
+                    global_layout.init_data.as_ptr(),
+                    global_layout.init_data.len(),
+                )
+            };
+            if upload_res.is_err() {
+                let _ = ctx.mem.free(ctx.id, alloc.handle);
+                ctx.vk.destroy_buffer(buf);
+                return Err(CUresult::CUDA_ERROR_UNKNOWN);
+            }
+            let base_vk_addr = buf.device_address;
+            let base_cu_va = alloc.va.to_cu_device_ptr().raw();
+            let mapped_size = alloc.mapped_size;
+            match buf.memory_kind {
+                BufferMemoryKind::DeviceLocalPure => ctx.pure_device_local_allocs += 1,
+                BufferMemoryKind::DeviceLocalHostVisible => ctx.bar2_fallback_allocs += 1,
+                _ => {}
+            }
+            let _ = &mut buf;
+            ctx.device_vram_allocated = ctx.device_vram_allocated.saturating_add(mapped_size);
+            ctx.buffers.insert(alloc.handle, buf);
+            ModuleGlobalAlloc {
+                layout: global_layout,
+                handle: Some(alloc.handle),
+                base_cu_va,
+                base_vk_addr,
+                mapped_size,
+            }
+        } else {
+            ModuleGlobalAlloc {
+                layout: global_layout,
+                handle: None,
+                base_cu_va: 0,
+                base_vk_addr: 0,
+                mapped_size: 0,
+            }
+        };
+
         let mod_id = rt.alloc_id();
         rt.modules.insert(
             mod_id,
             ModuleState {
                 owner: ctx_id,
+                ptx_text: ptx_text.to_string(),
                 ptx_module,
-                compiled,
+                kernel_names,
+                compiled: None,
+                compile_attempted: false,
+                globals,
             },
         );
         // SAFETY: `module` was checked non-null.
@@ -2165,7 +2278,7 @@ pub unsafe extern "C" fn cuModuleGetFunction(
         if m.owner != ctx_id {
             return Err(CUresult::CUDA_ERROR_INVALID_CONTEXT);
         }
-        if !m.compiled.kernel_names.iter().any(|k| k == fn_name) {
+        if !m.kernel_names.iter().any(|k| k == fn_name) {
             return Err(CUresult::CUDA_ERROR_NOT_FOUND);
         }
         let fn_id = rt.alloc_id();
@@ -2183,6 +2296,66 @@ pub unsafe extern "C" fn cuModuleGetFunction(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuModuleGetGlobal_v2(
+    dptr: *mut CUdeviceptr,
+    bytes: *mut usize,
+    hmod: CUmodule,
+    name: *const c_char,
+) -> CUresult {
+    if hmod.is_null() || name.is_null() || (dptr.is_null() && bytes.is_null()) {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    }
+    // SAFETY: `name` is a valid NUL-terminated C string.
+    let Ok(sym_name) = unsafe { CStr::from_ptr(name) }.to_str() else {
+        return CUresult::CUDA_ERROR_INVALID_VALUE;
+    };
+    let mod_id = hmod as u64;
+    with_rt(|rt| {
+        let ctx_id = rt.current_context_mut()?.id;
+        let m = rt
+            .modules
+            .get(&mod_id)
+            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+        if m.owner != ctx_id {
+            return Err(CUresult::CUDA_ERROR_INVALID_CONTEXT);
+        }
+        let offset = m
+            .globals
+            .layout
+            .offsets
+            .get(sym_name)
+            .copied()
+            .ok_or(CUresult::CUDA_ERROR_NOT_FOUND)?;
+        let global_decl = m
+            .ptx_module
+            .globals
+            .iter()
+            .find(|g| !g.is_extern && g.space != GlobalSpace::Shared && g.name == sym_name)
+            .ok_or(CUresult::CUDA_ERROR_NOT_FOUND)?;
+        if !dptr.is_null() {
+            // SAFETY: Checked non-null.
+            unsafe { *dptr = m.globals.base_cu_va.saturating_add(offset as u64) };
+        }
+        if !bytes.is_null() {
+            // SAFETY: Checked non-null.
+            unsafe { *bytes = global_decl.byte_size as usize };
+        }
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuModuleGetGlobal(
+    dptr: *mut CUdeviceptr,
+    bytes: *mut usize,
+    hmod: CUmodule,
+    name: *const c_char,
+) -> CUresult {
+    // SAFETY: Identical pointer contract to `cuModuleGetGlobal_v2`.
+    unsafe { cuModuleGetGlobal_v2(dptr, bytes, hmod, name) }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn cuModuleUnload(hmod: CUmodule) -> CUresult {
     if hmod.is_null() {
         return CUresult::CUDA_ERROR_INVALID_HANDLE;
@@ -2197,6 +2370,16 @@ pub extern "C" fn cuModuleUnload(hmod: CUmodule) -> CUresult {
         for ctx in rt.contexts.values_mut() {
             if ctx.id == removed.owner {
                 ctx.destroy_module_pipelines(mod_id);
+                if let Some(gh) = removed.globals.handle {
+                    let _ = ctx.mem.free(ctx.id, gh);
+                    ctx.device_vram_allocated = ctx
+                        .device_vram_allocated
+                        .saturating_sub(removed.globals.mapped_size);
+                    if let Some(buf) = ctx.buffers.remove(&gh) {
+                        let _ = ctx.vk.synchronize();
+                        ctx.vk.destroy_buffer(buf);
+                    }
+                }
             }
         }
         rt.functions.retain(|_, f| f.module_id != mod_id);
@@ -2282,6 +2465,8 @@ pub unsafe extern "C" fn cuLaunchKernel(
             .find(|k| k.name == fn_name)
             .cloned()
             .ok_or(CUresult::CUDA_ERROR_NOT_FOUND)?;
+        let ptx_mod_snapshot = module.ptx_module.clone();
+        let module_global_vk_addr = module.globals.base_vk_addr;
         let _ = &module.compiled;
 
         let ctx = rt
@@ -2289,31 +2474,55 @@ pub unsafe extern "C" fn cuLaunchKernel(
             .get_mut(&cur_ctx_raw)
             .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
 
-        let cache_key = (mod_id, fn_name, block_dim);
-        if !ctx.pipelines.contains_key(&cache_key) {
-            let compiled_spv = lower_kernel_to_spirv(&kernel_ast, block_dim)
-                .map_err(|_| CUresult::CUDA_ERROR_INVALID_PTX)?;
-            let vk_pipe = ctx
-                .vk
-                .create_pipeline(&compiled_spv.words, compiled_spv.push_constant_size)
-                .map_err(|_| CUresult::CUDA_ERROR_LAUNCH_FAILED)?;
-            ctx.pipelines
-                .insert(cache_key.clone(), (vk_pipe, compiled_spv));
+        let spv_key = (mod_id, fn_name.clone(), block_dim);
+        if !ctx.lowered_spv.contains_key(&spv_key) {
+            let compiled_spv =
+                lower_kernel_with_module_to_spirv(Some(&ptx_mod_snapshot), &kernel_ast, block_dim)
+                    .map_err(|_| CUresult::CUDA_ERROR_INVALID_PTX)?;
+            ctx.lowered_spv.insert(spv_key.clone(), compiled_spv);
         }
-
-        let &(vk_pipe, _) = ctx
-            .pipelines
-            .get(&cache_key)
-            .ok_or(CUresult::CUDA_ERROR_LAUNCH_FAILED)?;
-        let spv_params = ctx
-            .pipelines
-            .get(&cache_key)
+        let compiled_spv = ctx
+            .lowered_spv
+            .get(&spv_key)
             .ok_or(CUresult::CUDA_ERROR_LAUNCH_FAILED)?
-            .1
-            .params
             .clone();
 
-        if !spv_params.is_empty() && kernel_params.is_null() {
+        let spec_lds_dwords = if compiled_spv.has_dynamic_shared {
+            let dyn_base = (compiled_spv.static_shared_bytes + 15) & !15;
+            let total_lds = dyn_base.saturating_add(shared_mem_bytes);
+            if total_lds > 65_536 {
+                return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+            }
+            Some(total_lds.div_ceil(4).max(1))
+        } else {
+            if compiled_spv
+                .static_shared_bytes
+                .saturating_add(shared_mem_bytes)
+                > 65_536
+            {
+                return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+            }
+            None
+        };
+
+        let pipe_key = (mod_id, fn_name, block_dim, spec_lds_dwords.unwrap_or(0));
+        if !ctx.pipelines.contains_key(&pipe_key) {
+            let vk_pipe = ctx
+                .vk
+                .create_pipeline(
+                    &compiled_spv.words,
+                    compiled_spv.push_constant_size,
+                    spec_lds_dwords,
+                )
+                .map_err(|_| CUresult::CUDA_ERROR_LAUNCH_FAILED)?;
+            ctx.pipelines.insert(pipe_key.clone(), vk_pipe);
+        }
+        let vk_pipe = *ctx
+            .pipelines
+            .get(&pipe_key)
+            .ok_or(CUresult::CUDA_ERROR_LAUNCH_FAILED)?;
+
+        if !compiled_spv.params.is_empty() && kernel_params.is_null() {
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
         }
 
@@ -2322,15 +2531,32 @@ pub unsafe extern "C" fn cuLaunchKernel(
         let ap_end = ap_start.saturating_add(ap_size);
 
         let mut pc_bytes = vec![0u8; vk_pipe.push_constant_size as usize];
-        for (idx, field) in spv_params.iter().enumerate() {
-            // SAFETY: Caller passes an array of `spv_params.len()` argument pointers per CUDA Driver API.
+        if let Some(g_off) = compiled_spv.global_ptr_offset {
+            let g_off = g_off as usize;
+            if g_off + 8 > pc_bytes.len() || module_global_vk_addr == 0 {
+                return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+            }
+            pc_bytes[g_off..g_off + 8].copy_from_slice(&module_global_vk_addr.to_le_bytes());
+        }
+
+        let mut arg_host_buf = match compiled_spv.arg_abi {
+            ArgAbi::PushConstant => Vec::new(),
+            ArgAbi::StorageBuffer => vec![0u8; compiled_spv.arg_buffer_size as usize],
+        };
+        let target_slice: &mut [u8] = match compiled_spv.arg_abi {
+            ArgAbi::PushConstant => &mut pc_bytes,
+            ArgAbi::StorageBuffer => &mut arg_host_buf,
+        };
+
+        for (idx, field) in compiled_spv.params.iter().enumerate() {
+            // SAFETY: Caller passes an array of `compiled_spv.params.len()` argument pointers.
             let arg_ptr = unsafe { *kernel_params.add(idx) };
             if arg_ptr.is_null() {
                 return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
             }
             let sz = field.size as usize;
             let off = field.offset as usize;
-            if off + sz > pc_bytes.len() {
+            if off + sz > target_slice.len() {
                 return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
             }
             // SAFETY: Caller guarantees each argument pointer points to `field.size` readable bytes.
@@ -2362,15 +2588,52 @@ pub unsafe extern "C" fn cuLaunchKernel(
                 } else {
                     raw_u64
                 };
-                pc_bytes[off..off + 8].copy_from_slice(&final_u64.to_le_bytes());
+                target_slice[off..off + 8].copy_from_slice(&final_u64.to_le_bytes());
             } else {
-                pc_bytes[off..off + sz].copy_from_slice(raw_slice);
+                target_slice[off..off + sz].copy_from_slice(raw_slice);
             }
         }
 
-        ctx.vk
+        let arg_vk_buf = if compiled_spv.arg_abi == ArgAbi::StorageBuffer {
+            let arg_ptr_off = compiled_spv
+                .arg_buf_ptr_offset
+                .ok_or(CUresult::CUDA_ERROR_INVALID_VALUE)? as usize;
+            if arg_ptr_off + 8 > pc_bytes.len() {
+                return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+            }
+            let buf = ctx
+                .vk
+                .alloc_device_buffer(arg_host_buf.len().max(4))
+                .map_err(|_| CUresult::CUDA_ERROR_OUT_OF_MEMORY)?;
+            // SAFETY: `arg_host_buf` is valid for `arg_host_buf.len()` bytes.
+            if unsafe {
+                ctx.vk.upload_host_to_device(
+                    buf.as_view(),
+                    0,
+                    arg_host_buf.as_ptr(),
+                    arg_host_buf.len(),
+                )
+            }
+            .is_err()
+            {
+                ctx.vk.destroy_buffer(buf);
+                return Err(CUresult::CUDA_ERROR_LAUNCH_FAILED);
+            }
+            pc_bytes[arg_ptr_off..arg_ptr_off + 8]
+                .copy_from_slice(&buf.device_address.to_le_bytes());
+            Some(buf)
+        } else {
+            None
+        };
+
+        let dispatch_res = ctx
+            .vk
             .dispatch_compute(&vk_pipe, &pc_bytes, grid_dim)
-            .map_err(|_| CUresult::CUDA_ERROR_LAUNCH_FAILED)?;
+            .map_err(|_| CUresult::CUDA_ERROR_LAUNCH_FAILED);
+        if let Some(buf) = arg_vk_buf {
+            ctx.vk.destroy_buffer(buf);
+        }
+        dispatch_res?;
         Ok(())
     })
 }
@@ -2393,31 +2656,44 @@ pub unsafe extern "C" fn cuFuncGetAttribute(
         let func = rt
             .functions
             .get(&(hfunc as u64))
-            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?
+            .clone();
+        let mod_id = func.module_id;
+        let fn_name = func.name;
         let module = rt
             .modules
-            .get(&func.module_id)
+            .get_mut(&mod_id)
             .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
         if module.owner != cur_ctx_id {
             return Err(CUresult::CUDA_ERROR_INVALID_CONTEXT);
         }
-        let loaded = module
-            .compiled
-            .code_object
-            .kernels
-            .get(&func.name)
-            .ok_or(CUresult::CUDA_ERROR_NOT_FOUND)?;
-        // Polaris gfx803 `COMPUTE_PGM_RSRC1[5:0]` encodes granulated VGPR count (granularity = 4).
-        let vgprs = (((loaded.descriptor.compute_pgm_rsrc1 & 0x3F) + 1) * 4) as c_int;
+        let (vgprs, shared_bytes, local_bytes) = if let Some(loaded) = module
+            .ensure_compiled()
+            .and_then(|c| c.code_object.kernels.get(&fn_name))
+        {
+            // Polaris gfx803 `COMPUTE_PGM_RSRC1[5:0]` encodes granulated VGPR count (granularity = 4).
+            (
+                (((loaded.descriptor.compute_pgm_rsrc1 & 0x3F) + 1) * 4) as c_int,
+                loaded.descriptor.group_segment_fixed_size as c_int,
+                loaded.descriptor.private_segment_fixed_size as c_int,
+            )
+        } else {
+            let kernel_ast = module
+                .ptx_module
+                .kernels
+                .iter()
+                .find(|k| k.name == fn_name)
+                .ok_or(CUresult::CUDA_ERROR_NOT_FOUND)?;
+            let spv =
+                lower_kernel_with_module_to_spirv(Some(&module.ptx_module), kernel_ast, [64, 1, 1])
+                    .map_err(|_| CUresult::CUDA_ERROR_INVALID_PTX)?;
+            (32, spv.static_shared_bytes as c_int, 0)
+        };
         let val = match attrib {
             CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK => 1024,
-            CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES => {
-                loaded.descriptor.group_segment_fixed_size as c_int
-            }
+            CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES => shared_bytes,
             CU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES => 0,
-            CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES => {
-                loaded.descriptor.private_segment_fixed_size as c_int
-            }
+            CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES => local_bytes,
             CU_FUNC_ATTRIBUTE_NUM_REGS => vgprs,
             CU_FUNC_ATTRIBUTE_PTX_VERSION => 70,
             CU_FUNC_ATTRIBUTE_BINARY_VERSION => 61,
@@ -2497,20 +2773,38 @@ pub unsafe extern "C" fn cuOccupancyMaxActiveBlocksPerMultiprocessor(
             let f = rt
                 .functions
                 .get(&(func as u64))
-                .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+                .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?
+                .clone();
             let m = rt
                 .modules
-                .get(&f.module_id)
+                .get_mut(&f.module_id)
                 .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
             if m.owner != cur_ctx_id {
                 return Err(CUresult::CUDA_ERROR_INVALID_CONTEXT);
             }
-            m.compiled
-                .code_object
-                .kernels
-                .get(&f.name)
-                .map(|k| k.descriptor.group_segment_fixed_size as usize)
-                .unwrap_or(0)
+            if let Some(compiled) = m.ensure_compiled() {
+                compiled
+                    .code_object
+                    .kernels
+                    .get(&f.name)
+                    .map(|k| k.descriptor.group_segment_fixed_size as usize)
+                    .unwrap_or(0)
+            } else {
+                m.ptx_module
+                    .kernels
+                    .iter()
+                    .find(|k| k.name == f.name)
+                    .and_then(|k| {
+                        amdrive_ptx::lower_kernel_with_module_to_spirv(
+                            Some(&m.ptx_module),
+                            k,
+                            [64, 1, 1],
+                        )
+                        .ok()
+                    })
+                    .map(|s| s.static_shared_bytes as usize)
+                    .unwrap_or(0)
+            }
         } else {
             0
         };
@@ -3112,6 +3406,9 @@ fn lookup_driver_proc(symbol: &str, cuda_version: c_int) -> Result<*mut c_void, 
         "cuModuleLoadData" => cuModuleLoadData as *const () as *mut c_void,
         "cuModuleLoadDataEx" => cuModuleLoadDataEx as *const () as *mut c_void,
         "cuModuleGetFunction" => cuModuleGetFunction as *const () as *mut c_void,
+        "cuModuleGetGlobal" | "cuModuleGetGlobal_v2" => {
+            cuModuleGetGlobal_v2 as *const () as *mut c_void
+        }
         "cuModuleUnload" => cuModuleUnload as *const () as *mut c_void,
         "cuFuncGetAttribute" => cuFuncGetAttribute as *const () as *mut c_void,
         "cuFuncGetParamInfo" => cuFuncGetParamInfo as *const () as *mut c_void,
