@@ -27,6 +27,7 @@ const VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO: u32 = 2;
 const VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO: u32 = 3;
 const VK_STRUCTURE_TYPE_SUBMIT_INFO: u32 = 4;
 const VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO: u32 = 5;
+const VK_STRUCTURE_TYPE_BIND_SPARSE_INFO: u32 = 7;
 const VK_STRUCTURE_TYPE_FENCE_CREATE_INFO: u32 = 8;
 const VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO: u32 = 11;
 const VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO: u32 = 12;
@@ -47,6 +48,10 @@ const VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO: u32 = 1_000_244_001;
 const VK_API_VERSION_1_2: u32 = (1 << 22) | (2 << 12);
 const VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: u32 = 2;
 const VK_QUEUE_COMPUTE_BIT: u32 = 0x2;
+const VK_QUEUE_SPARSE_BINDING_BIT: u32 = 0x8;
+const VK_BUFFER_CREATE_SPARSE_BINDING_BIT: u32 = 0x1;
+const VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT: u32 = 0x2;
+const VK_BUFFER_CREATE_SPARSE_ALIASED_BIT: u32 = 0x4;
 const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: u32 = 0x1;
 const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: u32 = 0x2;
 const VK_MEMORY_PROPERTY_HOST_COHERENT_BIT: u32 = 0x4;
@@ -93,6 +98,9 @@ const STAGING_POOL_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const FEAT_IDX_SHADER_FLOAT64: usize = 39;
 const FEAT_IDX_SHADER_INT64: usize = 40;
 const FEAT_IDX_SHADER_INT16: usize = 41;
+const FEAT_IDX_SPARSE_BINDING: usize = 44;
+const FEAT_IDX_SPARSE_RESIDENCY_BUFFER: usize = 45;
+const FEAT_IDX_SPARSE_RESIDENCY_ALIASED: usize = 52;
 const V11_FEAT_IDX_STORAGE_BUFFER_16BIT_ACCESS: usize = 0;
 const V12_FEAT_IDX_STORAGE_BUFFER_8BIT_ACCESS: usize = 2;
 const V12_FEAT_IDX_SHADER_BUFFER_INT64_ATOMICS: usize = 5;
@@ -390,6 +398,38 @@ struct VkQueryPoolCreateInfo {
     pipeline_statistics: u32,
 }
 
+#[repr(C)]
+struct VkSparseMemoryBind {
+    resource_offset: u64,
+    size: u64,
+    memory: VkDeviceMemory,
+    memory_offset: u64,
+    flags: u32,
+}
+
+#[repr(C)]
+struct VkSparseBufferMemoryBindInfo {
+    buffer: VkBuffer,
+    bind_count: u32,
+    p_binds: *const VkSparseMemoryBind,
+}
+
+#[repr(C)]
+struct VkBindSparseInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    wait_semaphore_count: u32,
+    p_wait_semaphores: *const u64,
+    buffer_bind_count: u32,
+    p_buffer_binds: *const VkSparseBufferMemoryBindInfo,
+    image_opaque_bind_count: u32,
+    p_image_opaque_binds: *const c_void,
+    image_bind_count: u32,
+    p_image_binds: *const c_void,
+    signal_semaphore_count: u32,
+    p_signal_semaphores: *const u64,
+}
+
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
@@ -403,6 +443,8 @@ struct VkApi {
         unsafe extern "C" fn(VkInstance, *mut u32, *mut VkPhysicalDevice) -> i32,
     get_physical_device_properties:
         unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceProperties),
+    get_physical_device_features:
+        unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceFeatures),
     get_physical_device_queue_family_properties:
         unsafe extern "C" fn(VkPhysicalDevice, *mut u32, *mut VkQueueFamilyProperties),
     get_physical_device_memory_properties:
@@ -508,6 +550,7 @@ struct VkApi {
     reset_fences: unsafe extern "C" fn(VkDevice, u32, *const VkFence) -> i32,
     wait_for_fences: unsafe extern "C" fn(VkDevice, u32, *const VkFence, u32, u64) -> i32,
     queue_submit: unsafe extern "C" fn(VkQueue, u32, *const VkSubmitInfo, VkFence) -> i32,
+    queue_bind_sparse: unsafe extern "C" fn(VkQueue, u32, *const VkBindSparseInfo, VkFence) -> i32,
     queue_wait_idle: unsafe extern "C" fn(VkQueue) -> i32,
     create_query_pool: unsafe extern "C" fn(
         VkDevice,
@@ -553,6 +596,7 @@ fn vk_api() -> Result<&'static VkApi, String> {
                 destroy_instance: load_sym(handle, c"vkDestroyInstance")?,
                 enumerate_physical_devices: load_sym(handle, c"vkEnumeratePhysicalDevices")?,
                 get_physical_device_properties: load_sym(handle, c"vkGetPhysicalDeviceProperties")?,
+                get_physical_device_features: load_sym(handle, c"vkGetPhysicalDeviceFeatures")?,
                 get_physical_device_queue_family_properties: load_sym(
                     handle,
                     c"vkGetPhysicalDeviceQueueFamilyProperties",
@@ -598,6 +642,7 @@ fn vk_api() -> Result<&'static VkApi, String> {
                 reset_fences: load_sym(handle, c"vkResetFences")?,
                 wait_for_fences: load_sym(handle, c"vkWaitForFences")?,
                 queue_submit: load_sym(handle, c"vkQueueSubmit")?,
+                queue_bind_sparse: load_sym(handle, c"vkQueueBindSparse")?,
                 queue_wait_idle: load_sym(handle, c"vkQueueWaitIdle")?,
                 create_query_pool: load_sym(handle, c"vkCreateQueryPool")?,
                 destroy_query_pool: load_sym(handle, c"vkDestroyQueryPool")?,
@@ -685,6 +730,53 @@ impl VulkanBuffer {
     pub(crate) fn is_host_cached(&self) -> bool {
         self.memory_kind == BufferMemoryKind::HostCachedGtt && !self.mapped_ptr.is_null()
     }
+
+    pub(crate) fn as_view(&self) -> VkBufferView {
+        VkBufferView {
+            buffer: self.buffer,
+            max_len: self.requested_len as u64,
+            mapped_ptr: self.mapped_ptr,
+            is_host_cached: self.is_host_cached(),
+        }
+    }
+}
+
+/// Non-owning handle view shared uniformly across contiguous `VulkanBuffer`s and
+/// sparse VMM `VulkanSparseBuffer`s for DMA, fill, and memset operations.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct VkBufferView {
+    pub(crate) buffer: VkBuffer,
+    pub(crate) max_len: u64,
+    pub(crate) mapped_ptr: *mut u8,
+    pub(crate) is_host_cached: bool,
+}
+
+/// Real sparse-resident Vulkan buffer (`VK_BUFFER_CREATE_SPARSE_BINDING_BIT | SPARSE_RESIDENCY_BIT`)
+/// with a single contiguous 64-bit hardware GPU VA (`vkGetBufferDeviceAddress`) whose physical
+/// pages are bound/unbound dynamically via `vkQueueBindSparse`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct VulkanSparseBuffer {
+    pub(crate) buffer: VkBuffer,
+    pub(crate) size: u64,
+    pub(crate) device_address: u64,
+}
+
+impl VulkanSparseBuffer {
+    pub(crate) fn as_view(&self) -> VkBufferView {
+        VkBufferView {
+            buffer: self.buffer,
+            max_len: self.size,
+            mapped_ptr: ptr::null_mut(),
+            is_host_cached: false,
+        }
+    }
+}
+
+/// Physical `VkDeviceMemory` chunk backing `CUmemGenericAllocationHandle`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct VmmDeviceMemory {
+    pub(crate) memory: VkDeviceMemory,
+    pub(crate) memory_kind: BufferMemoryKind,
 }
 
 #[derive(Debug)]
@@ -863,6 +955,9 @@ pub(crate) struct DevelopmentVulkanComputeBackend {
     staging_pool: StagingPool,
     mem_props: VkPhysicalDeviceMemoryProperties,
     timestamp_period_ns: f32,
+    pub(crate) supports_sparse_vmm: bool,
+    pub(crate) supports_sparse_aliased: bool,
+    pub(crate) sparse_memory_type_bits: u32,
     pub(crate) device_name: String,
     pub(crate) total_gpu_dispatches: u64,
     pub(crate) last_gpu_dispatch_ns: u64,
@@ -983,10 +1078,27 @@ impl DevelopmentVulkanComputeBackend {
         let mut mem_props: VkPhysicalDeviceMemoryProperties = unsafe { std::mem::zeroed() };
         unsafe { (api.get_physical_device_memory_properties)(chosen_phys, &mut mem_props) };
 
+        let mut phys_feats = VkPhysicalDeviceFeatures { f: [0; 55] };
+        // SAFETY: `chosen_phys` is a valid Vulkan physical device.
+        unsafe { (api.get_physical_device_features)(chosen_phys, &mut phys_feats) };
+        let queue_has_sparse = (qf_props[qfamily].queue_flags & VK_QUEUE_SPARSE_BINDING_BIT) != 0;
+        let has_sparse_binding = phys_feats.f[FEAT_IDX_SPARSE_BINDING] != 0;
+        let has_sparse_residency = phys_feats.f[FEAT_IDX_SPARSE_RESIDENCY_BUFFER] != 0;
+        let has_sparse_aliased = phys_feats.f[FEAT_IDX_SPARSE_RESIDENCY_ALIASED] != 0;
+        let supports_sparse_vmm = queue_has_sparse && has_sparse_binding && has_sparse_residency;
+        let supports_sparse_aliased = supports_sparse_vmm && has_sparse_aliased;
+
         let mut feats = VkPhysicalDeviceFeatures { f: [0; 55] };
         feats.f[FEAT_IDX_SHADER_INT64] = 1;
         feats.f[FEAT_IDX_SHADER_FLOAT64] = 1;
         feats.f[FEAT_IDX_SHADER_INT16] = 1;
+        if supports_sparse_vmm {
+            feats.f[FEAT_IDX_SPARSE_BINDING] = 1;
+            feats.f[FEAT_IDX_SPARSE_RESIDENCY_BUFFER] = 1;
+            if supports_sparse_aliased {
+                feats.f[FEAT_IDX_SPARSE_RESIDENCY_ALIASED] = 1;
+            }
+        }
         let mut v12_feats = VkPhysicalDeviceVulkan12Features {
             s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
             p_next: ptr::null_mut(),
@@ -1114,6 +1226,15 @@ impl DevelopmentVulkanComputeBackend {
             }
         };
 
+        let (sparse_memory_type_bits, sparse_alignment) = if supports_sparse_vmm {
+            probe_sparse_buffer_reqs(api, device, supports_sparse_aliased).unwrap_or((0, 4096))
+        } else {
+            (0, 4096)
+        };
+        let sparse_vmm_ready = supports_sparse_vmm
+            && sparse_memory_type_bits != 0
+            && crate::vmm::VMM_GRANULARITY.is_multiple_of(sparse_alignment.max(4096));
+
         Ok(Self {
             api,
             instance,
@@ -1126,6 +1247,9 @@ impl DevelopmentVulkanComputeBackend {
             staging_pool: StagingPool::new(STAGING_POOL_MAX_BYTES),
             mem_props,
             timestamp_period_ns,
+            supports_sparse_vmm: sparse_vmm_ready,
+            supports_sparse_aliased: sparse_vmm_ready && supports_sparse_aliased,
+            sparse_memory_type_bits,
             device_name,
             total_gpu_dispatches: 0,
             last_gpu_dispatch_ns: 0,
@@ -1250,6 +1374,179 @@ impl DevelopmentVulkanComputeBackend {
 
     pub(crate) fn destroy_buffer(&self, buf: VulkanBuffer) {
         destroy_vk_buffer_raw(self.api, self.device, buf);
+    }
+
+    /// Creates a real sparse-resident `VkBuffer` (`SPARSE_BINDING | SPARSE_RESIDENCY | BDA`)
+    /// with a contiguous 64-bit GPU VA for `cuMemAddressReserve`.
+    pub(crate) fn create_sparse_buffer(&self, size: u64) -> Result<VulkanSparseBuffer, String> {
+        if !self.supports_sparse_vmm {
+            return Err("Vulkan sparse VMM not supported on device".to_string());
+        }
+        if size == 0 {
+            return Err("zero-length sparse buffer reservation".to_string());
+        }
+        let mut flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT;
+        if self.supports_sparse_aliased {
+            flags |= VK_BUFFER_CREATE_SPARSE_ALIASED_BIT;
+        }
+        let bci = VkBufferCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            p_next: ptr::null(),
+            flags,
+            size,
+            usage: VK_BUFFER_USAGE_TRANSFER_SRC_BIT
+                | VK_BUFFER_USAGE_TRANSFER_DST_BIT
+                | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+                | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+            sharing_mode: 0,
+            queue_family_index_count: 0,
+            p_queue_family_indices: ptr::null(),
+        };
+        let mut buffer: VkBuffer = 0;
+        // SAFETY: `self.device` and `bci` are valid Vulkan 1.2 arguments.
+        let rc = unsafe { (self.api.create_buffer)(self.device, &bci, ptr::null(), &mut buffer) };
+        if rc != VK_SUCCESS {
+            return Err(format!("vkCreateBuffer(sparse, {size}) failed: {rc}"));
+        }
+        let mut req = VkMemoryRequirements::default();
+        // SAFETY: `buffer` was just created on `self.device`.
+        unsafe { (self.api.get_buffer_memory_requirements)(self.device, buffer, &mut req) };
+        let bdai = VkBufferDeviceAddressInfo {
+            s_type: VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+            p_next: ptr::null(),
+            buffer,
+        };
+        // SAFETY: `buffer` was created with `VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT`.
+        let device_address = unsafe { (self.api.get_buffer_device_address)(self.device, &bdai) };
+        if device_address == 0 {
+            // SAFETY: Cleaning up buffer on invalid device address.
+            unsafe { (self.api.destroy_buffer)(self.device, buffer, ptr::null()) };
+            return Err("vkGetBufferDeviceAddress(sparse) returned 0".to_string());
+        }
+        if !crate::vmm::VMM_GRANULARITY.is_multiple_of(req.alignment.max(4096)) {
+            // SAFETY: Cleaning up sparse buffer if alignment exceeds VMM granularity.
+            unsafe { (self.api.destroy_buffer)(self.device, buffer, ptr::null()) };
+            return Err("sparse buffer alignment exceeds VMM granularity".to_string());
+        }
+        Ok(VulkanSparseBuffer {
+            buffer,
+            size,
+            device_address,
+        })
+    }
+
+    pub(crate) fn destroy_sparse_buffer(&self, buf: VulkanSparseBuffer) {
+        // SAFETY: Caller synchronized GPU work and unmapped ranges before destroying sparse buffer.
+        unsafe { (self.api.destroy_buffer)(self.device, buf.buffer, ptr::null()) };
+    }
+
+    /// Allocates physical `VkDeviceMemory` suitable for sparse VMM binding (`cuMemCreate`).
+    pub(crate) fn alloc_vmm_device_memory(&self, size: u64) -> Result<VmmDeviceMemory, String> {
+        if !self.supports_sparse_vmm {
+            return Err("Vulkan sparse VMM not supported on device".to_string());
+        }
+        let candidates = [
+            MemoryCandidate {
+                required: VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                forbidden: VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                kind: BufferMemoryKind::DeviceLocalPure,
+            },
+            MemoryCandidate {
+                required: VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+                    | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                    | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                forbidden: 0,
+                kind: BufferMemoryKind::DeviceLocalHostVisible,
+            },
+        ];
+        let flags_info = VkMemoryAllocateFlagsInfo {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+            p_next: ptr::null(),
+            flags: VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+            device_mask: 0,
+        };
+        for cand in candidates {
+            if let Some(mt_idx) = find_memory_type_in_props(
+                &self.mem_props,
+                self.sparse_memory_type_bits,
+                cand.required,
+                cand.forbidden,
+            ) {
+                let mai = VkMemoryAllocateInfo {
+                    s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                    p_next: (&flags_info as *const VkMemoryAllocateFlagsInfo).cast(),
+                    allocation_size: size,
+                    memory_type_index: mt_idx,
+                };
+                let mut memory: VkDeviceMemory = 0;
+                // SAFETY: `mai` uses verified sparse memory type index and BDA flag.
+                let rc = unsafe {
+                    (self.api.allocate_memory)(self.device, &mai, ptr::null(), &mut memory)
+                };
+                if rc == VK_SUCCESS {
+                    return Ok(VmmDeviceMemory {
+                        memory,
+                        memory_kind: cand.kind,
+                    });
+                }
+            }
+        }
+        Err("vkAllocateMemory(VMM) failed (OOM)".to_string())
+    }
+
+    pub(crate) fn free_vmm_device_memory(&self, mem: VmmDeviceMemory) {
+        // SAFETY: Caller verified `user_refcount == 0 && active_mappings == 0` and queue idle.
+        unsafe { (self.api.free_memory)(self.device, mem.memory, ptr::null()) };
+    }
+
+    /// Binds (`memory != 0`) or unbinds (`memory == 0`) a range of a sparse `VkBuffer` via
+    /// `vkQueueBindSparse` with a fence wait so page tables are committed before return.
+    pub(crate) fn queue_bind_sparse_buffer(
+        &self,
+        buffer: VkBuffer,
+        resource_offset: u64,
+        size: u64,
+        memory: VkDeviceMemory,
+        memory_offset: u64,
+    ) -> Result<(), String> {
+        let bind = VkSparseMemoryBind {
+            resource_offset,
+            size,
+            memory,
+            memory_offset,
+            flags: 0,
+        };
+        let buf_bind = VkSparseBufferMemoryBindInfo {
+            buffer,
+            bind_count: 1,
+            p_binds: &bind,
+        };
+        let info = VkBindSparseInfo {
+            s_type: VK_STRUCTURE_TYPE_BIND_SPARSE_INFO,
+            p_next: ptr::null(),
+            wait_semaphore_count: 0,
+            p_wait_semaphores: ptr::null(),
+            buffer_bind_count: 1,
+            p_buffer_binds: &buf_bind,
+            image_opaque_bind_count: 0,
+            p_image_opaque_binds: ptr::null(),
+            image_bind_count: 0,
+            p_image_binds: ptr::null(),
+            signal_semaphore_count: 0,
+            p_signal_semaphores: ptr::null(),
+        };
+        let fence = self.general_slot.fence;
+        // SAFETY: `general_slot` is idle before acquiring under runtime Mutex.
+        let rc = unsafe { (self.api.reset_fences)(self.device, 1, &fence) };
+        if rc != VK_SUCCESS {
+            return Err(format!("vkResetFences(sparse) failed: {rc}"));
+        }
+        // SAFETY: `info` points to stack-live `buf_bind` and `bind` for `vkQueueBindSparse`.
+        let rc = unsafe { (self.api.queue_bind_sparse)(self.queue, 1, &info, fence) };
+        if rc != VK_SUCCESS {
+            return Err(format!("vkQueueBindSparse failed: {rc}"));
+        }
+        wait_slot(self.api, self.device, self.general_slot)
     }
 
     /// Synchronizes the queue and releases every cached staging buffer held in the pool.
@@ -1440,7 +1737,7 @@ impl DevelopmentVulkanComputeBackend {
     /// Caller guarantees `src_host` is readable for `byte_count` bytes.
     pub(crate) unsafe fn upload_host_to_device(
         &mut self,
-        dst: &VulkanBuffer,
+        dst: VkBufferView,
         dst_offset: u64,
         src_host: *const u8,
         byte_count: usize,
@@ -1451,13 +1748,13 @@ impl DevelopmentVulkanComputeBackend {
         let end = dst_offset
             .checked_add(byte_count as u64)
             .ok_or_else(|| "H2D offset overflow".to_string())?;
-        if end > dst.requested_len as u64 {
+        if end > dst.max_len {
             return Err("H2D range exceeds destination buffer length".to_string());
         }
 
-        if dst.is_host_cached() {
+        if dst.is_host_cached {
             self.synchronize()?;
-            // SAFETY: `dst` is persistently mapped for `requested_len` bytes, `end <= requested_len`,
+            // SAFETY: `dst` is persistently mapped for `max_len` bytes, `end <= max_len`,
             // `src_host` is readable for `byte_count` bytes, and `ptr::copy` handles potential overlap.
             unsafe {
                 ptr::copy(
@@ -1593,7 +1890,7 @@ impl DevelopmentVulkanComputeBackend {
     /// Caller guarantees `dst_host` is writable for `byte_count` bytes.
     pub(crate) unsafe fn download_device_to_host(
         &mut self,
-        src: &VulkanBuffer,
+        src: VkBufferView,
         src_offset: u64,
         dst_host: *mut u8,
         byte_count: usize,
@@ -1604,13 +1901,13 @@ impl DevelopmentVulkanComputeBackend {
         let end = src_offset
             .checked_add(byte_count as u64)
             .ok_or_else(|| "D2H offset overflow".to_string())?;
-        if end > src.requested_len as u64 {
+        if end > src.max_len {
             return Err("D2H range exceeds source buffer length".to_string());
         }
 
-        if src.is_host_cached() {
+        if src.is_host_cached {
             self.synchronize()?;
-            // SAFETY: `src` is persistently mapped cached GTT for `requested_len` bytes,
+            // SAFETY: `src` is persistently mapped cached GTT for `max_len` bytes,
             // `dst_host` is writable for `byte_count` bytes, and `ptr::copy` handles overlap.
             unsafe {
                 ptr::copy(
@@ -1767,9 +2064,9 @@ impl DevelopmentVulkanComputeBackend {
     /// bounce so Vulkan's non-overlapping `vkCmdCopyBuffer` precondition is never violated.
     pub(crate) fn gpu_copy_buffer(
         &mut self,
-        src: &VulkanBuffer,
+        src: VkBufferView,
         src_offset: u64,
-        dst: &VulkanBuffer,
+        dst: VkBufferView,
         dst_offset: u64,
         byte_count: u64,
     ) -> Result<(), String> {
@@ -1811,9 +2108,9 @@ impl DevelopmentVulkanComputeBackend {
     /// Executes direct zero-extra-copy GPU DMA involving a registered pinned host buffer.
     pub(crate) fn gpu_copy_pinned_direct(
         &mut self,
-        src: &VulkanBuffer,
+        src: VkBufferView,
         src_offset: u64,
-        dst: &VulkanBuffer,
+        dst: VkBufferView,
         dst_offset: u64,
         byte_count: u64,
     ) -> Result<(), String> {
@@ -1909,7 +2206,7 @@ impl DevelopmentVulkanComputeBackend {
     /// in a single command submission.
     pub(crate) fn gpu_memset_d8(
         &mut self,
-        dst: &VulkanBuffer,
+        dst: VkBufferView,
         dst_offset: u64,
         val: u8,
         count: usize,
@@ -1920,7 +2217,7 @@ impl DevelopmentVulkanComputeBackend {
         let end = dst_offset
             .checked_add(count as u64)
             .ok_or_else(|| "MemsetD8 offset overflow".to_string())?;
-        if end > dst.requested_len as u64 {
+        if end > dst.max_len {
             return Err("MemsetD8 range exceeds buffer length".to_string());
         }
 
@@ -2001,7 +2298,7 @@ impl DevelopmentVulkanComputeBackend {
     /// requiring CPU mapping of device memory or host heap allocation.
     pub(crate) fn gpu_memset_d16(
         &mut self,
-        dst: &VulkanBuffer,
+        dst: VkBufferView,
         dst_offset: u64,
         val: u16,
         count: usize,
@@ -2018,7 +2315,7 @@ impl DevelopmentVulkanComputeBackend {
         let end = dst_offset
             .checked_add(bytes as u64)
             .ok_or_else(|| "MemsetD16 offset overflow".to_string())?;
-        if end > dst.requested_len as u64 {
+        if end > dst.max_len {
             return Err("MemsetD16 range exceeds buffer length".to_string());
         }
 
@@ -2096,7 +2393,7 @@ impl DevelopmentVulkanComputeBackend {
     /// Executes a real GPU 32-bit fill (`vkCmdFillBuffer`) on RX 590 GME.
     pub(crate) fn gpu_fill_buffer_u32(
         &self,
-        dst: &VulkanBuffer,
+        dst: VkBufferView,
         dst_offset: u64,
         byte_count: u64,
         pattern: u32,
@@ -2191,6 +2488,136 @@ fn find_memory_type_in_props(
         let flags = mem_props.memory_types[i as usize].property_flags;
         (type_bits & (1u32 << i)) != 0 && (flags & required) == required && (flags & forbidden) == 0
     })
+}
+
+fn probe_sparse_buffer_reqs(
+    api: &VkApi,
+    device: VkDevice,
+    supports_aliased: bool,
+) -> Option<(u32, u64)> {
+    let mut flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT;
+    if supports_aliased {
+        flags |= VK_BUFFER_CREATE_SPARSE_ALIASED_BIT;
+    }
+    let bci = VkBufferCreateInfo {
+        s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        p_next: ptr::null(),
+        flags,
+        size: 2 * 1024 * 1024,
+        usage: VK_BUFFER_USAGE_TRANSFER_SRC_BIT
+            | VK_BUFFER_USAGE_TRANSFER_DST_BIT
+            | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+            | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+        sharing_mode: 0,
+        queue_family_index_count: 0,
+        p_queue_family_indices: ptr::null(),
+    };
+    let mut buffer: VkBuffer = 0;
+    // SAFETY: `device` and `bci` are valid Vulkan 1.2 arguments.
+    let rc = unsafe { (api.create_buffer)(device, &bci, ptr::null(), &mut buffer) };
+    if rc != VK_SUCCESS {
+        return None;
+    }
+    let mut req = VkMemoryRequirements::default();
+    // SAFETY: `buffer` is valid on `device`.
+    unsafe {
+        (api.get_buffer_memory_requirements)(device, buffer, &mut req);
+        (api.destroy_buffer)(device, buffer, ptr::null());
+    }
+    Some((req.memory_type_bits, req.alignment.max(4096)))
+}
+
+/// Probes whether the live Vulkan physical device matching `(vendor_id, device_id)` exposes
+/// `sparseBinding`, `sparseResidencyBuffer`, and `VK_QUEUE_SPARSE_BINDING_BIT` on its compute queue.
+pub(crate) fn probe_device_sparse_vmm(vendor_id: u16, device_id: u16) -> bool {
+    let Ok(api) = vk_api() else {
+        return false;
+    };
+    let app_info = VkApplicationInfo {
+        s_type: VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        p_next: ptr::null(),
+        p_application_name: c"amdrive-vmm-probe".as_ptr(),
+        application_version: 1,
+        p_engine_name: c"amdrive".as_ptr(),
+        engine_version: 1,
+        api_version: VK_API_VERSION_1_2,
+    };
+    let inst_ci = VkInstanceCreateInfo {
+        s_type: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        p_next: ptr::null(),
+        flags: 0,
+        p_application_info: &app_info,
+        enabled_layer_count: 0,
+        pp_enabled_layer_names: ptr::null(),
+        enabled_extension_count: 0,
+        pp_enabled_extension_names: ptr::null(),
+    };
+    let mut instance: VkInstance = ptr::null_mut();
+    // SAFETY: `inst_ci` is initialized.
+    if unsafe { (api.create_instance)(&inst_ci, ptr::null(), &mut instance) } != VK_SUCCESS
+        || instance.is_null()
+    {
+        return false;
+    }
+    let mut dev_count = 0u32;
+    let mut supported = false;
+    // SAFETY: Enumerating physical devices on `instance`.
+    if unsafe { (api.enumerate_physical_devices)(instance, &mut dev_count, ptr::null_mut()) }
+        == VK_SUCCESS
+        && dev_count > 0
+    {
+        let mut phys_devs = vec![ptr::null_mut(); dev_count as usize];
+        // SAFETY: `phys_devs` has `dev_count` slots.
+        if unsafe {
+            (api.enumerate_physical_devices)(instance, &mut dev_count, phys_devs.as_mut_ptr())
+        } == VK_SUCCESS
+        {
+            for &phys in &phys_devs {
+                let mut props: VkPhysicalDeviceProperties = unsafe { std::mem::zeroed() };
+                // SAFETY: `phys` is valid.
+                unsafe { (api.get_physical_device_properties)(phys, &mut props) };
+                let exact_match = props.vendor_id == u32::from(vendor_id)
+                    && props.device_id == u32::from(device_id);
+                let amd_discrete = props.vendor_id == 0x1002
+                    && props.device_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+                if exact_match || amd_discrete {
+                    let mut phys_feats = VkPhysicalDeviceFeatures { f: [0; 55] };
+                    let mut qf_count = 0u32;
+                    // SAFETY: `phys` is valid.
+                    unsafe {
+                        (api.get_physical_device_features)(phys, &mut phys_feats);
+                        (api.get_physical_device_queue_family_properties)(
+                            phys,
+                            &mut qf_count,
+                            ptr::null_mut(),
+                        );
+                    }
+                    let mut qf_props = vec![VkQueueFamilyProperties::default(); qf_count as usize];
+                    // SAFETY: `qf_props` has `qf_count` entries.
+                    unsafe {
+                        (api.get_physical_device_queue_family_properties)(
+                            phys,
+                            &mut qf_count,
+                            qf_props.as_mut_ptr(),
+                        );
+                    }
+                    let has_queue = qf_props.iter().any(|q| {
+                        (q.queue_flags & VK_QUEUE_COMPUTE_BIT) != 0
+                            && (q.queue_flags & VK_QUEUE_SPARSE_BINDING_BIT) != 0
+                    });
+                    supported = has_queue
+                        && phys_feats.f[FEAT_IDX_SPARSE_BINDING] != 0
+                        && phys_feats.f[FEAT_IDX_SPARSE_RESIDENCY_BUFFER] != 0;
+                    if exact_match {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    // SAFETY: Destroying temporary probe instance.
+    unsafe { (api.destroy_instance)(instance, ptr::null()) };
+    supported
 }
 
 #[allow(clippy::too_many_arguments)]

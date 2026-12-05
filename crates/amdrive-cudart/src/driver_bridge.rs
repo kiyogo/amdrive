@@ -16,12 +16,12 @@ pub(crate) use amdrive_cuda::{
     cuDeviceGetCount, cuDeviceGetName, cuDeviceGetUuid, cuDevicePrimaryCtxRelease_v2,
     cuDevicePrimaryCtxRetain, cuDeviceTotalMem_v2, cuDriverGetVersion, cuEventCreate,
     cuEventDestroy_v2, cuEventElapsedTime, cuEventQuery, cuEventRecord, cuEventSynchronize,
-    cuFuncGetAttribute, cuInit, cuLaunchKernel, cuMemAlloc_v2, cuMemFree_v2, cuMemFreeHost,
-    cuMemGetInfo_v2, cuMemHostAlloc, cuMemHostGetDevicePointer_v2, cuMemcpyDtoD_v2,
+    cuFuncGetAttribute, cuFuncGetParamInfo, cuInit, cuLaunchKernel, cuMemAlloc_v2, cuMemFree_v2,
+    cuMemFreeHost, cuMemGetInfo_v2, cuMemHostAlloc, cuMemHostGetDevicePointer_v2, cuMemcpyDtoD_v2,
     cuMemcpyDtoDAsync_v2, cuMemcpyDtoH_v2, cuMemcpyDtoHAsync_v2, cuMemcpyHtoD_v2,
-    cuMemcpyHtoDAsync_v2, cuMemsetD8_v2, cuMemsetD8Async, cuModuleGetFunction, cuModuleLoadData,
-    cuModuleUnload, cuStreamCreate, cuStreamDestroy_v2, cuStreamQuery, cuStreamSynchronize,
-    cuStreamWaitEvent,
+    cuMemcpyHtoDAsync_v2, cuMemsetD8_v2, cuMemsetD8Async, cuMemsetD16_v2, cuMemsetD32_v2,
+    cuModuleGetFunction, cuModuleLoadData, cuModuleUnload, cuStreamCreate, cuStreamDestroy_v2,
+    cuStreamQuery, cuStreamSynchronize, cuStreamWaitEvent,
 };
 
 #[cfg(not(feature = "static-driver"))]
@@ -164,6 +164,8 @@ mod dynamic {
             hstream: CUstream,
         ) -> CUresult;
         pub safe fn cuMemsetD8_v2(dst_device: CUdeviceptr, uc: u8, n: usize) -> CUresult;
+        pub safe fn cuMemsetD16_v2(dst_device: CUdeviceptr, us: u16, n: usize) -> CUresult;
+        pub safe fn cuMemsetD32_v2(dst_device: CUdeviceptr, ui: u32, n: usize) -> CUresult;
         pub safe fn cuMemsetD8Async(
             dst_device: CUdeviceptr,
             uc: u8,
@@ -180,6 +182,12 @@ mod dynamic {
             pi: *mut c_int,
             attrib: c_int,
             hfunc: CUfunction,
+        ) -> CUresult;
+        pub unsafe fn cuFuncGetParamInfo(
+            func: CUfunction,
+            param_index: usize,
+            param_offset: *mut usize,
+            param_size: *mut usize,
         ) -> CUresult;
         pub safe fn cuModuleUnload(hmod: CUmodule) -> CUresult;
         pub unsafe fn cuLaunchKernel(
