@@ -74,6 +74,10 @@ pub const MM_GRBM_STATUS_SE1: RegOffset = RegOffset::new(0x2006);
 pub const MM_GRBM_SOFT_RESET: RegOffset = RegOffset::new(0x2008);
 pub const MM_GRBM_STATUS_SE2: RegOffset = RegOffset::new(0x200E);
 pub const MM_GRBM_STATUS_SE3: RegOffset = RegOffset::new(0x200F);
+/// Command Processor Micro Engine Compute Control (`gfx_8_0_d.h:357`).
+pub const MM_CP_MEC_CNTL: RegOffset = RegOffset::new(0x208D);
+/// Hardware Queue Descriptor active flag (`gfx_8_0_d.h:632`).
+pub const MM_CP_HQD_ACTIVE: RegOffset = RegOffset::new(0x3247);
 
 // --- GMC v8.1 (`include/asic_reg/gmc/gmc_8_1_d.h`) ---
 pub const MM_VM_L2_CNTL: RegOffset = RegOffset::new(0x0500);
@@ -151,11 +155,15 @@ pub const MM_SDMA1_GFX_DOORBELL: RegOffset = RegOffset::new(0x3692);
 pub const BIF_FB_EN_READ_MASK: u32 = 0x0000_0001;
 pub const BIF_FB_EN_WRITE_MASK: u32 = 0x0000_0002;
 
-/// `GRBM_STATUS` bitfields (`gfx_8_0_sh_mask.h`).
+/// `GRBM_STATUS` & `CP_MEC_CNTL` bitfields (`gfx_8_0_sh_mask.h`).
 pub const GRBM_STATUS_SPI_BUSY_MASK: u32 = 0x0040_0000;
 pub const GRBM_STATUS_CP_COHERENCY_BUSY_MASK: u32 = 0x1000_0000;
 pub const GRBM_STATUS_CP_BUSY_MASK: u32 = 0x2000_0000;
 pub const GRBM_STATUS_GUI_ACTIVE_MASK: u32 = 0x8000_0000;
+/// `CP_MEC_CNTL__MEC_ME2_HALT_MASK` (`gfx_8_0_sh_mask.h:2767`).
+pub const CP_MEC_CNTL_MEC_ME2_HALT_MASK: u32 = 0x1000_0000;
+/// `CP_MEC_CNTL__MEC_ME1_HALT_MASK` (`gfx_8_0_sh_mask.h:2771`).
+pub const CP_MEC_CNTL_MEC_ME1_HALT_MASK: u32 = 0x4000_0000;
 
 /// `SRBM_STATUS` bitfields (`oss_3_0_sh_mask.h`).
 pub const SRBM_STATUS_GRBM_RQ_PENDING_MASK: u32 = 0x0000_0020;
@@ -173,13 +181,16 @@ pub const IH_RB_CNTL_RPTR_REARM_MASK: u32 = 0x0020_0000;
 pub const IH_RB_CNTL_WPTR_OVERFLOW_CLEAR_MASK: u32 = 0x8000_0000;
 pub const IH_RB_WPTR_RB_OVERFLOW_MASK: u32 = 0x0000_0001;
 
-/// `SDMA0_GFX_RB_CNTL` bitfields (`oss_3_0_sh_mask.h`).
+/// `SDMA0_F32_CNTL`, `SDMA0_GFX_RB_CNTL`, `SDMA0_GFX_IB_CNTL`, `SDMA0_GFX_DOORBELL` bitfields (`oss_3_0_sh_mask.h`).
+pub const SDMA_F32_CNTL_HALT_MASK: u32 = 0x0000_0001;
 pub const SDMA_GFX_RB_CNTL_RB_ENABLE_MASK: u32 = 0x0000_0001;
 pub const SDMA_GFX_RB_CNTL_RB_SIZE_MASK: u32 = 0x0000_003E;
 pub const SDMA_GFX_RB_CNTL_RB_SIZE_SHIFT: u32 = 1;
 pub const SDMA_GFX_RB_CNTL_RPTR_WRITEBACK_ENABLE_MASK: u32 = 0x0000_1000;
 pub const SDMA_GFX_RB_CNTL_RB_VMID_MASK: u32 = 0x0F00_0000;
 pub const SDMA_GFX_RB_CNTL_RB_VMID_SHIFT: u32 = 24;
+pub const SDMA_GFX_IB_CNTL_IB_ENABLE_MASK: u32 = 0x0000_0001;
+pub const SDMA_GFX_DOORBELL_ENABLE_MASK: u32 = 0x1000_0000;
 
 /// `VM_CONTEXT1_PROTECTION_FAULT_STATUS` bitfields (`gmc_8_1_sh_mask.h`).
 pub const VM_FAULT_STATUS_PROTECTIONS_MASK: u32 = 0x0000_00FF;
@@ -331,6 +342,14 @@ impl<const SLOTS: usize, const LOG_CAP: usize> MockMmioBus<SLOTS, LOG_CAP> {
     pub fn clear_write_log(&mut self) {
         self.write_log = [None; LOG_CAP];
         self.write_log_len = 0;
+    }
+
+    /// Resets all stored registers, counters, and audit log entries in place.
+    pub fn reset(&mut self) {
+        self.regs.fill(None);
+        self.write_log.fill(None);
+        self.write_log_len = 0;
+        self.total_writes = 0;
     }
 }
 
