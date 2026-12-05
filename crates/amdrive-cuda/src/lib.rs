@@ -24,7 +24,7 @@ use crate::abi::*;
 use crate::vmm::*;
 use amdrive_codeobject::UserSgprInputs;
 use amdrive_core::{BufferHandle, ContextId, GpuVa, MemoryDomain};
-use amdrive_llvm::{CompiledGfx803Module, compile_ptx_to_gfx803};
+use amdrive_llvm::compile_single_ptx_kernel_to_gfx803;
 use amdrive_memory::{DEFAULT_GPU_PAGE_SIZE, GpuMemoryManager};
 use amdrive_polaris::PolarisHal;
 use amdrive_polaris::pm4::{ComputeDispatchDesc, Pm4Builder};
@@ -39,7 +39,7 @@ use drm_dev_backend::{DiscoveredPolarisDevice, discover_polaris_devices};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::ptr;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::ThreadId;
 use std::time::Instant;
 pub use vulkan_dev_backend::{
@@ -178,58 +178,61 @@ struct ModuleGlobalAlloc {
     mapped_size: u64,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct KernelGfx803Attrs {
+    vgprs: c_int,
+    local_bytes: c_int,
+}
+
 struct ModuleState {
     owner: ContextId,
-    ptx_text: String,
-    ptx_module: PtxModule,
+    ptx_module: Arc<PtxModule>,
     kernel_names: Vec<String>,
-    compiled: Option<CompiledGfx803Module>,
-    compile_attempted: bool,
+    kernel_static_shared: HashMap<String, u32>,
+    kernel_gfx803_attrs: HashMap<String, Option<KernelGfx803Attrs>>,
     globals: ModuleGlobalAlloc,
 }
 
 impl ModuleState {
-    fn ensure_compiled(&mut self) -> Option<&CompiledGfx803Module> {
-        if !self.compile_attempted {
-            self.compile_attempted = true;
-            if let Ok(comp) = compile_ptx_to_gfx803(&self.ptx_text) {
-                let mut pm4_ok = true;
-                for kernel in &self.ptx_module.kernels {
-                    let Some(loaded) = comp.code_object.kernels.get(&kernel.name) else {
-                        pm4_ok = false;
-                        break;
-                    };
-                    let user_sgprs = loaded.descriptor.pack_user_sgprs(UserSgprInputs {
-                        dispatch_ptr: GpuVa::new(0x0001_0001_0000),
-                        queue_ptr: GpuVa::NULL,
-                        kernarg_ptr: GpuVa::new(0x0001_0002_0000),
-                        dispatch_id: 1,
-                    });
-                    let mut ib_buf = [0u32; 128];
-                    let mut pm4 = Pm4Builder::new(&mut ib_buf);
-                    if pm4
-                        .emit_compute_dispatch_ib(&ComputeDispatchDesc {
-                            code_va: GpuVa::new(0x0001_0000_0100),
-                            pgm_rsrc1: loaded.descriptor.compute_pgm_rsrc1,
-                            pgm_rsrc2: loaded.descriptor.compute_pgm_rsrc2,
-                            total_lds_bytes: loaded.descriptor.group_segment_fixed_size,
-                            user_sgprs: &user_sgprs,
-                            grid_dim: [1, 1, 1],
-                            block_dim: [64, 1, 1],
-                        })
-                        .is_err()
-                        || validate_polaris_compute_ib(pm4.as_dwords()).is_err()
-                    {
-                        pm4_ok = false;
-                        break;
-                    }
-                }
-                if pm4_ok {
-                    self.compiled = Some(comp);
-                }
-            }
+    fn static_shared_bytes(&self, fn_name: &str) -> u32 {
+        self.kernel_static_shared.get(fn_name).copied().unwrap_or(0)
+    }
+
+    fn ensure_kernel_gfx803_attrs(&mut self, fn_name: &str) -> Option<KernelGfx803Attrs> {
+        if let Some(&cached) = self.kernel_gfx803_attrs.get(fn_name) {
+            return cached;
         }
-        self.compiled.as_ref()
+        let attrs = compile_single_ptx_kernel_to_gfx803(&self.ptx_module, fn_name)
+            .ok()
+            .and_then(|code_obj| {
+                let loaded = code_obj.kernels.get(fn_name)?;
+                let user_sgprs = loaded.descriptor.pack_user_sgprs(UserSgprInputs {
+                    dispatch_ptr: GpuVa::new(0x0001_0001_0000),
+                    queue_ptr: GpuVa::NULL,
+                    kernarg_ptr: GpuVa::new(0x0001_0002_0000),
+                    dispatch_id: 1,
+                });
+                let mut ib_buf = [0u32; 128];
+                let mut pm4 = Pm4Builder::new(&mut ib_buf);
+                pm4.emit_compute_dispatch_ib(&ComputeDispatchDesc {
+                    code_va: GpuVa::new(0x0001_0000_0100),
+                    pgm_rsrc1: loaded.descriptor.compute_pgm_rsrc1,
+                    pgm_rsrc2: loaded.descriptor.compute_pgm_rsrc2,
+                    total_lds_bytes: loaded.descriptor.group_segment_fixed_size,
+                    user_sgprs: &user_sgprs,
+                    grid_dim: [1, 1, 1],
+                    block_dim: [64, 1, 1],
+                })
+                .ok()?;
+                validate_polaris_compute_ib(pm4.as_dwords()).ok()?;
+                // Polaris gfx803 `COMPUTE_PGM_RSRC1[5:0]` encodes granulated VGPR count (granularity = 4).
+                Some(KernelGfx803Attrs {
+                    vgprs: (((loaded.descriptor.compute_pgm_rsrc1 & 0x3F) + 1) * 4) as c_int,
+                    local_bytes: loaded.descriptor.private_segment_fixed_size as c_int,
+                })
+            });
+        self.kernel_gfx803_attrs.insert(fn_name.to_string(), attrs);
+        attrs
     }
 }
 
@@ -2174,12 +2177,14 @@ pub unsafe extern "C" fn cuModuleLoadData(module: *mut CUmodule, image: *const c
         //    (`compile_ptx_to_gfx803` + PM4 IB validation run lazily on descriptor queries
         //    so large multi-hundred-kernel fatbins load fast and ET_REL modules with `.rela.text`
         //    execute cleanly on the Milestone A Vulkan SPIR-V backend.)
+        let mut kernel_static_shared = HashMap::with_capacity(ptx_module.kernels.len());
         if !ptx_module.kernels.is_empty() {
             lower_module_to_amdgpu_llvm_ir(&ptx_module)
                 .map_err(|_| CUresult::CUDA_ERROR_INVALID_PTX)?;
             for kernel in &ptx_module.kernels {
-                lower_kernel_with_module_to_spirv(Some(&ptx_module), kernel, [64, 1, 1])
+                let spv = lower_kernel_with_module_to_spirv(Some(&ptx_module), kernel, [64, 1, 1])
                     .map_err(|_| CUresult::CUDA_ERROR_INVALID_PTX)?;
+                kernel_static_shared.insert(kernel.name.clone(), spv.static_shared_bytes);
             }
         }
         let kernel_names = ptx_module.kernels.iter().map(|k| k.name.clone()).collect();
@@ -2253,11 +2258,10 @@ pub unsafe extern "C" fn cuModuleLoadData(module: *mut CUmodule, image: *const c
             mod_id,
             ModuleState {
                 owner: ctx_id,
-                ptx_text: ptx_text.to_string(),
-                ptx_module,
+                ptx_module: Arc::new(ptx_module),
                 kernel_names,
-                compiled: None,
-                compile_attempted: false,
+                kernel_static_shared,
+                kernel_gfx803_attrs: HashMap::new(),
                 globals,
             },
         );
@@ -2475,23 +2479,16 @@ pub unsafe extern "C" fn cuLaunchKernel(
         let mod_id = func.module_id;
         let fn_name = func.name.clone();
 
-        let module = rt
-            .modules
-            .get(&mod_id)
-            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
-        if module.owner != cur_ctx_id {
-            return Err(CUresult::CUDA_ERROR_INVALID_CONTEXT);
-        }
-        let kernel_ast = module
-            .ptx_module
-            .kernels
-            .iter()
-            .find(|k| k.name == fn_name)
-            .cloned()
-            .ok_or(CUresult::CUDA_ERROR_NOT_FOUND)?;
-        let ptx_mod_snapshot = module.ptx_module.clone();
-        let module_global_vk_addr = module.globals.base_vk_addr;
-        let _ = &module.compiled;
+        let (ptx_mod_arc, module_global_vk_addr) = {
+            let module = rt
+                .modules
+                .get(&mod_id)
+                .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+            if module.owner != cur_ctx_id {
+                return Err(CUresult::CUDA_ERROR_INVALID_CONTEXT);
+            }
+            (Arc::clone(&module.ptx_module), module.globals.base_vk_addr)
+        };
 
         let ctx = rt
             .contexts
@@ -2500,8 +2497,13 @@ pub unsafe extern "C" fn cuLaunchKernel(
 
         let spv_key = (mod_id, fn_name.clone(), block_dim);
         if !ctx.lowered_spv.contains_key(&spv_key) {
+            let kernel_ast = ptx_mod_arc
+                .kernels
+                .iter()
+                .find(|k| k.name == fn_name)
+                .ok_or(CUresult::CUDA_ERROR_NOT_FOUND)?;
             let compiled_spv =
-                lower_kernel_with_module_to_spirv(Some(&ptx_mod_snapshot), &kernel_ast, block_dim)
+                lower_kernel_with_module_to_spirv(Some(&ptx_mod_arc), kernel_ast, block_dim)
                     .map_err(|_| CUresult::CUDA_ERROR_INVALID_PTX)?;
             ctx.lowered_spv.insert(spv_key.clone(), compiled_spv);
         }
@@ -2691,36 +2693,24 @@ pub unsafe extern "C" fn cuFuncGetAttribute(
         if module.owner != cur_ctx_id {
             return Err(CUresult::CUDA_ERROR_INVALID_CONTEXT);
         }
-        let (vgprs, shared_bytes, local_bytes) = if let Some(loaded) = module
-            .ensure_compiled()
-            .and_then(|c| c.code_object.kernels.get(&fn_name))
-        {
-            // Polaris gfx803 `COMPUTE_PGM_RSRC1[5:0]` encodes granulated VGPR count (granularity = 4).
-            (
-                (((loaded.descriptor.compute_pgm_rsrc1 & 0x3F) + 1) * 4) as c_int,
-                loaded.descriptor.group_segment_fixed_size as c_int,
-                loaded.descriptor.private_segment_fixed_size as c_int,
-            )
-        } else {
-            let kernel_ast = module
-                .ptx_module
-                .kernels
-                .iter()
-                .find(|k| k.name == fn_name)
-                .ok_or(CUresult::CUDA_ERROR_NOT_FOUND)?;
-            let spv =
-                lower_kernel_with_module_to_spirv(Some(&module.ptx_module), kernel_ast, [64, 1, 1])
-                    .map_err(|_| CUresult::CUDA_ERROR_INVALID_PTX)?;
-            (32, spv.static_shared_bytes as c_int, 0)
-        };
+        if !module.kernel_static_shared.contains_key(&fn_name) {
+            return Err(CUresult::CUDA_ERROR_NOT_FOUND);
+        }
         let val = match attrib {
             CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK => 1024,
-            CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES => shared_bytes,
+            CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES => module.static_shared_bytes(&fn_name) as c_int,
             CU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES => 0,
-            CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES => local_bytes,
-            CU_FUNC_ATTRIBUTE_NUM_REGS => vgprs,
+            CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES => module
+                .ensure_kernel_gfx803_attrs(&fn_name)
+                .map_or(0, |a| a.local_bytes),
+            CU_FUNC_ATTRIBUTE_NUM_REGS => module
+                .ensure_kernel_gfx803_attrs(&fn_name)
+                .map_or(32, |a| a.vgprs),
             CU_FUNC_ATTRIBUTE_PTX_VERSION => 70,
             CU_FUNC_ATTRIBUTE_BINARY_VERSION => 61,
+            CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES => {
+                65_536i32.saturating_sub(module.static_shared_bytes(&fn_name) as c_int)
+            }
             _ => return Err(CUresult::CUDA_ERROR_INVALID_VALUE),
         };
         // SAFETY: `pi` was checked non-null.
@@ -2801,34 +2791,12 @@ pub unsafe extern "C" fn cuOccupancyMaxActiveBlocksPerMultiprocessor(
                 .clone();
             let m = rt
                 .modules
-                .get_mut(&f.module_id)
+                .get(&f.module_id)
                 .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
             if m.owner != cur_ctx_id {
                 return Err(CUresult::CUDA_ERROR_INVALID_CONTEXT);
             }
-            if let Some(compiled) = m.ensure_compiled() {
-                compiled
-                    .code_object
-                    .kernels
-                    .get(&f.name)
-                    .map(|k| k.descriptor.group_segment_fixed_size as usize)
-                    .unwrap_or(0)
-            } else {
-                m.ptx_module
-                    .kernels
-                    .iter()
-                    .find(|k| k.name == f.name)
-                    .and_then(|k| {
-                        amdrive_ptx::lower_kernel_with_module_to_spirv(
-                            Some(&m.ptx_module),
-                            k,
-                            [64, 1, 1],
-                        )
-                        .ok()
-                    })
-                    .map(|s| s.static_shared_bytes as usize)
-                    .unwrap_or(0)
-            }
+            m.static_shared_bytes(&f.name) as usize
         } else {
             0
         };

@@ -8,8 +8,9 @@ pub mod elf;
 mod ffi;
 
 use amdrive_codeobject::{LoadedCodeObject, parse_gfx803_code_object};
-use amdrive_ptx::{PtxType, compile_ptx_to_llvm_ir};
-use std::collections::BTreeMap;
+use amdrive_ptx::ast::Statement;
+use amdrive_ptx::{PtxModule, PtxType, compile_ptx_to_llvm_ir, lower_module_to_amdgpu_llvm_ir};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt;
 
 pub use elf::{
@@ -98,6 +99,59 @@ pub fn compile_ptx_to_gfx803(ptx_source: &str) -> Result<CompiledGfx803Module, L
         elf_info,
         code_object,
     })
+}
+
+/// Compiles a single PTX `.entry` kernel (plus module globals, extern declarations, and only
+/// transitively reachable `.func` helpers) directly to a verified `gfx803` ELF64 code object.
+///
+/// Avoids compiling hundreds of unrelated sibling kernels when querying descriptor attributes
+/// (`CU_FUNC_ATTRIBUTE_NUM_REGS`, `CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES`) on large fatbin modules.
+pub fn compile_single_ptx_kernel_to_gfx803(
+    module: &PtxModule,
+    kernel_name: &str,
+) -> Result<LoadedCodeObject, LlvmError> {
+    let target_kernel = module
+        .kernels
+        .iter()
+        .find(|k| k.name == kernel_name)
+        .ok_or_else(|| LlvmError::Ptx(format!("kernel `{kernel_name}` not found in module")))?;
+
+    let mut reachable_funcs: HashSet<&str> = HashSet::new();
+    let mut worklist: VecDeque<&[Statement]> = VecDeque::new();
+    worklist.push_back(&target_kernel.body);
+    while let Some(stmts) = worklist.pop_front() {
+        for stmt in stmts {
+            if let Statement::Call(call) = stmt
+                && reachable_funcs.insert(call.callee.as_str())
+                && let Some(df) = module.functions.iter().find(|f| f.name == call.callee)
+            {
+                worklist.push_back(&df.body);
+            }
+        }
+    }
+
+    let filtered_funcs = module
+        .functions
+        .iter()
+        .filter(|f| reachable_funcs.contains(f.name.as_str()))
+        .cloned()
+        .collect();
+
+    let single_mod = PtxModule {
+        version_major: module.version_major,
+        version_minor: module.version_minor,
+        target: module.target.clone(),
+        address_size: module.address_size,
+        globals: module.globals.clone(),
+        extern_funcs: module.extern_funcs.clone(),
+        functions: filtered_funcs,
+        kernels: vec![target_kernel.clone()],
+    };
+
+    let llvm_ir =
+        lower_module_to_amdgpu_llvm_ir(&single_mod).map_err(|e| LlvmError::Ptx(e.to_string()))?;
+    let (elf_object, _elf_info) = compile_llvm_ir_to_gfx803_object(&llvm_ir)?;
+    parse_gfx803_code_object(&elf_object).map_err(|e| LlvmError::InvalidElf(e.to_string()))
 }
 
 #[cfg(test)]
@@ -240,6 +294,35 @@ L_EXIT:
             .kernels
             .get("vector_add_f32")
             .expect("parsed f32 kernel");
+        assert_eq!(loaded.descriptor.private_segment_fixed_size, 0);
+        assert_eq!(loaded.descriptor.compute_pgm_rsrc2 & 1, 0);
+    }
+
+    #[test]
+    fn compiles_single_kernel_from_multi_kernel_module_without_siblings() {
+        let combined = format!(
+            "{}\n{}",
+            VECTOR_ADD_I32_PTX,
+            VECTOR_ADD_F32_PTX
+                .lines()
+                .filter(|l| {
+                    let t = l.trim();
+                    !t.starts_with(".version")
+                        && !t.starts_with(".target")
+                        && !t.starts_with(".address_size")
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let parsed = amdrive_ptx::parse_ptx(&combined).expect("parse combined ptx");
+        assert_eq!(parsed.kernels.len(), 2);
+
+        let single = compile_single_ptx_kernel_to_gfx803(&parsed, "vector_add_f32")
+            .expect("single kernel gfx803 codegen");
+        assert_eq!(single.kernels.len(), 1);
+        assert!(single.kernels.contains_key("vector_add_f32"));
+        assert!(!single.kernels.contains_key("vector_add_i32"));
+        let loaded = single.kernels.get("vector_add_f32").expect("f32 kernel");
         assert_eq!(loaded.descriptor.private_segment_fixed_size, 0);
         assert_eq!(loaded.descriptor.compute_pgm_rsrc2 & 1, 0);
     }

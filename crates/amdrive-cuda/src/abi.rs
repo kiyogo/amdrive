@@ -217,6 +217,7 @@ pub const CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES: c_int = 3;
 pub const CU_FUNC_ATTRIBUTE_NUM_REGS: c_int = 4;
 pub const CU_FUNC_ATTRIBUTE_PTX_VERSION: c_int = 5;
 pub const CU_FUNC_ATTRIBUTE_BINARY_VERSION: c_int = 6;
+pub const CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: c_int = 8;
 
 /// `cuMemHostAlloc` flags (CUDA Driver API ABI).
 pub const CU_MEMHOSTALLOC_PORTABLE: c_uint = 0x01;
