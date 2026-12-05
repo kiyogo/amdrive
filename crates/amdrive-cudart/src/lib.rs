@@ -849,7 +849,7 @@ pub(crate) unsafe fn execute_memcpy_2d_direct(
     if width > dpitch || width > spitch {
         return record_error(cudaError_t::cudaErrorInvalidPitchValue);
     }
-    if !stream.is_null() {
+    if !stream.is_null() && !matches!(stream as usize, 1 | 2) {
         let q = cuStreamQuery(stream);
         if q != CUresult::CUDA_SUCCESS && q != CUresult::CUDA_ERROR_NOT_READY {
             return map_cu(q);
@@ -2542,6 +2542,65 @@ mod tests {
                 cudaMemcpyPeerAsync(ptr::null_mut(), 0, ptr::null(), 0, 16, stream),
                 cudaError_t::cudaErrorInvalidDevice
             );
+
+            let legacy_stream = std::ptr::without_provenance_mut::<c_void>(1);
+            let per_thread_stream = std::ptr::without_provenance_mut::<c_void>(2);
+            assert_eq!(
+                cudaStreamDestroy(legacy_stream),
+                cudaError_t::cudaErrorInvalidResourceHandle
+            );
+            assert_eq!(
+                cudaStreamDestroy(per_thread_stream),
+                cudaError_t::cudaErrorInvalidResourceHandle
+            );
+            let mut d_sentinel: *mut c_void = ptr::null_mut();
+            assert_eq!(cudaMalloc(&mut d_sentinel, 64), cudaError_t::cudaSuccess);
+            assert_eq!(
+                cudaMemsetAsync(d_sentinel, 0x5A, 64, per_thread_stream),
+                cudaError_t::cudaSuccess
+            );
+            let mut h_sentinel = [0u8; 64];
+            assert_eq!(
+                cudaMemcpyAsync(
+                    h_sentinel.as_mut_ptr().cast(),
+                    d_sentinel,
+                    64,
+                    cudaMemcpyKind::cudaMemcpyDeviceToHost,
+                    per_thread_stream
+                ),
+                cudaError_t::cudaSuccess
+            );
+            assert_eq!(
+                cudaStreamSynchronize(per_thread_stream),
+                cudaError_t::cudaSuccess
+            );
+            assert!(h_sentinel.iter().all(|&b| b == 0x5A));
+            assert_eq!(
+                cudaStreamBeginCapture(
+                    legacy_stream,
+                    cudaStreamCaptureMode::cudaStreamCaptureModeGlobal
+                ),
+                cudaError_t::cudaErrorStreamCaptureUnsupported
+            );
+            assert_eq!(
+                cudaStreamBeginCapture(
+                    per_thread_stream,
+                    cudaStreamCaptureMode::cudaStreamCaptureModeThreadLocal
+                ),
+                cudaError_t::cudaSuccess
+            );
+            assert_eq!(
+                cudaMemsetAsync(d_sentinel, 0x77, 64, per_thread_stream),
+                cudaError_t::cudaSuccess
+            );
+            let mut cap_graph: cudaGraph_t = ptr::null_mut();
+            assert_eq!(
+                cudaStreamEndCapture(per_thread_stream, &mut cap_graph),
+                cudaError_t::cudaSuccess
+            );
+            assert!(!cap_graph.is_null());
+            assert_eq!(cudaGraphDestroy(cap_graph), cudaError_t::cudaSuccess);
+            assert_eq!(cudaFree(d_sentinel), cudaError_t::cudaSuccess);
 
             assert_eq!(cudaStreamDestroy(stream), cudaError_t::cudaSuccess);
             assert_eq!(cudaDeviceReset(), cudaError_t::cudaSuccess);

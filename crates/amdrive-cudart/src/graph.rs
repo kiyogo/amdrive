@@ -307,8 +307,18 @@ fn graphs() -> &'static Mutex<GraphRegistry> {
     GRAPHS.get_or_init(|| Mutex::new(GraphRegistry::new()))
 }
 
+#[inline]
+fn is_builtin_default_stream(stream: cudaStream_t) -> bool {
+    stream.is_null() || matches!(stream as usize, 1 | 2)
+}
+
+#[inline]
+fn is_legacy_or_null_stream(stream: cudaStream_t) -> bool {
+    stream.is_null() || (stream as usize) == 1
+}
+
 fn validate_stream_exists(stream: cudaStream_t) -> Result<(), cudaError_t> {
-    if stream.is_null() {
+    if is_builtin_default_stream(stream) {
         return Ok(());
     }
     let rc = cuStreamQuery(stream);
@@ -496,7 +506,7 @@ pub(crate) fn invalidate_capture_if_active(stream: cudaStream_t) -> bool {
     let Ok(mut reg) = graphs().lock() else {
         return false;
     };
-    if stream.is_null() {
+    if is_legacy_or_null_stream(stream) {
         reg.invalidate_global_captures(cur_tid);
         return false;
     }
@@ -511,7 +521,7 @@ pub(crate) fn invalidate_capture_if_active(stream: cudaStream_t) -> bool {
 }
 
 pub(crate) fn on_stream_destroy(stream: cudaStream_t) {
-    if stream.is_null() {
+    if is_builtin_default_stream(stream) {
         return;
     }
     let Ok(mut reg) = graphs().lock() else {
@@ -541,7 +551,7 @@ fn push_captured_node(
     stream: cudaStream_t,
     build: impl FnOnce() -> Result<GraphNodeKind, cudaError_t>,
 ) -> Option<cudaError_t> {
-    if stream.is_null() {
+    if is_legacy_or_null_stream(stream) {
         let cur_tid = std::thread::current().id();
         if let Ok(mut reg) = graphs().lock() {
             reg.invalidate_global_captures(cur_tid);
@@ -721,7 +731,7 @@ pub(crate) fn try_capture_event_record(
     event: cudaEvent_t,
     stream: cudaStream_t,
 ) -> Option<cudaError_t> {
-    if event.is_null() || stream.is_null() {
+    if event.is_null() || is_legacy_or_null_stream(stream) {
         return None;
     }
     let skey = stream as usize;
@@ -782,7 +792,7 @@ pub(crate) fn try_capture_stream_wait_event(
             }
         }
         (None, Some((cap_id, _src_stream, frontier))) => {
-            if stream.is_null() {
+            if is_legacy_or_null_stream(stream) {
                 if let Some(sess) = reg.captures.get_mut(&cap_id) {
                     sess.status = cudaStreamCaptureStatus::cudaStreamCaptureStatusInvalidated;
                 }
@@ -833,7 +843,7 @@ pub extern "C" fn cudaStreamBeginCapture(
     stream: cudaStream_t,
     mode: cudaStreamCaptureMode,
 ) -> cudaError_t {
-    if stream.is_null() {
+    if is_legacy_or_null_stream(stream) {
         return crate::record_error(cudaError_t::cudaErrorStreamCaptureUnsupported);
     }
     if let Err(e) = crate::ensure_primary_context() {
@@ -878,7 +888,7 @@ pub unsafe extern "C" fn cudaStreamEndCapture(
     if p_graph.is_null() {
         return crate::record_error(cudaError_t::cudaErrorInvalidValue);
     }
-    if stream.is_null() {
+    if is_legacy_or_null_stream(stream) {
         return crate::record_error(cudaError_t::cudaErrorStreamCaptureUnsupported);
     }
     if let Err(e) = crate::ensure_primary_context() {
@@ -970,7 +980,7 @@ pub unsafe extern "C" fn cudaStreamIsCapturing(
     if let Err(e) = validate_stream_exists(stream) {
         return e;
     }
-    if stream.is_null() {
+    if is_legacy_or_null_stream(stream) {
         // SAFETY: `p_capture_status` was checked non-null.
         unsafe { *p_capture_status = cudaStreamCaptureStatus::cudaStreamCaptureStatusNone };
         return cudaError_t::cudaSuccess;
@@ -1005,7 +1015,7 @@ pub unsafe extern "C" fn cudaStreamGetCaptureInfo(
     if let Err(e) = validate_stream_exists(stream) {
         return e;
     }
-    if stream.is_null() {
+    if is_legacy_or_null_stream(stream) {
         // SAFETY: Checked non-null.
         unsafe { *capture_status_out = cudaStreamCaptureStatus::cudaStreamCaptureStatusNone };
         if !id_out.is_null() {

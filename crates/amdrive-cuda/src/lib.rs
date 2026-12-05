@@ -350,6 +350,11 @@ struct DriverRuntime {
     device_sparse_vmm: BTreeMap<usize, bool>,
 }
 
+#[inline]
+fn is_builtin_default_stream(hstream: CUstream) -> bool {
+    hstream.is_null() || matches!(hstream as usize, 1 | 2)
+}
+
 impl DriverRuntime {
     fn new() -> Self {
         Self {
@@ -454,7 +459,7 @@ impl DriverRuntime {
     }
 
     fn validate_stream_in_current_ctx(&self, hstream: CUstream) -> Result<(), CUresult> {
-        if hstream.is_null() {
+        if is_builtin_default_stream(hstream) {
             return Ok(());
         }
         let cur_raw = self
@@ -2453,7 +2458,7 @@ pub unsafe extern "C" fn cuLaunchKernel(
             .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?
             .id;
 
-        if !hstream.is_null() {
+        if !is_builtin_default_stream(hstream) {
             let s = rt
                 .streams
                 .get(&(hstream as u64))
@@ -2900,7 +2905,13 @@ pub unsafe extern "C" fn cuStreamCreate(phstream: *mut CUstream, flags: c_uint) 
     }
     with_rt(|rt| {
         let ctx_id = rt.current_context_mut()?.id;
-        let sid = rt.alloc_id();
+        // Never hand out a handle that collides with the built-in sentinels
+        // `CU_STREAM_LEGACY` (0x1) / `CU_STREAM_PER_THREAD` (0x2): the shared id counter
+        // starts at 1, so the first allocations could otherwise alias them.
+        let mut sid = rt.alloc_id();
+        while is_builtin_default_stream(sid as CUstream) {
+            sid = rt.alloc_id();
+        }
         rt.streams.insert(
             sid,
             StreamState {
@@ -2916,7 +2927,7 @@ pub unsafe extern "C" fn cuStreamCreate(phstream: *mut CUstream, flags: c_uint) 
 
 #[unsafe(no_mangle)]
 pub extern "C" fn cuStreamDestroy_v2(hstream: CUstream) -> CUresult {
-    if hstream.is_null() {
+    if is_builtin_default_stream(hstream) {
         return CUresult::CUDA_ERROR_INVALID_HANDLE;
     }
     with_rt(|rt| {
@@ -2939,7 +2950,7 @@ pub extern "C" fn cuStreamSynchronize(hstream: CUstream) -> CUresult {
             .get(&cur_ctx_raw)
             .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?
             .id;
-        if !hstream.is_null() {
+        if !is_builtin_default_stream(hstream) {
             let s = rt
                 .streams
                 .get(&(hstream as u64))
@@ -3023,7 +3034,7 @@ pub extern "C" fn cuEventRecord(hevent: CUevent, hstream: CUstream) -> CUresult 
             .get(&cur_ctx_raw)
             .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?
             .id;
-        if !hstream.is_null() {
+        if !is_builtin_default_stream(hstream) {
             let s = rt
                 .streams
                 .get(&(hstream as u64))
@@ -3820,6 +3831,73 @@ mod tests {
             unsafe { cuModuleLoadData(&mut bad_mod, fake_cubin.as_ptr().cast()) },
             CUresult::CUDA_ERROR_NO_BINARY_FOR_GPU
         );
+
+        // Built-in default stream sentinels (CU_STREAM_LEGACY=0x1, CU_STREAM_PER_THREAD=0x2)
+        assert_eq!(
+            cuStreamDestroy_v2(CU_STREAM_LEGACY),
+            CUresult::CUDA_ERROR_INVALID_HANDLE
+        );
+        assert_eq!(
+            cuStreamDestroy_v2(CU_STREAM_PER_THREAD),
+            CUresult::CUDA_ERROR_INVALID_HANDLE
+        );
+        for sentinel in [CU_STREAM_LEGACY, CU_STREAM_PER_THREAD] {
+            assert_eq!(
+                cuMemsetD8Async(d_out, 0x3C, 128, sentinel),
+                CUresult::CUDA_SUCCESS
+            );
+            let mut sentinel_check = [0u8; 128];
+            assert_eq!(
+                unsafe {
+                    cuMemcpyDtoHAsync_v2(sentinel_check.as_mut_ptr().cast(), d_out, 128, sentinel)
+                },
+                CUresult::CUDA_SUCCESS
+            );
+            assert!(sentinel_check.iter().all(|&b| b == 0x3C));
+            let mut ev: CUevent = ptr::null_mut();
+            assert_eq!(unsafe { cuEventCreate(&mut ev, 0) }, CUresult::CUDA_SUCCESS);
+            assert_eq!(cuEventRecord(ev, sentinel), CUresult::CUDA_SUCCESS);
+            assert_eq!(cuStreamQuery(sentinel), CUresult::CUDA_SUCCESS);
+            assert_eq!(cuStreamSynchronize(sentinel), CUresult::CUDA_SUCCESS);
+            assert_eq!(cuEventDestroy_v2(ev), CUresult::CUDA_SUCCESS);
+
+            let mut n_u32: u32 = n_elems as u32;
+            let mut params = [
+                (&mut d_a as *mut CUdeviceptr).cast::<c_void>(),
+                (&mut d_b as *mut CUdeviceptr).cast::<c_void>(),
+                (&mut d_out as *mut CUdeviceptr).cast::<c_void>(),
+                (&mut n_u32 as *mut u32).cast::<c_void>(),
+            ];
+            assert_eq!(
+                unsafe {
+                    cuLaunchKernel(
+                        func,
+                        (n_elems / 64) as u32,
+                        1,
+                        1,
+                        64,
+                        1,
+                        1,
+                        0,
+                        sentinel,
+                        params.as_mut_ptr(),
+                        ptr::null_mut(),
+                    )
+                },
+                CUresult::CUDA_SUCCESS
+            );
+            assert_eq!(cuStreamSynchronize(sentinel), CUresult::CUDA_SUCCESS);
+        }
+        // Real streams must never alias the built-in sentinel handles.
+        for _ in 0..4 {
+            let mut s: CUstream = ptr::null_mut();
+            assert_eq!(
+                unsafe { cuStreamCreate(&mut s, CU_STREAM_NON_BLOCKING) },
+                CUresult::CUDA_SUCCESS
+            );
+            assert!(!is_builtin_default_stream(s));
+            assert_eq!(cuStreamDestroy_v2(s), CUresult::CUDA_SUCCESS);
+        }
 
         assert_eq!(cuModuleUnload(module), CUresult::CUDA_SUCCESS);
         assert_eq!(cuMemFree_v2(d_out), CUresult::CUDA_SUCCESS);

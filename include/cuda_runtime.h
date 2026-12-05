@@ -173,6 +173,8 @@ typedef struct cudaDeviceProp {
 
 #define cudaStreamDefault 0x0
 #define cudaStreamNonBlocking 0x1
+#define cudaStreamLegacy ((cudaStream_t)0x1)
+#define cudaStreamPerThread ((cudaStream_t)0x2)
 #define cudaHostAllocDefault 0x0
 #define cudaHostRegisterDefault 0x0
 #define cudaHostRegisterPortable 0x1
