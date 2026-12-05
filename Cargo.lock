@@ -62,6 +62,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "amdrive-cudnn"
+version = "0.1.0"
+dependencies = [
+ "amdrive-cublas",
+ "amdrive-cuda",
+ "amdrive-validation",
+]
+
+[[package]]
 name = "amdrive-kmod"
 version = "0.1.0"
 dependencies = [
