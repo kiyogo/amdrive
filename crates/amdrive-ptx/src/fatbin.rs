@@ -13,9 +13,11 @@
 //!
 //! Policy:
 //! - Multi-entry containers containing CUBIN + PTX skip CUBIN entries and extract PTX.
-//! - Uncompressed and LZ4-compressed PTX entries are extracted/decompressed natively.
+//! - Uncompressed, LZ4-compressed, and ZSTD-compressed PTX entries are extracted/decompressed natively.
 //! - CUBIN-only containers return `FatbinError::CubinOnlyNoPtx` (`CUDA_ERROR_NO_BINARY_FOR_GPU`).
-//! - ZSTD/ZLIB-compressed PTX returns `FatbinError::UnsupportedCompression` (`CUDA_ERROR_NOT_SUPPORTED`).
+//! - ZLIB-compressed PTX returns `FatbinError::UnsupportedCompression("zlib")`.
+
+use crate::zstd_dec::decompress_zstd;
 
 pub const FATBIN_MAGIC: u32 = 0xBA55_ED50;
 pub const FATBIN_KIND_PTX: u16 = 1;
@@ -381,9 +383,7 @@ pub fn extract_ptx_from_fatbin(bytes: &[u8]) -> Result<String, FatbinError> {
         }
 
         if kind == FATBIN_KIND_PTX {
-            if (flags & FATBIN_FLAG_ZSTD) != 0 {
-                saw_unsupported_comp = Some("zstd");
-            } else if (flags & FATBIN_FLAG_ZLIB) != 0 {
+            if (flags & FATBIN_FLAG_ZLIB) != 0 {
                 saw_unsupported_comp = Some("zlib");
             } else {
                 candidates.push(PtxCandidate {
@@ -413,6 +413,29 @@ pub fn extract_ptx_from_fatbin(bytes: &[u8]) -> Result<String, FatbinError> {
     });
 
     if let Some(c) = best {
+        if (c.flags & FATBIN_FLAG_ZSTD) != 0 {
+            let comp_len = if c.compressed_size > 0 && c.compressed_size <= c.padded_payload_size {
+                c.compressed_size
+            } else {
+                c.padded_payload_size
+            };
+            let max_out = if c.uncompressed_size > 0 {
+                c.uncompressed_size.max(64)
+            } else {
+                MAX_DECOMPRESSED_PTX_BYTES
+            };
+            let decompressed =
+                decompress_zstd(&bytes[c.payload_start..c.payload_start + comp_len], max_out)
+                    .map_err(|_| FatbinError::InvalidContainer("ZSTD PTX decompression failed"))?;
+            let trimmed = match decompressed.iter().position(|&b| b == 0) {
+                Some(nul) => &decompressed[..nul],
+                None => &decompressed,
+            };
+            let text = std::str::from_utf8(trimmed).map_err(|_| {
+                FatbinError::InvalidContainer("decompressed ZSTD PTX is not valid UTF-8")
+            })?;
+            return Ok(text.to_string());
+        }
         if (c.flags & FATBIN_FLAG_LZ4) != 0 {
             let comp_len = if c.compressed_size > 0 && c.compressed_size <= c.padded_payload_size {
                 c.compressed_size
@@ -484,12 +507,22 @@ mod tests {
             Err(FatbinError::CubinOnlyNoPtx)
         );
 
-        // ZSTD-flagged PTX container -> UnsupportedCompression("zstd")
-        let mut zstd_fb = build_fatbin_container(SAMPLE_PTX, false, false);
-        zstd_fb[16 + 40..16 + 48].copy_from_slice(&FATBIN_FLAG_ZSTD.to_le_bytes());
+        // ZLIB-flagged PTX container -> UnsupportedCompression("zlib")
+        let mut zlib_fb = build_fatbin_container(SAMPLE_PTX, false, false);
+        zlib_fb[16 + 40..16 + 48].copy_from_slice(&FATBIN_FLAG_ZLIB.to_le_bytes());
         assert_eq!(
-            extract_ptx_from_fatbin(&zstd_fb),
-            Err(FatbinError::UnsupportedCompression("zstd"))
+            extract_ptx_from_fatbin(&zlib_fb),
+            Err(FatbinError::UnsupportedCompression("zlib"))
+        );
+
+        // Corrupt ZSTD-flagged PTX container -> InvalidContainer
+        let mut bad_zstd_fb = build_fatbin_container(SAMPLE_PTX, false, false);
+        bad_zstd_fb[16 + 40..16 + 48].copy_from_slice(&FATBIN_FLAG_ZSTD.to_le_bytes());
+        assert_eq!(
+            extract_ptx_from_fatbin(&bad_zstd_fb),
+            Err(FatbinError::InvalidContainer(
+                "ZSTD PTX decompression failed"
+            ))
         );
     }
 

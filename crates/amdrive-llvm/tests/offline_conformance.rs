@@ -551,3 +551,162 @@ L_EXIT:
     assert_eq!(loaded_bit.descriptor.private_segment_fixed_size, 0);
     assert_eq!(loaded_bit.descriptor.compute_pgm_rsrc2 & 1, 0);
 }
+
+#[test]
+fn phase4_constructs_compile_to_valid_gfx803_elf64() {
+    let ptx = r#"
+.version 7.8
+.target sm_61
+.address_size 64
+
+.visible .global .align 8 .u32 g_tbl[4] = {11, -22, 33, 44};
+.const .align 4 .f32 c_scale[2] = {0.5, 2.0};
+.extern .shared .align 16 .b8 dyn_smem[];
+.extern .func (.param .b32 func_retval0) vprintf (.param .b64 fmt, .param .b64 val);
+
+.visible .entry phase4_all_features(
+    .param .u64 p_out,
+    .param .u32 p_h2_a,
+    .param .u32 p_h2_b,
+    .param .f32 p_fx,
+    .param .f64 p_dx
+)
+{
+    .shared .align 4 .u32 stat_s[8];
+    .reg .u64 %rd<8>;
+    .reg .u32 %r<10>;
+    .reg .u16 %rs<4>;
+    .reg .f32 %f<4>;
+    .reg .f64 %fd<4>;
+    .reg .pred %p<6>;
+
+    ld.param.u64 %rd1, [p_out];
+    ld.param.u32 %r1, [p_h2_a];
+    ld.param.u32 %r2, [p_h2_b];
+    ld.param.f32 %f1, [p_fx];
+    ld.param.f64 %fd1, [p_dx];
+
+    mov.u64 %rd2, g_tbl;
+    ld.global.s32 %r3, [%rd2+4];
+    ld.const.f32 %f2, [c_scale+4];
+
+    add.f16x2 %r4, %r1, %r2;
+    mul.f16x2 %r5, %r4, %r1;
+    mov.b32 {%rs1, %rs2}, %r5;
+    cvt.s32.s16 %r6, %rs1;
+    mov.b64 %rd3, {%r5, %r6};
+    mul.hi.u64 %rd4, %rd3, 0x100000001;
+
+    setp.ltu.f32 %p1, %f1, %f2;
+    setp.neu.and.f32 %p2, %f1, %f2, %p1;
+    cvt.rni.f64.f64 %fd2, %fd1;
+    rcp.rn.f64 %fd3, %fd2;
+    setp.nan.f64 %p3, %fd2, %fd3;
+    or.pred %p4, %p2, %p3;
+    bar.red.and.pred %p5, 0, %p4;
+    selp.u32 %r7, 1, 0, %p5;
+
+    mov.u32 %r8, %tid.x;
+    shl.b32 %r9, %r8, 2;
+    mov.u32 %r4, stat_s;
+    add.u32 %r4, %r4, %r9;
+    st.shared.u32 [%r4], %r7;
+    bar.sync 0;
+
+    @%p3 bra L_TRAP;
+    add.s32 %r3, %r3, %r6;
+    cvt.u64.s32 %rd5, %r3;
+    add.u64 %rd6, %rd4, %rd5;
+    st.global.u64 [%rd1], %rd6;
+    ret;
+L_TRAP:
+    {
+        .param .b64 pa;
+        .param .b64 pb;
+        .param .b32 pr;
+        st.param.b64 [pa+0], 0;
+        st.param.b64 [pb+0], 0;
+        call.uni (pr), vprintf, (pa, pb);
+    }
+    trap;
+}
+"#;
+    let (module, llvm_ir) = amdrive_ptx::compile_ptx_to_llvm_ir(ptx).expect("Phase IV LLVM IR");
+    assert_eq!(module.kernels.len(), 1);
+    let gcn_asm = amdrive_llvm::compile_llvm_ir_to_gfx803_asm(&llvm_ir)
+        .expect("Phase IV constructs gfx803 GCN asm");
+    let (elf_obj, elf_info) = amdrive_llvm::compile_llvm_ir_to_gfx803_object(&llvm_ir)
+        .expect("Phase IV constructs gfx803 ELF64");
+    assert_eq!(elf_info.e_machine, 224);
+    assert!(!elf_obj.is_empty());
+    assert!(gcn_asm.contains("s_barrier"));
+    assert!(gcn_asm.contains("g_tbl"));
+
+    // Verify self-contained Phase IV features also pass full LoadedCodeObject zero-reloc extraction
+    let self_contained_ptx = r#"
+.version 7.8
+.target sm_61
+.address_size 64
+.extern .func (.param .b32 func_retval0) vprintf (.param .b64 fmt, .param .b64 val);
+
+.visible .entry phase4_self_contained(
+    .param .u64 p_out,
+    .param .u32 p_h2_a,
+    .param .u32 p_h2_b,
+    .param .f32 p_fx,
+    .param .f64 p_dx
+)
+{
+    .reg .u64 %rd<8>;
+    .reg .u32 %r<8>;
+    .reg .u16 %rs<4>;
+    .reg .f32 %f<2>;
+    .reg .f64 %fd<4>;
+    .reg .pred %p<6>;
+
+    ld.param.u64 %rd1, [p_out];
+    ld.param.u32 %r1, [p_h2_a];
+    ld.param.u32 %r2, [p_h2_b];
+    ld.param.f32 %f1, [p_fx];
+    ld.param.f64 %fd1, [p_dx];
+
+    add.f16x2 %r4, %r1, %r2;
+    mul.f16x2 %r5, %r4, %r1;
+    mov.b32 {%rs1, %rs2}, %r5;
+    cvt.s32.s16 %r6, %rs1;
+    mov.b64 %rd3, {%r5, %r6};
+    mul.hi.u64 %rd4, %rd3, 0x100000001;
+
+    setp.ltu.f32 %p1, %f1, 1.5;
+    setp.neu.and.f32 %p2, %f1, 0.0, %p1;
+    cvt.rni.f64.f64 %fd2, %fd1;
+    rcp.rn.f64 %fd3, %fd2;
+    setp.nan.f64 %p3, %fd2, %fd3;
+    bar.red.and.pred %p4, 0, %p2;
+    selp.u64 %rd5, 1, 0, %p4;
+    add.u64 %rd6, %rd4, %rd5;
+    @%p3 bra L_BAD;
+    st.global.u64 [%rd1], %rd6;
+    ret;
+L_BAD:
+    {
+        .param .b64 pa;
+        .param .b64 pb;
+        .param .b32 pr;
+        st.param.b64 [pa+0], 0;
+        st.param.b64 [pb+0], 0;
+        call.uni (pr), vprintf, (pa, pb);
+    }
+    trap;
+}
+"#;
+    let compiled =
+        compile_ptx_to_gfx803(self_contained_ptx).expect("self-contained LoadedCodeObject");
+    assert_eq!(compiled.elf_info.e_machine, 224);
+    assert!(
+        compiled
+            .code_object
+            .kernels
+            .contains_key("phase4_self_contained")
+    );
+}

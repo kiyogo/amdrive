@@ -9,19 +9,25 @@
 //! binaries rather than silently skipping instructions.
 
 pub mod ast;
+pub mod cfg;
 pub mod error;
 pub mod fatbin;
 pub mod lexer;
 pub mod llvm_ir;
 pub mod parser;
 pub mod spirv;
+pub mod zstd_dec;
 
-pub use ast::{KernelEntry, PtxModule, PtxType, SharedDecl};
+pub use ast::{
+    ExternFuncDecl, GlobalSpace, KernelEntry, KernelParam, PtxGlobal, PtxModule, PtxType,
+    SharedDecl, Visibility,
+};
 pub use error::{PtxError, PtxResult};
 pub use llvm_ir::lower_module_to_amdgpu_llvm_ir;
 pub use parser::parse_ptx;
 pub use spirv::{
-    CompiledSpirvKernel, SpirvParamField, compile_ptx_kernel_to_spirv, lower_kernel_to_spirv,
+    ArgAbi, CompiledSpirvKernel, ModuleGlobalLayout, SpirvParamField, compile_ptx_kernel_to_spirv,
+    lower_kernel_to_spirv, lower_kernel_with_module_to_spirv, pack_module_globals,
 };
 
 /// Detects whether raw module bytes are an NVIDIA ELF/CUBIN or fatbin rather than PTX text.
