@@ -513,3 +513,250 @@ fn driver_vmm_live_rx590_sparse_mapping_kernel_and_validation() {
     assert_eq!(cuModuleUnload(module), CUresult::CUDA_SUCCESS);
     assert_eq!(cuCtxDestroy_v2(ctx), CUresult::CUDA_SUCCESS);
 }
+
+const WRITE_TENSOR_PTRS_PTX: &[u8] = concat!(
+    ".version 7.0\n",
+    ".target sm_61\n",
+    ".address_size 64\n",
+    ".visible .entry write_tensor_ptrs(\n",
+    "    .param .u64 p_out,\n",
+    "    .param .u64 p_alloc,\n",
+    "    .param .u64 p_vmm,\n",
+    "    .param .u64 p_off0,\n",
+    "    .param .u64 p_off1\n",
+    ") {\n",
+    "    .reg .u64 %rd<8>;\n",
+    "    ld.param.u64 %rd0, [p_out];\n",
+    "    ld.param.u64 %rd1, [p_alloc];\n",
+    "    ld.param.u64 %rd2, [p_vmm];\n",
+    "    ld.param.u64 %rd3, [p_off0];\n",
+    "    ld.param.u64 %rd4, [p_off1];\n",
+    "    cvta.to.global.u64 %rd0, %rd0;\n",
+    "    add.u64 %rd5, %rd1, %rd3;\n",
+    "    add.u64 %rd6, %rd2, %rd4;\n",
+    "    st.global.u64 [%rd0], %rd5;\n",
+    "    add.u64 %rd7, %rd0, 8;\n",
+    "    st.global.u64 [%rd7], %rd6;\n",
+    "    ret;\n",
+    "}\n\0",
+)
+.as_bytes();
+
+#[test]
+fn driver_disjoint_aperture_and_gpu_written_bda_resolution_live_rx590() {
+    assert_eq!(cuInit(0), CUresult::CUDA_SUCCESS);
+    let mut count = 0;
+    assert_eq!(
+        unsafe { cuDeviceGetCount(&mut count) },
+        CUresult::CUDA_SUCCESS
+    );
+    if count == 0 {
+        return;
+    }
+    let mut dev = -1;
+    assert_eq!(unsafe { cuDeviceGet(&mut dev, 0) }, CUresult::CUDA_SUCCESS);
+    let mut ctx: CUcontext = ptr::null_mut();
+    assert_eq!(
+        unsafe { cuCtxCreate_v2(&mut ctx, 0, dev) },
+        CUresult::CUDA_SUCCESS
+    );
+
+    // 1. Verify GpuMemoryManager aperture is at >= 16 TiB (0x1000_0000_0000), completely
+    //    disjoint from Mesa RADV low-48-bit BDA space (~0x0001_xxxx_xxxx) and VMM (1 TiB..16 TiB).
+    let mut d_alloc: CUdeviceptr = 0;
+    let mut d_ptrs: CUdeviceptr = 0;
+    assert_eq!(
+        unsafe { cuMemAlloc_v2(&mut d_alloc, 4096) },
+        CUresult::CUDA_SUCCESS
+    );
+    assert_eq!(
+        unsafe { cuMemAlloc_v2(&mut d_ptrs, 64) },
+        CUresult::CUDA_SUCCESS
+    );
+    assert!(
+        d_alloc >= 0x1000_0000_0000,
+        "cuMemAlloc_v2 VA {d_alloc:#x} must be >= 0x1000_0000_0000 (disjoint from RADV BDA & VMM)"
+    );
+
+    // 2. Reserve + map a 2 MiB VMM buffer (1 TiB..16 TiB).
+    let prop = CUmemAllocationProp {
+        type_: CU_MEM_ALLOCATION_TYPE_PINNED,
+        requestedHandleTypes: CU_MEM_HANDLE_TYPE_NONE,
+        location: CUmemLocation {
+            type_: CU_MEM_LOCATION_TYPE_DEVICE,
+            id: 0,
+        },
+        win32HandleMetaData: ptr::null_mut(),
+        allocFlags: CUmemAllocationPropAllocFlags::default(),
+    };
+    let mut gran = 0usize;
+    assert_eq!(
+        unsafe {
+            cuMemGetAllocationGranularity(&mut gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM)
+        },
+        CUresult::CUDA_SUCCESS
+    );
+    let mut vmm_va: CUdeviceptr = 0;
+    let mut vmm_h: CUmemGenericAllocationHandle = 0;
+    assert_eq!(
+        unsafe { cuMemAddressReserve(&mut vmm_va, gran, gran, 0, 0) },
+        CUresult::CUDA_SUCCESS
+    );
+    assert!(
+        (0x0100_0000_0000..0x1000_0000_0000).contains(&vmm_va),
+        "VMM VA {vmm_va:#x} must lie in [0x0100_0000_0000, 0x1000_0000_0000)"
+    );
+    assert_eq!(
+        unsafe { cuMemCreate(&mut vmm_h, gran, &prop, 0) },
+        CUresult::CUDA_SUCCESS
+    );
+    assert_eq!(cuMemMap(vmm_va, gran, 0, vmm_h, 0), CUresult::CUDA_SUCCESS);
+    let desc_rw = CUmemAccessDesc {
+        location: CUmemLocation {
+            type_: CU_MEM_LOCATION_TYPE_DEVICE,
+            id: 0,
+        },
+        flags: CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
+    };
+    assert_eq!(
+        unsafe { cuMemSetAccess(vmm_va, gran, &desc_rw, 1) },
+        CUresult::CUDA_SUCCESS
+    );
+
+    // 3. Launch GPU kernel writing translated raw Vulkan BDAs (d_alloc+256, vmm_va+512) to d_ptrs.
+    let mut m_ptr: CUmodule = ptr::null_mut();
+    let mut f_ptr: CUfunction = ptr::null_mut();
+    let mut m_add: CUmodule = ptr::null_mut();
+    let mut f_add: CUfunction = ptr::null_mut();
+    let mut off0: u64 = 256;
+    let mut off1: u64 = 512;
+    unsafe {
+        assert_eq!(
+            cuModuleLoadData(&mut m_ptr, WRITE_TENSOR_PTRS_PTX.as_ptr().cast()),
+            CUresult::CUDA_SUCCESS
+        );
+        assert_eq!(
+            cuModuleGetFunction(&mut f_ptr, m_ptr, c"write_tensor_ptrs".as_ptr()),
+            CUresult::CUDA_SUCCESS
+        );
+        assert_eq!(
+            cuModuleLoadData(&mut m_add, VMM_ADD_PTX.as_ptr().cast()),
+            CUresult::CUDA_SUCCESS
+        );
+        assert_eq!(
+            cuModuleGetFunction(&mut f_add, m_add, c"vmm_add_const_i32".as_ptr()),
+            CUresult::CUDA_SUCCESS
+        );
+        let mut p_out = d_ptrs;
+        let mut p_alloc = d_alloc;
+        let mut p_vmm = vmm_va;
+        let mut params: [*mut c_void; 5] = [
+            (&mut p_out as *mut CUdeviceptr).cast(),
+            (&mut p_alloc as *mut CUdeviceptr).cast(),
+            (&mut p_vmm as *mut CUdeviceptr).cast(),
+            (&mut off0 as *mut u64).cast(),
+            (&mut off1 as *mut u64).cast(),
+        ];
+        assert_eq!(
+            cuLaunchKernel(
+                f_ptr,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                0,
+                ptr::null_mut(),
+                params.as_mut_ptr(),
+                ptr::null_mut(),
+            ),
+            CUresult::CUDA_SUCCESS
+        );
+    }
+    assert_eq!(cuCtxSynchronize(), CUresult::CUDA_SUCCESS);
+
+    let mut raw_bdas = [0u64; 2];
+    assert_eq!(
+        unsafe { cuMemcpyDtoH_v2(raw_bdas.as_mut_ptr().cast(), d_ptrs, 16) },
+        CUresult::CUDA_SUCCESS
+    );
+    assert_ne!(raw_bdas[0], 0);
+    assert_ne!(raw_bdas[1], 0);
+    assert!(
+        raw_bdas[0] < 0x0100_0000_0000 && raw_bdas[1] < 0x0100_0000_0000,
+        "GPU-written Vulkan BDAs ({:#x}, {:#x}) must be disjoint from synthetic VMM/GpuMemoryManager apertures",
+        raw_bdas[0],
+        raw_bdas[1]
+    );
+
+    // 4. Verify cuMemGetAddressRange_v2 resolves BOTH synthetic VAs AND raw Vulkan BDAs.
+    for &(addr, expect_base, expect_min_size) in &[
+        (d_alloc + 256, d_alloc, 4096usize),
+        (vmm_va + 512, vmm_va, gran),
+        (raw_bdas[0], raw_bdas[0] - 256, 4096usize),
+        (raw_bdas[1], raw_bdas[1] - 512, gran),
+    ] {
+        let mut base = 0u64;
+        let mut sz = 0usize;
+        assert_eq!(
+            unsafe { cuMemGetAddressRange_v2(&mut base, &mut sz, addr) },
+            CUresult::CUDA_SUCCESS,
+            "cuMemGetAddressRange_v2 failed for {addr:#x}"
+        );
+        assert_eq!(base, expect_base);
+        assert!(sz >= expect_min_size);
+    }
+
+    // 5. Verify cuMemcpyHtoD/DtoH AND cuLaunchKernel work directly on raw Vulkan BDAs (both alloc & VMM)!
+    let init_vals: Vec<i32> = (0..64i32).map(|i| i * 3 + 10).collect();
+    let expected: Vec<i32> = init_vals.iter().map(|&v| v + 7).collect();
+    for &bda in &raw_bdas {
+        assert_eq!(
+            unsafe { cuMemcpyHtoD_v2(bda, init_vals.as_ptr().cast(), 256) },
+            CUresult::CUDA_SUCCESS
+        );
+        let mut ptr_arg = bda;
+        let mut add_arg: u32 = 7;
+        let mut n_arg: u32 = 64;
+        let mut params: [*mut c_void; 3] = [
+            (&mut ptr_arg as *mut CUdeviceptr).cast(),
+            (&mut add_arg as *mut u32).cast(),
+            (&mut n_arg as *mut u32).cast(),
+        ];
+        assert_eq!(
+            unsafe {
+                cuLaunchKernel(
+                    f_add,
+                    1,
+                    1,
+                    1,
+                    64,
+                    1,
+                    1,
+                    0,
+                    ptr::null_mut(),
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                )
+            },
+            CUresult::CUDA_SUCCESS
+        );
+        assert_eq!(cuCtxSynchronize(), CUresult::CUDA_SUCCESS);
+        let mut out_vals = vec![0i32; 64];
+        assert_eq!(
+            unsafe { cuMemcpyDtoH_v2(out_vals.as_mut_ptr().cast(), bda, 256) },
+            CUresult::CUDA_SUCCESS
+        );
+        assert_eq!(out_vals, expected, "raw BDA kernel mismatch for {bda:#x}");
+    }
+
+    assert_eq!(cuModuleUnload(m_add), CUresult::CUDA_SUCCESS);
+    assert_eq!(cuModuleUnload(m_ptr), CUresult::CUDA_SUCCESS);
+    assert_eq!(cuMemUnmap(vmm_va, gran), CUresult::CUDA_SUCCESS);
+    assert_eq!(cuMemRelease(vmm_h), CUresult::CUDA_SUCCESS);
+    assert_eq!(cuMemAddressFree(vmm_va, gran), CUresult::CUDA_SUCCESS);
+    assert_eq!(cuMemFree_v2(d_ptrs), CUresult::CUDA_SUCCESS);
+    assert_eq!(cuMemFree_v2(d_alloc), CUresult::CUDA_SUCCESS);
+    assert_eq!(cuCtxDestroy_v2(ctx), CUresult::CUDA_SUCCESS);
+}
