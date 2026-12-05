@@ -8,6 +8,8 @@ set -euo pipefail
 #   - dist/lib/libcuda.so.1       (DT_SONAME=libcuda.so.1) — single process-global Driver runtime
 #   - dist/lib/libcudart.so.11.0  (DT_SONAME=libcudart.so.11.0, DT_NEEDED=libcuda.so.1, RUNPATH=$ORIGIN)
 #   - dist/lib/libcublas.so.11    (DT_SONAME=libcublas.so.11,   DT_NEEDED=libcuda.so.1, RUNPATH=$ORIGIN)
+#   - dist/lib/libcublasLt.so.11  (DT_SONAME=libcublasLt.so.11, DT_NEEDED=libcuda.so.1 & libcublas.so.11, RUNPATH=$ORIGIN)
+#   - dist/lib/libcudnn.so.9      (DT_SONAME=libcudnn.so.9,    DT_NEEDED=libcuda.so.1 & libcublas.so.11, RUNPATH=$ORIGIN)
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_LIB="${ROOT_DIR}/dist/lib"
@@ -45,16 +47,23 @@ RUSTFLAGS="-C link-arg=-Wl,-soname,libcublas.so.11 -C link-arg=-Wl,--version-scr
 cp -f "${TARGET_BASE}/${TARGET_SUBDIR}/libamdrive_cublas.so" "${DIST_LIB}/libcublas.so.11"
 ln -sfn "libcublas.so.11" "${DIST_LIB}/libcublas.so"
 
-echo "[4/4] Building libcublasLt.so.11 (amdrive-cublaslt, dynamic-driver -> libcuda.so.1 & libcublas.so.11)..."
+echo "[4/5] Building libcublasLt.so.11 (amdrive-cublaslt, dynamic-driver -> libcuda.so.1 & libcublas.so.11)..."
 RUSTFLAGS="-C link-arg=-Wl,-soname,libcublasLt.so.11 -C link-arg=-Wl,--version-script=${ROOT_DIR}/tools/abi/libcublasLt.ver -C link-arg=-Wl,--enable-new-dtags -C link-arg=-Wl,-rpath,\$ORIGIN -L native=${DIST_LIB}" \
     cargo build ${CARGO_PROFILE_FLAG} -p amdrive-cublaslt --lib --no-default-features --features dynamic-driver
 
 cp -f "${TARGET_BASE}/${TARGET_SUBDIR}/libamdrive_cublaslt.so" "${DIST_LIB}/libcublasLt.so.11"
 ln -sfn "libcublasLt.so.11" "${DIST_LIB}/libcublasLt.so"
 
+echo "[5/5] Building libcudnn.so.9 (amdrive-cudnn, dynamic-driver -> libcuda.so.1 & libcublas.so.11)..."
+RUSTFLAGS="-C link-arg=-Wl,-soname,libcudnn.so.9 -C link-arg=-Wl,--version-script=${ROOT_DIR}/tools/abi/libcudnn.ver -C link-arg=-Wl,--enable-new-dtags -C link-arg=-Wl,-rpath,\$ORIGIN -L native=${DIST_LIB}" \
+    cargo build ${CARGO_PROFILE_FLAG} -p amdrive-cudnn --lib --no-default-features --features dynamic-driver
+
+cp -f "${TARGET_BASE}/${TARGET_SUBDIR}/libamdrive_cudnn.so" "${DIST_LIB}/libcudnn.so.9"
+ln -sfn "libcudnn.so.9" "${DIST_LIB}/libcudnn.so"
+
 echo ""
 echo "=== ELF Dynamic Section Audit (readelf -d) ==="
-for lib in libcuda.so.1 libcudart.so.11.0 libcublas.so.11 libcublasLt.so.11; do
+for lib in libcuda.so.1 libcudart.so.11.0 libcublas.so.11 libcublasLt.so.11 libcudnn.so.9; do
     echo "--- ${lib} ---"
     readelf -d "${DIST_LIB}/${lib}" | grep -E 'SONAME|NEEDED|RUNPATH|RPATH' || true
 done
@@ -65,5 +74,6 @@ echo "libcuda.so.1:      $(nm -D --defined-only "${DIST_LIB}/libcuda.so.1" | gre
 echo "libcudart.so.11.0: $(nm -D --defined-only "${DIST_LIB}/libcudart.so.11.0" | grep -Ec ' T (__)?cuda')"
 echo "libcublas.so.11:   $(nm -D --defined-only "${DIST_LIB}/libcublas.so.11" | grep -c ' T cublas')"
 echo "libcublasLt.so.11: $(nm -D --defined-only "${DIST_LIB}/libcublasLt.so.11" | grep -c ' T cublasLt')"
+echo "libcudnn.so.9:     $(nm -D --defined-only "${DIST_LIB}/libcudnn.so.9" | grep -c ' T cudnn')"
 echo ""
 echo "Staged isolated CUDA libraries in: ${DIST_LIB}"

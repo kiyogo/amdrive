@@ -1,0 +1,26 @@
+[package]
+name = "amdrive-cudnn"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Rust cuDNN 9 C-ABI neural network library for amdrive executing PTX + cuBLAS kernels on AMD Polaris (gfx803)"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = ["static-driver"]
+static-driver = ["dep:amdrive-cuda", "dep:amdrive-cublas"]
+dynamic-driver = []
+
+[dependencies]
+amdrive-cuda = { path = "../amdrive-cuda", optional = true }
+amdrive-cublas = { path = "../amdrive-cublas", optional = true }
+
+[dev-dependencies]
+amdrive-validation = { path = "../amdrive-validation" }
+
+[lints]
+workspace = true
