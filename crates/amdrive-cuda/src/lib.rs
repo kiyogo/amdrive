@@ -723,10 +723,13 @@ pub unsafe extern "C" fn cuDeviceGetAttribute(
             CU_DEVICE_ATTRIBUTE_TOTAL_CONSTANT_MEMORY => 65536,
             // Honest AMD GCN wavefront size (64); do not hide wave64 behind fake warp32!
             CU_DEVICE_ATTRIBUTE_WARP_SIZE => info.caps.wavefront_size as c_int,
+            CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_BLOCK => 65536,
             CU_DEVICE_ATTRIBUTE_CLOCK_RATE => (info.caps.max_engine_clock_mhz * 1000) as c_int,
             CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT => info.caps.compute_units as c_int,
             CU_DEVICE_ATTRIBUTE_INTEGRATED => 0,
+            CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY => 1,
             CU_DEVICE_ATTRIBUTE_COMPUTE_MODE => 0, // CU_COMPUTEMODE_DEFAULT
+            CU_DEVICE_ATTRIBUTE_CONCURRENT_KERNELS => 1,
             CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID => info.pci_domain,
             CU_DEVICE_ATTRIBUTE_PCI_BUS_ID => info.pci_bus,
             CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID => info.pci_device,
@@ -734,10 +737,26 @@ pub unsafe extern "C" fn cuDeviceGetAttribute(
                 (info.caps.max_memory_clock_mhz * 1000) as c_int
             }
             CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH => 256,
+            CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE => 2 * 1024 * 1024,
+            CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING => 1,
             CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR => 6,
             CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR => 1,
+            CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR => {
+                info.caps.lds_bytes_per_cu as c_int
+            }
+            CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR => 262_144,
+            CU_DEVICE_ATTRIBUTE_MANAGED_MEMORY => 0,
+            CU_DEVICE_ATTRIBUTE_MULTI_GPU_BOARD => 0,
+            CU_DEVICE_ATTRIBUTE_HOST_NATIVE_ATOMIC_SUPPORTED => 0,
+            CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS => 0,
+            CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH => 0,
+            CU_DEVICE_ATTRIBUTE_COOPERATIVE_MULTI_DEVICE_LAUNCH => 0,
+            CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN => {
+                info.caps.lds_bytes_per_cu as c_int
+            }
             CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED => i32::from(sparse_vmm_ok),
             CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR_SUPPORTED => 0,
+            CU_DEVICE_ATTRIBUTE_RESERVED_SHARED_MEMORY_PER_BLOCK => 0,
             CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED => 1,
             _ => return Err(CUresult::CUDA_ERROR_INVALID_VALUE),
         };
@@ -3567,6 +3586,45 @@ mod tests {
             CUresult::CUDA_SUCCESS
         );
         assert_eq!(warp_size, 64);
+
+        let expected_attrs = [
+            (CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_BLOCK, 65_536),
+            (CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY, 1),
+            (CU_DEVICE_ATTRIBUTE_CONCURRENT_KERNELS, 1),
+            (CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE, 2 * 1024 * 1024),
+            (CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING, 1),
+            (
+                CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR,
+                65_536,
+            ),
+            (
+                CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR,
+                262_144,
+            ),
+            (CU_DEVICE_ATTRIBUTE_MANAGED_MEMORY, 0),
+            (CU_DEVICE_ATTRIBUTE_MULTI_GPU_BOARD, 0),
+            (CU_DEVICE_ATTRIBUTE_HOST_NATIVE_ATOMIC_SUPPORTED, 0),
+            (CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS, 0),
+            (CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH, 0),
+            (CU_DEVICE_ATTRIBUTE_COOPERATIVE_MULTI_DEVICE_LAUNCH, 0),
+            (
+                CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
+                65_536,
+            ),
+            (CU_DEVICE_ATTRIBUTE_RESERVED_SHARED_MEMORY_PER_BLOCK, 0),
+        ];
+        for (attr_id, expected_val) in expected_attrs {
+            let mut v = -1;
+            assert_eq!(
+                unsafe { cuDeviceGetAttribute(&mut v, attr_id, dev) },
+                CUresult::CUDA_SUCCESS,
+                "cuDeviceGetAttribute({attr_id}) failed"
+            );
+            assert_eq!(
+                v, expected_val,
+                "unexpected value for cuDeviceGetAttribute({attr_id})"
+            );
+        }
 
         let mut ctx: CUcontext = ptr::null_mut();
         assert_eq!(

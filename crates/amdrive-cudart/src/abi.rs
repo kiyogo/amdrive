@@ -44,6 +44,7 @@ pub enum cudaError_t {
     cudaErrorNoDevice = 100,
     cudaErrorInvalidDevice = 101,
     cudaErrorNoKernelImageForDevice = 209,
+    cudaErrorPeerAccessUnsupported = 217,
     cudaErrorInvalidPtx = 218,
     cudaErrorInvalidResourceHandle = 400,
     cudaErrorNotReady = 600,
@@ -101,6 +102,7 @@ impl cudaError_t {
             Self::cudaErrorNoDevice => b"cudaErrorNoDevice\0",
             Self::cudaErrorInvalidDevice => b"cudaErrorInvalidDevice\0",
             Self::cudaErrorNoKernelImageForDevice => b"cudaErrorNoKernelImageForDevice\0",
+            Self::cudaErrorPeerAccessUnsupported => b"cudaErrorPeerAccessUnsupported\0",
             Self::cudaErrorInvalidPtx => b"cudaErrorInvalidPtx\0",
             Self::cudaErrorInvalidResourceHandle => b"cudaErrorInvalidResourceHandle\0",
             Self::cudaErrorNotReady => b"cudaErrorNotReady\0",
@@ -134,6 +136,9 @@ impl cudaError_t {
             Self::cudaErrorInvalidDevice => b"invalid device ordinal\0",
             Self::cudaErrorNoKernelImageForDevice => {
                 b"no kernel image is available for execution on AMD gfx803\0"
+            }
+            Self::cudaErrorPeerAccessUnsupported => {
+                b"peer access is not supported between these two devices\0"
             }
             Self::cudaErrorInvalidPtx => b"a PTX JIT compilation failed\0",
             Self::cudaErrorInvalidResourceHandle => b"invalid resource handle\0",
@@ -184,7 +189,7 @@ impl cudaError_t {
     }
 }
 
-/// CUDA Runtime API `cudaDeviceProp` header prefix (CUDA 11.x ABI layout for core fields).
+/// CUDA Runtime API `cudaDeviceProp` matching the exact CUDA 11.x x86_64 ABI (728 bytes).
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub struct cudaDeviceProp {
@@ -204,42 +209,89 @@ pub struct cudaDeviceProp {
     pub totalConstMem: usize,
     pub major: c_int,
     pub minor: c_int,
+    pub textureAlignment: usize,
+    pub texturePitchAlignment: usize,
+    pub deviceOverlap: c_int,
     pub multiProcessorCount: c_int,
+    pub kernelExecTimeoutEnabled: c_int,
+    pub integrated: c_int,
+    pub canMapHostMemory: c_int,
+    pub computeMode: c_int,
+    pub maxTexture1D: c_int,
+    pub maxTexture1DMipmap: c_int,
+    pub maxTexture1DLinear: c_int,
+    pub maxTexture2D: [c_int; 2],
+    pub maxTexture2DMipmap: [c_int; 2],
+    pub maxTexture2DLinear: [c_int; 3],
+    pub maxTexture2DGather: [c_int; 2],
+    pub maxTexture3D: [c_int; 3],
+    pub maxTexture3DAlt: [c_int; 3],
+    pub maxTextureCubemap: c_int,
+    pub maxTexture1DLayered: [c_int; 2],
+    pub maxTexture2DLayered: [c_int; 3],
+    pub maxTextureCubemapLayered: [c_int; 2],
+    pub maxSurface1D: c_int,
+    pub maxSurface2D: [c_int; 2],
+    pub maxSurface3D: [c_int; 3],
+    pub maxSurface1DLayered: [c_int; 2],
+    pub maxSurface2DLayered: [c_int; 3],
+    pub maxSurfaceCubemap: c_int,
+    pub maxSurfaceCubemapLayered: [c_int; 2],
+    pub surfaceAlignment: usize,
+    pub concurrentKernels: c_int,
+    pub ECCEnabled: c_int,
     pub pciBusID: c_int,
     pub pciDeviceID: c_int,
     pub pciDomainID: c_int,
+    pub tccDriver: c_int,
+    pub asyncEngineCount: c_int,
+    pub unifiedAddressing: c_int,
     pub memoryClockRate: c_int,
     pub memoryBusWidth: c_int,
-    pub reserved_pad: [u8; 512],
+    pub l2CacheSize: c_int,
+    pub persistingL2CacheMaxSize: c_int,
+    pub maxThreadsPerMultiProcessor: c_int,
+    pub streamPrioritiesSupported: c_int,
+    pub globalL1CacheSupported: c_int,
+    pub localL1CacheSupported: c_int,
+    pub sharedMemPerMultiprocessor: usize,
+    pub regsPerMultiprocessor: c_int,
+    pub managedMemory: c_int,
+    pub isMultiGpuBoard: c_int,
+    pub multiGpuBoardGroupID: c_int,
+    pub hostNativeAtomicSupported: c_int,
+    pub singleToDoublePrecisionPerfRatio: c_int,
+    pub pageableMemoryAccess: c_int,
+    pub concurrentManagedAccess: c_int,
+    pub computePreemptionSupported: c_int,
+    pub canUseHostPointerForRegisteredMem: c_int,
+    pub cooperativeLaunch: c_int,
+    pub cooperativeMultiDeviceLaunch: c_int,
+    pub sharedMemPerBlockOptin: usize,
+    pub pageableMemoryAccessUsesHostPageTables: c_int,
+    pub directManagedMemAccessFromHost: c_int,
+    pub maxBlocksPerMultiProcessor: c_int,
+    pub accessPolicyMaxWindowSize: c_int,
+    pub reservedSharedMemPerBlock: usize,
 }
+
+const _: () = assert!(std::mem::size_of::<cudaDeviceProp>() == 728);
+const _: () = assert!(std::mem::offset_of!(cudaDeviceProp, totalGlobalMem) == 288);
+const _: () = assert!(std::mem::offset_of!(cudaDeviceProp, sharedMemPerBlock) == 296);
+const _: () = assert!(std::mem::offset_of!(cudaDeviceProp, warpSize) == 308);
+const _: () = assert!(std::mem::offset_of!(cudaDeviceProp, major) == 360);
+const _: () = assert!(std::mem::offset_of!(cudaDeviceProp, minor) == 364);
+const _: () = assert!(std::mem::offset_of!(cudaDeviceProp, multiProcessorCount) == 388);
+const _: () = assert!(std::mem::offset_of!(cudaDeviceProp, pciBusID) == 584);
+const _: () = assert!(std::mem::offset_of!(cudaDeviceProp, pciDeviceID) == 588);
+const _: () = assert!(std::mem::offset_of!(cudaDeviceProp, pciDomainID) == 592);
+const _: () = assert!(std::mem::offset_of!(cudaDeviceProp, sharedMemPerBlockOptin) == 696);
+const _: () = assert!(std::mem::offset_of!(cudaDeviceProp, reservedSharedMemPerBlock) == 720);
 
 impl Default for cudaDeviceProp {
     fn default() -> Self {
-        Self {
-            name: [0; 256],
-            uuid: [0; 16],
-            luid: [0; 8],
-            luidDeviceNodeMask: 0,
-            totalGlobalMem: 0,
-            sharedMemPerBlock: 0,
-            regsPerBlock: 0,
-            warpSize: 0,
-            memPitch: 0,
-            maxThreadsPerBlock: 0,
-            maxThreadsDim: [0; 3],
-            maxGridSize: [0; 3],
-            clockRate: 0,
-            totalConstMem: 0,
-            major: 0,
-            minor: 0,
-            multiProcessorCount: 0,
-            pciBusID: 0,
-            pciDeviceID: 0,
-            pciDomainID: 0,
-            memoryClockRate: 0,
-            memoryBusWidth: 0,
-            reserved_pad: [0; 512],
-        }
+        // SAFETY: `cudaDeviceProp` is a pure C POD struct where all-zero is valid.
+        unsafe { std::mem::zeroed() }
     }
 }
 

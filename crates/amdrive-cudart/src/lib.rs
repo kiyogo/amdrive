@@ -310,12 +310,35 @@ pub unsafe extern "C" fn cudaGetDeviceProperties(
         out.totalConstMem = attr(CU_DEVICE_ATTRIBUTE_TOTAL_CONSTANT_MEMORY) as usize;
         out.major = attr(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR);
         out.minor = attr(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR);
+        out.textureAlignment = 512;
+        out.texturePitchAlignment = 32;
+        out.deviceOverlap = 1;
         out.multiProcessorCount = attr(CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT);
+        out.integrated = attr(18);
+        out.canMapHostMemory = attr(19);
+        out.computeMode = attr(20);
+        out.surfaceAlignment = 512;
+        out.concurrentKernels = attr(31);
         out.pciBusID = attr(CU_DEVICE_ATTRIBUTE_PCI_BUS_ID);
         out.pciDeviceID = attr(CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID);
         out.pciDomainID = attr(CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID);
+        out.asyncEngineCount = 1;
+        out.unifiedAddressing = attr(41);
         out.memoryClockRate = attr(CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE);
         out.memoryBusWidth = attr(CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH);
+        out.l2CacheSize = attr(38);
+        out.maxThreadsPerMultiProcessor = 2048;
+        out.sharedMemPerMultiprocessor = attr(81) as usize;
+        out.regsPerMultiprocessor = attr(82);
+        out.managedMemory = attr(83);
+        out.isMultiGpuBoard = attr(84);
+        out.hostNativeAtomicSupported = attr(86);
+        out.concurrentManagedAccess = attr(89);
+        out.cooperativeLaunch = attr(95);
+        out.cooperativeMultiDeviceLaunch = attr(96);
+        out.sharedMemPerBlockOptin = attr(97) as usize;
+        out.maxBlocksPerMultiProcessor = 16;
+        out.reservedSharedMemPerBlock = attr(111) as usize;
 
         *prop = out;
     }
@@ -393,6 +416,53 @@ pub unsafe extern "C" fn cudaDeviceGetPCIBusId(
         *pci_bus_id.add(bytes.len()) = 0;
     }
     cudaError_t::cudaSuccess
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cudaDeviceCanAccessPeer(
+    can_access_peer: *mut c_int,
+    device: c_int,
+    peer_device: c_int,
+) -> cudaError_t {
+    if can_access_peer.is_null() {
+        return record_error(cudaError_t::cudaErrorInvalidValue);
+    }
+    if let Err(e) = ensure_runtime_init() {
+        return e;
+    }
+    let mut count = 0;
+    // SAFETY: `count` is a valid stack slot.
+    let rc = unsafe { cuDeviceGetCount(&mut count) };
+    if rc != CUresult::CUDA_SUCCESS {
+        return map_cu(rc);
+    }
+    if device < 0 || peer_device < 0 || device >= count || peer_device >= count {
+        return record_error(cudaError_t::cudaErrorInvalidDevice);
+    }
+    // Honest single-GPU Vulkan/Polaris capability: no P2P peer access.
+    // SAFETY: `can_access_peer` was checked non-null.
+    unsafe { *can_access_peer = 0 };
+    cudaError_t::cudaSuccess
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cudaDeviceEnablePeerAccess(peer_device: c_int, flags: c_uint) -> cudaError_t {
+    if flags != 0 {
+        return record_error(cudaError_t::cudaErrorInvalidValue);
+    }
+    if let Err(e) = ensure_runtime_init() {
+        return e;
+    }
+    let mut count = 0;
+    // SAFETY: `count` is a valid stack slot.
+    let rc = unsafe { cuDeviceGetCount(&mut count) };
+    if rc != CUresult::CUDA_SUCCESS {
+        return map_cu(rc);
+    }
+    if peer_device < 0 || peer_device >= count {
+        return record_error(cudaError_t::cudaErrorInvalidDevice);
+    }
+    record_error(cudaError_t::cudaErrorPeerAccessUnsupported)
 }
 
 #[unsafe(no_mangle)]
@@ -915,6 +985,35 @@ pub unsafe extern "C" fn cudaMemcpy2DAsync(
     }
     // SAFETY: Caller guarantees pitched buffer contracts.
     unsafe { execute_memcpy_2d_direct(dst, dpitch, src, spitch, width, height, kind, stream) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cudaMemcpyPeerAsync(
+    _dst: *mut c_void,
+    dst_device: c_int,
+    _src: *const c_void,
+    src_device: c_int,
+    _count: usize,
+    _stream: cudaStream_t,
+) -> cudaError_t {
+    if let Err(e) = ensure_primary_context() {
+        return e;
+    }
+    let mut count = 0;
+    // SAFETY: `count` is a valid stack slot.
+    let rc = unsafe { cuDeviceGetCount(&mut count) };
+    if rc != CUresult::CUDA_SUCCESS {
+        return map_cu(rc);
+    }
+    if dst_device < 0
+        || src_device < 0
+        || dst_device >= count
+        || src_device >= count
+        || dst_device != src_device
+    {
+        return record_error(cudaError_t::cudaErrorInvalidDevice);
+    }
+    record_error(cudaError_t::cudaErrorInvalidDevice)
 }
 
 #[unsafe(no_mangle)]
@@ -2402,6 +2501,46 @@ mod tests {
             assert_eq!(
                 cudaLaunchKernelExC(dummy_cfg, dummy_fn, ptr::null_mut()),
                 cudaError_t::cudaErrorNotSupported
+            );
+
+            let mut coop_launch = -1;
+            assert_eq!(
+                cudaDeviceGetAttribute(&mut coop_launch, 95, 0),
+                cudaError_t::cudaSuccess
+            );
+            assert_eq!(coop_launch, 0);
+            let mut uva = -1;
+            assert_eq!(
+                cudaDeviceGetAttribute(&mut uva, 41, 0),
+                cudaError_t::cudaSuccess
+            );
+            assert_eq!(uva, 1);
+
+            let mut can_peer = -1;
+            assert_eq!(
+                cudaDeviceCanAccessPeer(&mut can_peer, 0, 0),
+                cudaError_t::cudaSuccess
+            );
+            assert_eq!(can_peer, 0);
+            assert_eq!(
+                cudaDeviceCanAccessPeer(&mut can_peer, 0, 1),
+                cudaError_t::cudaErrorInvalidDevice
+            );
+            assert_eq!(
+                cudaDeviceEnablePeerAccess(0, 0),
+                cudaError_t::cudaErrorPeerAccessUnsupported
+            );
+            assert_eq!(
+                cudaDeviceEnablePeerAccess(1, 0),
+                cudaError_t::cudaErrorInvalidDevice
+            );
+            assert_eq!(
+                cudaMemcpyPeerAsync(ptr::null_mut(), 0, ptr::null(), 1, 16, stream),
+                cudaError_t::cudaErrorInvalidDevice
+            );
+            assert_eq!(
+                cudaMemcpyPeerAsync(ptr::null_mut(), 0, ptr::null(), 0, 16, stream),
+                cudaError_t::cudaErrorInvalidDevice
             );
 
             assert_eq!(cudaStreamDestroy(stream), cudaError_t::cudaSuccess);
