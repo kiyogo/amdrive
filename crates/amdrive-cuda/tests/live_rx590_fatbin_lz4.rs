@@ -1,13 +1,16 @@
 //! Live RX 590 GME test for real-toolchain NVIDIA fatbinary (`0xBA55ED50`) handling:
 //! 1. Multi-entry fatbinary containing a leading CUBIN/ELF entry + LZ4-compressed PTX
 //!    -> skips CUBIN, decompresses LZ4 PTX in pure Rust, executes on RX 590 GME -> STRICT PASS!
-//! 2. CUBIN-only fatbinary -> honestly returns `CUDA_ERROR_NO_BINARY_FOR_GPU` (`209`).
-//! 3. ZSTD-compressed fatbinary -> honestly returns `CUDA_ERROR_NOT_SUPPORTED` (`801`).
+//! 2. Real ZSTD-compressed (`FATBIN_FLAG_ZSTD`) fatbinary -> decompresses via `zstd_dec`,
+//!    executes on RX 590 GME -> STRICT PASS!
+//! 3. CUBIN-only fatbinary -> honestly returns `CUDA_ERROR_NO_BINARY_FOR_GPU` (`209`).
+//! 4. ZLIB-flagged (`FATBIN_FLAG_ZLIB`) fatbinary -> honestly returns `CUDA_ERROR_NOT_SUPPORTED` (`801`).
 
 use amdrive_cuda::abi::*;
 use amdrive_cuda::*;
 use amdrive_ptx::fatbin::{
-    FATBIN_FLAG_ZSTD, FATBIN_KIND_ELF, FATBIN_MAGIC, build_fatbin_container,
+    FATBIN_FLAG_ZLIB, FATBIN_FLAG_ZSTD, FATBIN_KIND_ELF, FATBIN_KIND_PTX, FATBIN_MAGIC,
+    build_fatbin_container,
 };
 use amdrive_validation::compare_strict;
 use std::ffi::c_void;
@@ -51,9 +54,37 @@ fn live_rx590_multi_entry_lz4_fatbin_strict_pass_and_honest_rejections() {
     cubin_only.extend_from_slice(&ehdr);
     cubin_only.extend_from_slice(fake_elf);
 
-    // 3. Build ZSTD-flagged PTX fatbinary (must return CUDA_ERROR_NOT_SUPPORTED)
-    let mut zstd_fatbin = build_fatbin_container(&ptx_src, false, false);
-    zstd_fatbin[16 + 40..16 + 48].copy_from_slice(&FATBIN_FLAG_ZSTD.to_le_bytes());
+    // 3. Build ZLIB-flagged PTX fatbinary (must return CUDA_ERROR_NOT_SUPPORTED)
+    let mut zlib_fatbin = build_fatbin_container(&ptx_src, false, false);
+    zlib_fatbin[16 + 40..16 + 48].copy_from_slice(&FATBIN_FLAG_ZLIB.to_le_bytes());
+
+    // 4. Build valid RFC 8878 ZSTD frame wrapping PTX inside a FATBIN_FLAG_ZSTD fatbinary
+    let ptx_bytes = ptx_src.as_bytes();
+    let mut zstd_frame = Vec::with_capacity(9 + ptx_bytes.len());
+    zstd_frame.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
+    zstd_frame.push(0x00); // FHD: no FCS, no dict, no checksum
+    zstd_frame.push(0x30); // Window_Descriptor (16 KiB)
+    let block_hdr: u32 = 1 | ((ptx_bytes.len() as u32) << 3); // Last_Block=1, Raw=0
+    zstd_frame.extend_from_slice(&block_hdr.to_le_bytes()[0..3]);
+    zstd_frame.extend_from_slice(ptx_bytes);
+
+    let zstd_padded = (zstd_frame.len() + 7) & !7;
+    let mut zstd_ehdr = [0u8; 64];
+    zstd_ehdr[0..2].copy_from_slice(&FATBIN_KIND_PTX.to_le_bytes());
+    zstd_ehdr[4..8].copy_from_slice(&64u32.to_le_bytes());
+    zstd_ehdr[8..16].copy_from_slice(&(zstd_padded as u64).to_le_bytes());
+    zstd_ehdr[16..20].copy_from_slice(&(zstd_frame.len() as u32).to_le_bytes());
+    zstd_ehdr[28..32].copy_from_slice(&61u32.to_le_bytes());
+    zstd_ehdr[40..48].copy_from_slice(&FATBIN_FLAG_ZSTD.to_le_bytes());
+    zstd_ehdr[56..64].copy_from_slice(&(ptx_bytes.len() as u64).to_le_bytes());
+    let mut zstd_fatbin = Vec::new();
+    zstd_fatbin.extend_from_slice(&FATBIN_MAGIC.to_le_bytes());
+    zstd_fatbin.extend_from_slice(&1u16.to_le_bytes());
+    zstd_fatbin.extend_from_slice(&16u16.to_le_bytes());
+    zstd_fatbin.extend_from_slice(&((64 + zstd_padded) as u64).to_le_bytes());
+    zstd_fatbin.extend_from_slice(&zstd_ehdr);
+    zstd_fatbin.extend_from_slice(&zstd_frame);
+    zstd_fatbin.resize(zstd_fatbin.len() + (zstd_padded - zstd_frame.len()), 0);
 
     unsafe {
         let mut dev = -1;
@@ -71,9 +102,22 @@ fn live_rx590_multi_entry_lz4_fatbin_strict_pass_and_honest_rejections() {
             CUresult::CUDA_ERROR_NO_BINARY_FOR_GPU
         );
         assert_eq!(
-            cuModuleLoadData(&mut bad_mod, zstd_fatbin.as_ptr().cast()),
+            cuModuleLoadData(&mut bad_mod, zlib_fatbin.as_ptr().cast()),
             CUresult::CUDA_ERROR_NOT_SUPPORTED
         );
+
+        // Verify real ZSTD fatbinary loads cleanly
+        let mut zstd_mod: CUmodule = ptr::null_mut();
+        let mut zstd_fn: CUfunction = ptr::null_mut();
+        assert_eq!(
+            cuModuleLoadData(&mut zstd_mod, zstd_fatbin.as_ptr().cast()),
+            CUresult::CUDA_SUCCESS
+        );
+        assert_eq!(
+            cuModuleGetFunction(&mut zstd_fn, zstd_mod, c"vector_add_i32".as_ptr()),
+            CUresult::CUDA_SUCCESS
+        );
+        assert_eq!(cuModuleUnload(zstd_mod), CUresult::CUDA_SUCCESS);
 
         // Load multi-entry CUBIN + LZ4-compressed PTX fatbinary and run STRICT golden check!
         let mut module: CUmodule = ptr::null_mut();

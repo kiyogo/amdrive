@@ -307,6 +307,21 @@ struct VkPipelineLayoutCreateInfo {
 }
 
 #[repr(C)]
+struct VkSpecializationMapEntry {
+    constant_id: u32,
+    offset: u32,
+    size: usize,
+}
+
+#[repr(C)]
+struct VkSpecializationInfo {
+    map_entry_count: u32,
+    p_map_entries: *const VkSpecializationMapEntry,
+    data_size: usize,
+    p_data: *const c_void,
+}
+
+#[repr(C)]
 struct VkPipelineShaderStageCreateInfo {
     s_type: u32,
     p_next: *const c_void,
@@ -1559,6 +1574,7 @@ impl DevelopmentVulkanComputeBackend {
         &self,
         spirv_words: &[u32],
         push_constant_size: u32,
+        spec_lds_dwords: Option<u32>,
     ) -> Result<VulkanComputePipeline, String> {
         let sm_ci = VkShaderModuleCreateInfo {
             s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
@@ -1605,6 +1621,18 @@ impl DevelopmentVulkanComputeBackend {
             return Err(format!("vkCreatePipelineLayout failed: {rc}"));
         }
 
+        let spec_entry = VkSpecializationMapEntry {
+            constant_id: 0,
+            offset: 0,
+            size: std::mem::size_of::<u32>(),
+        };
+        let spec_val = spec_lds_dwords.unwrap_or(0);
+        let spec_info = VkSpecializationInfo {
+            map_entry_count: 1,
+            p_map_entries: &spec_entry,
+            data_size: std::mem::size_of::<u32>(),
+            p_data: (&spec_val as *const u32).cast(),
+        };
         let stage = VkPipelineShaderStageCreateInfo {
             s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
             p_next: ptr::null(),
@@ -1612,7 +1640,11 @@ impl DevelopmentVulkanComputeBackend {
             stage: VK_SHADER_STAGE_COMPUTE_BIT,
             module: shader_module,
             p_name: c"main".as_ptr(),
-            p_specialization_info: ptr::null(),
+            p_specialization_info: if spec_lds_dwords.is_some() {
+                (&spec_info as *const VkSpecializationInfo).cast()
+            } else {
+                ptr::null()
+            },
         };
         let cp_ci = VkComputePipelineCreateInfo {
             s_type: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
