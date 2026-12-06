@@ -2,6 +2,30 @@
 
 All notable verifiable milestones in `amdrive` are documented here.
 
+## [0.4.0-alpha] — Phase IV (2026-12-06)
+
+### Track A — Production PTX Compiler, Sparse VMM, CUDA Graphs, `libcudnn.so.9` & Real `llama.cpp` E2E (`VULKAN_HARDWARE_PASS`)
+- **Production PTX Compiler, Hierarchical CFG Structurizer & Pure-Rust ZSTD Fatbin (`1085cca`, `98cf492`):**
+  - Added reproducible 150-module NVCC 11.8 `sm_61` PTX 7.8 corpus tooling (`tools/run_ptx_corpus.py`, `crates/amdrive-ptx/examples/corpus_audit.rs`, `reports/ptx-corpus-phase4.md`) achieving **`150/150` `PARSE_PASS`**, **`146/146` kernel-bearing (`7,839/7,839` `.entry` kernels)** `LLVM_IR_PASS` and `SPIRV_PASS`.
+  - Replaced naive range lowering with hierarchical reducible CFG structurization (`crates/amdrive-ptx/src/cfg.rs` Hecht-Ullman irreducibility test, Cooper-Harvey-Kennedy immediate post-dominators, `LoopNest` + `ScopeGraph` `OpLoopMerge`/`OpSelectionMerge` tree lowering) reducing `OpSwitch` state-machine fallbacks across `7,839` real `ggml-cuda` kernels to **`0`** (`reports/ptx-corpus-phase4.md`).
+  - Implemented `.global`/`.const` initialized LUTs (`PtxGlobal`, `ModuleGlobalLayout`), `.extern .func vprintf` (distinguishing dead decls vs assert/trap paths), `.extern .shared` dynamic LDS (`SpecId=0`), `{lo,hi}` vector pack/unpack, `.f16x2` arithmetic, ordered/unordered/`num`/`nan` float `setp` + combiners, `ArgAbi::StorageBuffer` `>128B` parameter buffers, and pure-Rust zero-`unsafe` RFC 8878 ZSTD fatbinary decompression (`crates/amdrive-ptx/src/zstd_dec.rs`).
+- **Sparse Vulkan VMM, MemPools, CUDA Graphs & Runtime Wave-2 Wiring (`057b6ad`, `73cd510`, `f86531f`, `4575254`, `c8b7c54`, `c5d485f`, `bf9236e`):**
+  - Implemented true hardware-level CUDA VMM on RX 590 GME RADV via `vkQueueBindSparse` (`2 MiB` granularity, `CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED=1`, refcounted `VkDeviceMemory`, contiguous multi-chunk VA, holes, aliasing, access perms), CUDA Memory Pools (`cudaMemPool*`, `cudaMallocAsync`/`FreeAsync`), and CUDA Graphs + Stream Capture (`cudaGraph*`, `cudaStreamBeginCapture`/`EndCapture`, diamond DAGs, `clusterDim=1`, `reports/vmm-pools-graph-phase4.md`).
+  - Wired `ModuleGlobalLayout` + `cuModuleGetGlobal{_v2}`, `ArgAbi::StorageBuffer`, `SpecId=0` dynamic `.shared`, `VkPhysicalDeviceProperties` 824B/align(8) ABI fix, 728B CUDA 11 `cudaDeviceProp` ABI layout, 15 `CU_DEVICE_ATTRIBUTE_*` constants, single-GPU peer APIs, `CU_STREAM_LEGACY`/`CU_STREAM_PER_THREAD` sentinels, per-kernel `compile_single_ptx_kernel_to_gfx803`, disjoint 16 TiB `GpuMemoryManager` aperture + raw BDA reverse lookup, embedded struct-param pointer translation, and `warpSize=32` CUDA ABI reporting (with physical `wavefront_size=64` preserved in `PolarisHal`).
+  - Achieved **`150/150` live `cuModuleLoadData` PASS** across all `libggml-cuda.so` fatbin containers on RX 590 GME (`live_rx590_phase4_ptx_runtime.rs`).
+- **`amdrive-cudnn` (`dist/lib/libcudnn.so.9`) & CUDA 12 / PyTorch Readiness (`28bee5b`):**
+  - Added crate `amdrive-cudnn` (**40** `cudnn*` exports, `DT_NEEDED=libcuda.so.1,libcublas.so.11`, `DT_RUNPATH=$ORIGIN`) implementing GPU-executed `Conv2d` (`im2col` + `cublasSgemm_v2`), `Activation` (`RELU`/`SIGMOID`/`TANH`/`ELU`/`CLIPPED_RELU`/`IDENTITY`), `Pooling` (`MAX`/`AVG`), `BatchNormInference`, and `Softmax` across `NCHW`/`NHWC` and `FP32`/`FP16` (`14/14` Rust operators + `tests/c-abi/phase4_cudnn_e2e.c` `NUMERICAL PASS`, honest `CUDNN_STATUS_NOT_SUPPORTED*` on `groups>1`/`INT8`/`SWISH`, `reports/cudnn-foundation.md`).
+  - Audited CUDA 11 vs CUDA 12 ABI breaking changes & PyTorch readiness (`reports/cuda12-abi-matrix.md`, `reports/pytorch-readiness-phase4.md`).
+- **Unmodified Upstream `llama.cpp` Milestone E E2E Inference (`52c3ae7` — `VULKAN_HARDWARE_PASS`):**
+  - Added `tools/run_phase4_llama_e2e.py` and `reports/llama-phase4-inference.md`: unmodified prebuilt `llama.cpp` `2.83.0` (`libggml-cuda.so` + `llama-server`) offloaded `31/31` layers (`SmolLM2-135M`: `Q4_0` & `f16` **32/32 exact match** vs CPU & Vulkan, `Q8_0` **32/32 vs Vulkan**, `Q4_K_M` coherent English, Graphs ON==OFF `0.0` logprob diff, Python `add(a, b)` **18/18 exact match**, `0.0 MiB` VRAM leaked) and `33/33` layers (`Qwen3.5-4B-Q4_K_M`, 2.52 GiB GGUF, **16/16 exact token/text match** vs CPU).
+- **Alpha Release Bundle (`v0.4.0-alpha`):** Updated `tools/package_alpha_release.sh` and `docs/ALPHA_RELEASE.md` to bundle all **5** libraries (**284** exports: `108+94+22+20+40`), `include/cudnn.h`, and Phase IV specs/reports (zero `.ko`, zero `.gguf`, zero fake `.so.12` symlinks).
+
+### Track B — Native Rust AMD Driver Offline Lifecycle, BO Ownership & Sync (`5aae833`, `OFFLINE_PASS`; Milestone B `BLOCKED`)
+- Added `#![no_std]` `#![forbid(unsafe_code)]` `#![deny(clippy::unwrap_used)]` subsystems `lifecycle.rs` (`PolarisDeviceController` FSM with strict reverse-order rollback), `bo.rs` (`BoTable` with `Vram`/`Gtt`/`Doorbell`, refcounting, fence residency pins, `VRAM_LOST` selective invalidation), `sync.rs` (`SyncTimelineTable` cross-ring `SDMA_TRAP` -> `CP_EOP` gating), and `offline_device_bringup_and_sync.rs` (`reports/track-b-phase4-offline.md`, `reverse-engineering/hardware-specifications/polaris10-lifecycle-v4.md`).
+- Extended `amdrive-kmod` / `kernel/linux` to **12** `amdrive_rust_*` symbols (`0` SIMD, `0` GOT, max stack 216 B on Linux `7.0.0-44-generic`, `allow_unsafe_bind=false`, never loaded on host).
+
+---
+
 ## [0.3.0-alpha] — Phase III (2026-12-03)
 
 ### Track A — Performance, Warp-32/DP4A, cuBLASLt & Alpha Packaging (`VULKAN_HARDWARE_PASS`)

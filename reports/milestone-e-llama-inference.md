@@ -2,10 +2,10 @@
 
 - **Date:** 2026-12-03
 - **Target Hardware:** AMD Radeon RX 590 GME (`1002:6fdf` rev `0xe7`, Polaris 10 `gfx803`, 36 active CUs, 8.00 GiB GDDR5) on Ubuntu 26.04.1 LTS (`Linux 7.0.0-44-generic` `x86_64`)
-- **AMDRIVE Base Commit:** `f19f7e6` (includes Phase III `driver-native`, `mem-opt`, `ptx-warp`, and `rt-blas`)
+- **AMDRIVE Base Commit:** `f19f7e6` *(Phase III checkpoint; **Phase IV Update `2026-12-06`:** Unmodified prebuilt `llama.cpp 2.83.0` Milestone E reached **`VULKAN_HARDWARE_PASS` / `DIFFERENTIAL_PASS`** on RX 590 GME via `150/150` `cuModuleLoadData`, sparse VMM, CUDA Graphs, and `warpSize=32` ABI — see [`llama-phase4-inference.md`](llama-phase4-inference.md))*
 - **Audited Upstream `llama.cpp` Commit:** `ggml-org/llama.cpp@ee4671584cbb7da8a281e7ee846c61083fb63f58` (MIT)
 - **Backend Track:** Track A — SAFE Milestone A Mesa RADV Vulkan (`26.0.8`, `libvulkan.so.1` `1.4.341.0`) via isolated `dist/lib/{libcuda.so.1, libcudart.so.11.0, libcublas.so.11, libcublasLt.so.11}`
-- **Unmodified `llama-cli` Milestone E Status (`GGML_CUDA=ON` vs `GGML_VULKAN=ON`):** **`BLOCKED`** *(strictly honest — external missing host compilers & remaining PTX parser gaps)*
+- **Unmodified `llama-cli` Milestone E Status (Historical Phase III `f19f7e6` -> Phase IV `v0.4.0-alpha`):** **`BLOCKED` (Phase III) -> `VULKAN_HARDWARE_PASS` (Phase IV prebuilt `llama.cpp 2.83.0`, see [`llama-phase4-inference.md`](llama-phase4-inference.md); local `nvcc`/`g++-13` source compilation remains absent on host)**
 - **CPU Baseline (`llama-completion` / `llama-bench` on `SmolLM2-135M-Instruct-Q4_0.gguf`):** **`BUILD_PASS`** (`OFFLINE_PASS`)
 - **Standalone `ggml-cuda`-Style Quantized & Warp-32 Operator Validation (RX 590 GME):** **`VULKAN_HARDWARE_PASS` / `DIFFERENTIAL_PASS`** *(42,951/42,951 elements across 12 stages within tolerance; explicitly separate from unmodified `llama-cli` Milestone E)*
 

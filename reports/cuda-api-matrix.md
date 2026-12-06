@@ -1,12 +1,15 @@
-# CUDA Driver, Runtime, cuBLAS & cuBLASLt API Support Matrix (`dist/lib/`)
+# CUDA Driver, Runtime, cuBLAS, cuBLASLt & cuDNN API Support Matrix (`dist/lib/`)
 
-Last updated: `2026-12-03` (Phase III Alpha `v0.3.0-alpha`)
+Last updated: `2026-12-06` (Phase IV Alpha `v0.4.0-alpha`)
 Target Hardware: AMD Radeon RX 590 GME (`1002:6fdf` rev `0xe7`, `gfx803`, 36 active CUs / 2304 SPs, 8 GiB GDDR5)
-Isolated Staged Libraries (`./tools/build_cuda_abi_libs.sh` — **190 total exports**):
-- `dist/lib/libcuda.so.1`: **90** exported `cu*` symbols (`DT_SONAME=libcuda.so.1`)
-- `dist/lib/libcudart.so.11.0`: **58** exported `cuda*`/`__cuda*` symbols (`DT_SONAME=libcudart.so.11.0`, `DT_NEEDED=libcuda.so.1`, `DT_RUNPATH=$ORIGIN`)
+Isolated Staged Libraries (`./tools/build_cuda_abi_libs.sh` — **284 total exports**):
+- `dist/lib/libcuda.so.1`: **108** exported `cu*` symbols (`DT_SONAME=libcuda.so.1`)
+- `dist/lib/libcudart.so.11.0`: **94** exported `cuda*`/`__cuda*` symbols (`DT_SONAME=libcudart.so.11.0`, `DT_NEEDED=libcuda.so.1`, `DT_RUNPATH=$ORIGIN`)
 - `dist/lib/libcublas.so.11`: **22** exported `cublas*` symbols (`DT_SONAME=libcublas.so.11`, `DT_NEEDED=libcuda.so.1`, `DT_RUNPATH=$ORIGIN`)
 - `dist/lib/libcublasLt.so.11`: **20** exported `cublasLt*` symbols (`DT_SONAME=libcublasLt.so.11`, `VERDEF libcublasLt.so.11`, `DT_NEEDED=libcuda.so.1` & `libcublas.so.11`, `DT_RUNPATH=$ORIGIN`)
+- `dist/lib/libcudnn.so.9`: **40** exported `cudnn*` symbols (`DT_SONAME=libcudnn.so.9`, `DT_NEEDED=libcuda.so.1` & `libcublas.so.11`, `DT_RUNPATH=$ORIGIN`)
+
+> **Phase IV Extensions:** See [`vmm-pools-graph-phase4.md`](vmm-pools-graph-phase4.md) (11 Driver VMM APIs, `cuMemGetGlobal`/`cuFuncGetParamInfo`/`cuMemGetAddressRange`, MemPools, CUDA Graphs & Stream Capture, single-GPU peer APIs, 728B `cudaDeviceProp`, `warpSize=32` ABI), [`cudnn-foundation.md`](cudnn-foundation.md) (`libcudnn.so.9`), and [`cuda12-abi-matrix.md`](cuda12-abi-matrix.md) (CUDA 11 vs 12 ABI differential audit).
 
 Backend Distinction:
 - **Track A (`VULKAN_HARDWARE_PASS`):** Executes compiled `amdrive-ptx` SPIR-V 1.5 (`PhysicalStorageBuffer64`, `Subgroup` Ballot/Shuffle, `storageBuffer8/16BitAccess`, `shaderInt8/16/64`, `shaderFloat64`) compute shaders, pure `DEVICE_LOCAL` GDDR5 DMA (`vkCmdCopyBuffer`/`vkCmdFillBuffer`) via cached GTT staging pool, and 25 MHz hardware timestamps on physical RX 590 GME via Mesa RADV Vulkan 1.2 while simultaneously compiling LLVM 21 `-O2` `gfx803` ELF64 + offline PM4 conformance validation.

@@ -1,6 +1,7 @@
 # AMDRIVE PTX Instruction Support Matrix
 
 **Compiler Crate:** `crates/amdrive-ptx` (`#![forbid(unsafe_code)]`)  
+**Phase IV Corpus Verification:** See [`ptx-corpus-phase4.md`](ptx-corpus-phase4.md) (`150/150` `PARSE_PASS`, `146/146` / `7,839/7,839` kernel `LLVM_IR_PASS` & `SPIRV_PASS` with `0` `OpSwitch` fallbacks, `150/150` live `cuModuleLoadData`).  
 **Targets:**
 1. **Native LLVM 21 AMDGPU IR (`llvm_ir.rs`)** -> `amdgcn-amd-amdhsa` (`gfx803` Polaris 10 ELF64)
 2. **SAFE Milestone A SPIR-V 1.5 (`spirv.rs`)** -> Khronos Vulkan 1.2 `PhysicalStorageBuffer64` + `GLSL.std.450` (Mesa RADV on RX 590 GME)

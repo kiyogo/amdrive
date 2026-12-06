@@ -415,7 +415,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
 }
 
 fn cmd_status() -> ExitCode {
-    match fs::read_to_string("STATUS.md") {
+    match fs::read_to_string("STATUS.md").or_else(|_| fs::read_to_string("docs/STATUS.md")) {
         Ok(content) => {
             print!("{content}");
             ExitCode::SUCCESS

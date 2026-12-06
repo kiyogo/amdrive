@@ -15,6 +15,10 @@
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+AMDRIVE_PROFILE=release ./tools/build_cuda_abi_libs.sh
+./tools/package_alpha_release.sh
+python3 tools/run_ptx_corpus.py
+python3 tools/run_phase4_llama_e2e.py --mode smoke --verify
 ```
 
 Or through the project CLI:
