@@ -78,6 +78,26 @@ pub const MM_GRBM_STATUS_SE3: RegOffset = RegOffset::new(0x200F);
 pub const MM_CP_MEC_CNTL: RegOffset = RegOffset::new(0x208D);
 /// Hardware Queue Descriptor active flag (`gfx_8_0_d.h:632`).
 pub const MM_CP_HQD_ACTIVE: RegOffset = RegOffset::new(0x3247);
+/// Hardware Queue Descriptor VMID assignment (`gfx_8_0_d.h`).
+pub const MM_CP_HQD_VMID: RegOffset = RegOffset::new(0x3248);
+/// Hardware Queue Descriptor pipe priority (`gfx_8_0_d.h`).
+pub const MM_CP_HQD_PIPE_PRIORITY: RegOffset = RegOffset::new(0x324A);
+/// Hardware Queue Descriptor queue priority (`gfx_8_0_d.h`).
+pub const MM_CP_HQD_QUEUE_PRIORITY: RegOffset = RegOffset::new(0x324B);
+/// Hardware Queue Descriptor packet queue base address low (`gfx_8_0_d.h`).
+pub const MM_CP_HQD_PQ_BASE: RegOffset = RegOffset::new(0x324D);
+/// Hardware Queue Descriptor packet queue base address high (`gfx_8_0_d.h`).
+pub const MM_CP_HQD_PQ_BASE_HI: RegOffset = RegOffset::new(0x324E);
+/// Hardware Queue Descriptor packet queue read pointer (`gfx_8_0_d.h`).
+pub const MM_CP_HQD_PQ_RPTR: RegOffset = RegOffset::new(0x324F);
+/// Hardware Queue Descriptor packet queue doorbell control (`gfx_8_0_d.h`).
+pub const MM_CP_HQD_PQ_DOORBELL_CONTROL: RegOffset = RegOffset::new(0x3254);
+/// Hardware Queue Descriptor packet queue write pointer (`gfx_8_0_d.h`).
+pub const MM_CP_HQD_PQ_WPTR: RegOffset = RegOffset::new(0x3255);
+/// Hardware Queue Descriptor packet queue control (`gfx_8_0_d.h`).
+pub const MM_CP_HQD_PQ_CONTROL: RegOffset = RegOffset::new(0x3256);
+/// Hardware Queue Descriptor dequeue/preempt request (`gfx_8_0_d.h`).
+pub const MM_CP_HQD_DEQUEUE_REQUEST: RegOffset = RegOffset::new(0x325D);
 
 // --- GMC v8.1 (`include/asic_reg/gmc/gmc_8_1_d.h`) ---
 pub const MM_VM_L2_CNTL: RegOffset = RegOffset::new(0x0500);
@@ -111,6 +131,8 @@ pub const MM_VM_L2_CNTL4: RegOffset = RegOffset::new(0x0578);
 pub const MM_MC_VM_FB_LOCATION: RegOffset = RegOffset::new(0x0809);
 
 // --- OSS v3.0: SRBM, IH v3.0, SDMA0 & SDMA1 (`include/asic_reg/oss/oss_3_0_d.h`) ---
+/// SRBM GFX/MEC `(me, pipe, queue, vmid)` register bank selector (`oss_3_0_d.h`).
+pub const MM_SRBM_GFX_CNTL: RegOffset = RegOffset::new(0x0391);
 pub const MM_SRBM_STATUS2: RegOffset = RegOffset::new(0x0393);
 pub const MM_SRBM_STATUS: RegOffset = RegOffset::new(0x0394);
 pub const MM_SRBM_STATUS3: RegOffset = RegOffset::new(0x0395);
@@ -164,6 +186,33 @@ pub const GRBM_STATUS_GUI_ACTIVE_MASK: u32 = 0x8000_0000;
 pub const CP_MEC_CNTL_MEC_ME2_HALT_MASK: u32 = 0x1000_0000;
 /// `CP_MEC_CNTL__MEC_ME1_HALT_MASK` (`gfx_8_0_sh_mask.h:2771`).
 pub const CP_MEC_CNTL_MEC_ME1_HALT_MASK: u32 = 0x4000_0000;
+
+/// `CP_HQD_*` bitfields (`gfx_8_0_sh_mask.h`, `torvalds/linux@693c2e04`).
+pub const CP_HQD_ACTIVE_MASK: u32 = 0x0000_0001;
+pub const CP_HQD_VMID_MASK: u32 = 0x0000_000F;
+pub const CP_HQD_PIPE_PRIORITY_MASK: u32 = 0x0000_0003;
+pub const CP_HQD_QUEUE_PRIORITY_MASK: u32 = 0x0000_000F;
+pub const CP_HQD_PQ_DOORBELL_CONTROL_OFFSET_MASK: u32 = 0x007F_FFFC;
+pub const CP_HQD_PQ_DOORBELL_CONTROL_OFFSET_SHIFT: u32 = 2;
+pub const CP_HQD_PQ_DOORBELL_CONTROL_EN_MASK: u32 = 0x4000_0000;
+pub const CP_HQD_DEQUEUE_REQUEST_MASK: u32 = 0x0000_0007;
+pub const CP_HQD_DEQUEUE_REQUEST_RESET_WAVES: u32 = 0x0000_0002;
+pub const CP_HQD_DEQUEUE_REQUEST_DRAIN_WAVES: u32 = 0x0000_0001;
+
+/// `SRBM_GFX_CNTL` bitfields (`oss_3_0_sh_mask.h`, `torvalds/linux@693c2e04`).
+pub const SRBM_GFX_CNTL_PIPEID_SHIFT: u32 = 0;
+pub const SRBM_GFX_CNTL_MEID_SHIFT: u32 = 2;
+pub const SRBM_GFX_CNTL_VMID_SHIFT: u32 = 4;
+pub const SRBM_GFX_CNTL_QUEUEID_SHIFT: u32 = 8;
+
+/// Encodes `MM_SRBM_GFX_CNTL` for selecting `(me_id, pipe_id, queue_id, vmid)`.
+#[inline]
+pub const fn encode_srbm_gfx_cntl(me_id: u8, pipe_id: u8, queue_id: u8, vmid: u8) -> u32 {
+    ((pipe_id as u32 & 0x3) << SRBM_GFX_CNTL_PIPEID_SHIFT)
+        | ((me_id as u32 & 0x3) << SRBM_GFX_CNTL_MEID_SHIFT)
+        | ((vmid as u32 & 0xF) << SRBM_GFX_CNTL_VMID_SHIFT)
+        | ((queue_id as u32 & 0x7) << SRBM_GFX_CNTL_QUEUEID_SHIFT)
+}
 
 /// `SRBM_STATUS` bitfields (`oss_3_0_sh_mask.h`).
 pub const SRBM_STATUS_GRBM_RQ_PENDING_MASK: u32 = 0x0000_0020;

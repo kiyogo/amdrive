@@ -18,6 +18,7 @@ pub mod mmio;
 pub mod pci;
 pub mod pm4;
 pub mod pm4_validator;
+pub mod queue;
 pub mod recovery;
 pub mod ring;
 pub mod scheduler;

@@ -16,7 +16,8 @@ use amdrive_polaris::bo::{BoPlacement, BoTable};
 use amdrive_polaris::fence::FenceTimeline;
 use amdrive_polaris::gpuvm::Gmc8GpuVm;
 use amdrive_polaris::ih::{
-    VISLANDS30_IV_SRCID_CP_EOP, VISLANDS30_IV_SRCID_SDMA_TRAP, decode_vi_ih_iv,
+    VISLANDS30_IV_SRCID_CP_EOP, VISLANDS30_IV_SRCID_GFX_PAGE_INV_FAULT,
+    VISLANDS30_IV_SRCID_SDMA_TRAP, decode_vi_ih_iv,
 };
 use amdrive_polaris::lifecycle::{
     BringupFaultInjection, DeviceLifecycleState, IpBlockStatus, PolarisDeviceConfig,
@@ -28,6 +29,9 @@ use amdrive_polaris::mmio::{
 };
 use amdrive_polaris::pci::{PolarisVariant, classify_polaris10};
 use amdrive_polaris::pm4_validator::validate_polaris_compute_ib;
+use amdrive_polaris::queue::{
+    PolarisQueueManager, QueueEngine, QueueFaultReason, QueueIrqOutcome, QueueState,
+};
 use amdrive_polaris::recovery::{RecoveryController, RecoveryEvent, RecoveryState};
 use amdrive_polaris::ring::PolarisRingKind;
 use amdrive_polaris::scheduler::ContextPriority;
@@ -309,6 +313,11 @@ struct KmodBoSyncScratch {
     mec_fences: FenceTimeline<4>,
 }
 
+struct KmodQueueScratch {
+    mgr: PolarisQueueManager<8>,
+    bus: MockMmioBus<32, 64>,
+}
+
 static KMOD_SELF_TEST_LOCK: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
@@ -328,6 +337,12 @@ static KMOD_BO_SYNC_SCRATCH: KmodBssCell<KmodBoSyncScratch> =
         syncs: SyncTimelineTable::new(),
         sdma_fences: FenceTimeline::new(0),
         mec_fences: FenceTimeline::new(0),
+    }));
+
+static KMOD_QUEUE_SCRATCH: KmodBssCell<KmodQueueScratch> =
+    KmodBssCell(core::cell::UnsafeCell::new(KmodQueueScratch {
+        mgr: PolarisQueueManager::with_fairness_burst(2),
+        bus: MockMmioBus::new(),
     }));
 
 struct LockGuard<'a>(&'a core::sync::atomic::AtomicBool);
@@ -577,6 +592,133 @@ pub extern "C" fn amdrive_rust_bo_sync_self_test() -> i32 {
     0
 }
 
+/// Exercises the `#![no_std]` Polaris 10 Compute/SDMA queue lifecycle FSM
+/// (`Created -> Mapped -> Active -> Draining -> Preempted / Faulted -> Destroyed`),
+/// HQD doorbell ownership isolation, priority scheduling fairness, and isolated VM-fault
+/// routing without poisoning unrelated contexts over `MockMmioBus`.
+///
+/// Uses `.bss`-backed state so Linux kernel stack frame stays well below 256 bytes.
+#[unsafe(no_mangle)]
+pub extern "C" fn amdrive_rust_queue_lifecycle_self_test() -> i32 {
+    let Some(_guard) = acquire_self_test_lock() else {
+        return -22;
+    };
+    // SAFETY: Protected exclusively by `KMOD_SELF_TEST_LOCK` (`_guard`).
+    let scratch = unsafe { &mut *KMOD_QUEUE_SCRATCH.0.get() };
+    scratch.mgr.reset();
+    scratch.bus.reset();
+    let mgr = &mut scratch.mgr;
+    let bus = &mut scratch.bus;
+
+    let Ok(q_hi) = mgr.create_queue(
+        10,
+        2,
+        QueueEngine::ComputeMec,
+        ContextPriority::High,
+        PhysAddr::new(0x0000_0000_3200_0000),
+        64,
+    ) else {
+        return -22;
+    };
+    let Ok(q_peer) = mgr.create_queue(
+        20,
+        3,
+        QueueEngine::ComputeMec,
+        ContextPriority::Normal,
+        PhysAddr::new(0x0000_0000_3201_0000),
+        64,
+    ) else {
+        return -22;
+    };
+
+    let Ok(slot_hi) = mgr.map_queue(q_hi, 10, bus) else {
+        return -22;
+    };
+    let Ok(slot_peer) = mgr.map_queue(q_peer, 20, bus) else {
+        return -22;
+    };
+    if slot_hi.doorbell_index == slot_peer.doorbell_index {
+        return -22;
+    }
+    if mgr.activate_queue(q_hi, 10, bus).is_err() || mgr.activate_queue(q_peer, 20, bus).is_err() {
+        return -22;
+    }
+
+    // Cross-context doorbell ring must be refused with PermissionDenied
+    if mgr.ring_doorbell_direct(q_peer, 10, slot_peer.doorbell_index, 8, bus)
+        != Err(DriverError::PermissionDenied)
+    {
+        return -22;
+    }
+
+    // Priority fairness (burst=2): 2 High dispatches then yield to Normal peer
+    if mgr.enqueue_submission(q_hi, 10).is_err()
+        || mgr.enqueue_submission(q_hi, 10).is_err()
+        || mgr.enqueue_submission(q_hi, 10).is_err()
+        || mgr.enqueue_submission(q_peer, 20).is_err()
+    {
+        return -22;
+    }
+    let Ok(Some(d1)) = mgr.schedule_next_dispatch(bus) else {
+        return -22;
+    };
+    let Ok(Some(d2)) = mgr.schedule_next_dispatch(bus) else {
+        return -22;
+    };
+    let Ok(Some(d3)) = mgr.schedule_next_dispatch(bus) else {
+        return -22;
+    };
+    if d1.queue_id != q_hi || d2.queue_id != q_hi || d3.queue_id != q_peer {
+        return -22;
+    }
+
+    // Inject VM page fault for ctx 10 / vmid 2 -> isolates ONLY q_hi; q_peer stays Active!
+    let iv_fault = decode_vi_ih_iv([
+        u32::from(VISLANDS30_IV_SRCID_GFX_PAGE_INV_FAULT),
+        0x40,
+        (10u32 << 16) | (2u32 << 8),
+        0,
+    ]);
+    let Ok(QueueIrqOutcome::FaultIsolated {
+        faulted_queues: 1,
+        unaffected_active_queues: 1,
+        reason: QueueFaultReason::VmPageInvalidFault,
+        ..
+    }) = mgr.route_ih_interrupt(iv_fault, bus)
+    else {
+        return -22;
+    };
+    if mgr.queue_state(q_hi) != Some(QueueState::Faulted)
+        || mgr.queue_state(q_peer) != Some(QueueState::Active)
+    {
+        return -22;
+    }
+
+    // Drain & complete peer via CP_EOP -> Preempted -> Destroyed; destroy faulted q_hi
+    if mgr.begin_drain(q_peer, 20, bus) != Ok(QueueState::Draining) {
+        return -22;
+    }
+    let iv_eop = decode_vi_ih_iv([
+        u32::from(VISLANDS30_IV_SRCID_CP_EOP),
+        d3.fence_seq,
+        (20u32 << 16) | (3u32 << 8) | u32::from(slot_peer.slot_index),
+        0,
+    ]);
+    let Ok(QueueIrqOutcome::Completed {
+        drained_to_preempted: true,
+        ..
+    }) = mgr.route_ih_interrupt(iv_eop, bus)
+    else {
+        return -22;
+    };
+    if mgr.destroy_queue(q_hi, 10, bus) != Ok(QueueState::Destroyed)
+        || mgr.destroy_queue(q_peer, 20, bus) != Ok(QueueState::Destroyed)
+    {
+        return -22;
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -665,5 +807,6 @@ mod tests {
 
         assert_eq!(amdrive_rust_device_lifecycle_self_test(), 0);
         assert_eq!(amdrive_rust_bo_sync_self_test(), 0);
+        assert_eq!(amdrive_rust_queue_lifecycle_self_test(), 0);
     }
 }

@@ -19,14 +19,31 @@ pub struct PciId {
 /// AMD GPU architecture family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GpuArchitecture {
+    /// GCN 4.0 / Volcanic Islands (Polaris 10/11/20, `gfx803`).
     PolarisGcn4,
+    /// GCN 5.0 / Vega 10 (`gfx900`).
+    VegaGcn5,
+    /// GCN 5.1 / Vega 20 (`gfx906`).
+    Vega20Gcn51,
+    /// RDNA 2 / Navi 2x (`gfx1030`).
+    Rdna2,
+    /// RDNA 3 / Navi 3x (`gfx1100`).
+    Rdna3,
     Unknown,
 }
 
 /// AMD ISA target identifier.
+///
+/// ELF `e_flags` machine codes are verified verbatim against
+/// `llvm/llvm-project@2158560ac7fe8ad97dd59ac845a3cc74da0be4d5`
+/// (`llvm/include/llvm/BinaryFormat/ELF.h`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IsaTarget {
     Gfx803,
+    Gfx900,
+    Gfx906,
+    Gfx1030,
+    Gfx1100,
 }
 
 impl IsaTarget {
@@ -34,6 +51,22 @@ impl IsaTarget {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Gfx803 => "gfx803",
+            Self::Gfx900 => "gfx900",
+            Self::Gfx906 => "gfx906",
+            Self::Gfx1030 => "gfx1030",
+            Self::Gfx1100 => "gfx1100",
+        }
+    }
+
+    /// Parses a canonical LLVM AMDGPU target string (e.g. `"gfx803"`, `"gfx1100"`).
+    pub fn from_llvm_target(name: &str) -> Option<Self> {
+        match name {
+            "gfx803" => Some(Self::Gfx803),
+            "gfx900" => Some(Self::Gfx900),
+            "gfx906" => Some(Self::Gfx906),
+            "gfx1030" => Some(Self::Gfx1030),
+            "gfx1100" => Some(Self::Gfx1100),
+            _ => None,
         }
     }
 
@@ -42,13 +75,31 @@ impl IsaTarget {
     pub const fn elf_mach_flag(self) -> u32 {
         match self {
             Self::Gfx803 => 0x2a,
+            Self::Gfx900 => 0x2c,
+            Self::Gfx906 => 0x2f,
+            Self::Gfx1030 => 0x36,
+            Self::Gfx1100 => 0x41,
         }
     }
 
+    /// Default physical hardware wavefront width (64 on GCN/Vega; 32 on RDNA2/RDNA3).
     #[inline]
     pub const fn wavefront_size(self) -> u32 {
         match self {
-            Self::Gfx803 => 64,
+            Self::Gfx803 | Self::Gfx900 | Self::Gfx906 => 64,
+            Self::Gfx1030 | Self::Gfx1100 => 32,
+        }
+    }
+
+    /// Returns the architecture family for this ISA target.
+    #[inline]
+    pub const fn architecture(self) -> GpuArchitecture {
+        match self {
+            Self::Gfx803 => GpuArchitecture::PolarisGcn4,
+            Self::Gfx900 => GpuArchitecture::VegaGcn5,
+            Self::Gfx906 => GpuArchitecture::Vega20Gcn51,
+            Self::Gfx1030 => GpuArchitecture::Rdna2,
+            Self::Gfx1100 => GpuArchitecture::Rdna3,
         }
     }
 }
@@ -116,7 +167,7 @@ impl DeviceCapabilities {
     }
 }
 
-/// Honest subsystem/feature verification status taxonomy (AGENTS.md §5).
+/// Honest subsystem/feature/architecture verification status taxonomy (AGENTS.md §5 & Phase V §21).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum VerificationStatus {
     NotStarted,
@@ -127,7 +178,11 @@ pub enum VerificationStatus {
     UnitPass,
     OraclePass,
     DifferentialPass,
+    /// Verified on real physical AMD GPU hardware via the Track A Mesa RADV Vulkan backend.
+    VulkanHardwareVerified,
     HardwarePass,
+    /// Specification-backed profile only; NEVER tested on physical hardware.
+    Unverified,
     Blocked,
     Failed,
 }
@@ -144,10 +199,18 @@ impl VerificationStatus {
             Self::UnitPass => "UNIT_PASS",
             Self::OraclePass => "ORACLE_PASS",
             Self::DifferentialPass => "DIFFERENTIAL_PASS",
+            Self::VulkanHardwareVerified => "VULKAN_HARDWARE_VERIFIED",
             Self::HardwarePass => "HARDWARE_PASS",
+            Self::Unverified => "UNVERIFIED",
             Self::Blocked => "BLOCKED",
             Self::Failed => "FAILED",
         }
+    }
+
+    /// Returns `true` iff this status represents real physical GPU hardware verification.
+    #[inline]
+    pub const fn is_hardware_verified(self) -> bool {
+        matches!(self, Self::VulkanHardwareVerified | Self::HardwarePass)
     }
 }
 

@@ -30,6 +30,7 @@ rust-obj:
 		-u amdrive_rust_recovery_self_test \
 		-u amdrive_rust_device_lifecycle_self_test \
 		-u amdrive_rust_bo_sync_self_test \
+		-u amdrive_rust_queue_lifecycle_self_test \
 		$(RUST_LIB) \
 		-o $(PWD)/amdrive_kmod_rust.o_shipped
 	objcopy --remove-section=.llvmbc --remove-section=.llvmcmd --remove-section=.eh_frame \
