@@ -262,6 +262,14 @@ pub struct SpirvParamField {
     pub ty: PtxType,
     pub offset: u32,
     pub size: u32,
+    /// Sorted byte sub-offsets within this parameter loaded as 64-bit non-float values
+    /// (`ld.param.{u64,s64,b64}` / `.v2` / `.v4`), or conservatively every 8-byte aligned
+    /// slot if the parameter's address is taken.
+    pub ptr_suboffsets: Vec<u32>,
+    /// True when `ptr_suboffsets` was populated conservatively (address-taken aggregate).
+    pub ptr_suboffsets_conservative: bool,
+    /// True for by-value aggregate/array parameters (`.param .b8 s[N]`), false for scalar params.
+    pub is_aggregate: bool,
 }
 
 /// Compiled SPIR-V 1.5 compute shader module + PushConstant/StorageBuffer ABI layout.
@@ -525,6 +533,7 @@ impl SpirvBuilder {
         // Analyze parameter ABI requirements, global buffer usage, and shared memory usage.
         let param_names: BTreeSet<String> = kernel.params.iter().map(|p| p.name.clone()).collect();
         let mut addr_taken_params = BTreeSet::new();
+        let mut param_u64_loads: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
         let mut uses_bar_red = false;
         let mut uses_reg_indirect_param = false;
         for stmt in &kernel.body {
@@ -548,11 +557,35 @@ impl SpirvBuilder {
                 if inst.opcode == "ld"
                     && inst.modifiers.iter().any(|m| m == ".param")
                     && let Some(Operand::Address { base, offset }) = inst.operands.get(1)
-                    && (base.starts_with('%')
-                        || *offset != 0
-                        || matches!(inst.operands.first(), Some(Operand::Vector(_))))
                 {
-                    uses_reg_indirect_param = true;
+                    if base.starts_with('%')
+                        || *offset != 0
+                        || matches!(inst.operands.first(), Some(Operand::Vector(_)))
+                    {
+                        uses_reg_indirect_param = true;
+                    }
+                    let is_64bit_nonfloat = inst
+                        .modifiers
+                        .iter()
+                        .any(|m| matches!(m.as_str(), ".u64" | ".s64" | ".b64"));
+                    if is_64bit_nonfloat && param_names.contains(base) {
+                        let lanes: i64 = if inst.modifiers.iter().any(|m| m == ".v4") {
+                            4
+                        } else if inst.modifiers.iter().any(|m| m == ".v2") {
+                            2
+                        } else if let Some(Operand::Vector(v)) = inst.operands.first() {
+                            v.len().max(1) as i64
+                        } else {
+                            1
+                        };
+                        let entry = param_u64_loads.entry(base.clone()).or_default();
+                        for lane in 0..lanes {
+                            let sub = *offset + lane * 8;
+                            if sub >= 0 {
+                                entry.insert(sub as u32);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -573,11 +606,29 @@ impl SpirvBuilder {
                 (p.effective_align(), p.total_bytes().max(1))
             };
             cursor = (cursor + align - 1) & !(align - 1);
+            let is_aggregate = p.array_len.is_some();
+            let conservative = addr_taken_params.contains(&p.name) && sz >= 8;
+            let ptr_suboffsets: Vec<u32> = if conservative {
+                (0..sz)
+                    .step_by(8)
+                    .filter(|&sub| sub.saturating_add(8) <= sz)
+                    .collect()
+            } else if let Some(set) = param_u64_loads.get(&p.name) {
+                set.iter()
+                    .copied()
+                    .filter(|&sub| sub.saturating_add(8) <= sz)
+                    .collect()
+            } else {
+                Vec::new()
+            };
             param_fields.push(SpirvParamField {
                 name: p.name.clone(),
                 ty: p.ty,
                 offset: cursor,
                 size: sz,
+                ptr_suboffsets,
+                ptr_suboffsets_conservative: conservative,
+                is_aggregate,
             });
             param_byte_offsets.insert(p.name.clone(), cursor);
             cursor += sz;

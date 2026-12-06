@@ -2724,7 +2724,7 @@ pub unsafe extern "C" fn cuLaunchKernel(
             // SAFETY: Caller guarantees each argument pointer points to `field.size` readable bytes.
             let raw_slice = unsafe { std::slice::from_raw_parts(arg_ptr.cast::<u8>(), sz) };
 
-            if sz == 8 && !field.ty.is_float() {
+            if !field.is_aggregate && sz == 8 && !field.ty.is_float() {
                 let raw_u64 = u64::from_le_bytes([
                     raw_slice[0],
                     raw_slice[1],
@@ -2753,6 +2753,46 @@ pub unsafe extern "C" fn cuLaunchKernel(
                 target_slice[off..off + 8].copy_from_slice(&final_u64.to_le_bytes());
             } else {
                 target_slice[off..off + sz].copy_from_slice(raw_slice);
+                for &sub_off_u32 in &field.ptr_suboffsets {
+                    let sub_off = sub_off_u32 as usize;
+                    if sub_off + 8 > sz {
+                        continue;
+                    }
+                    let slice_pos = off + sub_off;
+                    let raw_u64 = u64::from_le_bytes([
+                        target_slice[slice_pos],
+                        target_slice[slice_pos + 1],
+                        target_slice[slice_pos + 2],
+                        target_slice[slice_pos + 3],
+                        target_slice[slice_pos + 4],
+                        target_slice[slice_pos + 5],
+                        target_slice[slice_pos + 6],
+                        target_slice[slice_pos + 7],
+                    ]);
+                    if raw_u64 == 0 {
+                        continue;
+                    }
+                    let translated = if raw_u64 >= ap_start && raw_u64 < ap_end {
+                        ctx.mem
+                            .resolve_range(ctx.id, GpuVa::new(raw_u64), 0)
+                            .ok()
+                            .and_then(|(alloc, buf_off)| {
+                                ctx.buffers
+                                    .get(&alloc.handle)
+                                    .map(|vk_buf| vk_buf.device_address.saturating_add(buf_off))
+                            })
+                    } else if is_vmm_aperture_addr(raw_u64) {
+                        ctx.vmm.resolve_kernel_ptr(raw_u64).ok()
+                    } else {
+                        None
+                    };
+                    if let Some(final_u64) = translated {
+                        target_slice[slice_pos..slice_pos + 8]
+                            .copy_from_slice(&final_u64.to_le_bytes());
+                    } else if !field.ptr_suboffsets_conservative && is_vmm_aperture_addr(raw_u64) {
+                        return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+                    }
+                }
             }
         }
 
@@ -2890,13 +2930,25 @@ pub unsafe extern "C" fn cuFuncGetParamInfo(
             .ok_or(CUresult::CUDA_ERROR_INVALID_VALUE)?;
         let mut offset = 0usize;
         for p in &kernel_ast.params[..param_index] {
-            let sz = p.ty.byte_size() as usize;
-            let align = sz.max(1);
+            let (align, sz) = if p.ty == amdrive_ptx::PtxType::Pred && p.array_len.is_none() {
+                (4usize, 4usize)
+            } else {
+                (
+                    p.effective_align() as usize,
+                    p.total_bytes().max(1) as usize,
+                )
+            };
             offset = (offset + align - 1) & !(align - 1);
             offset += sz;
         }
-        let sz = param.ty.byte_size() as usize;
-        let align = sz.max(1);
+        let (align, sz) = if param.ty == amdrive_ptx::PtxType::Pred && param.array_len.is_none() {
+            (4usize, 4usize)
+        } else {
+            (
+                param.effective_align() as usize,
+                param.total_bytes().max(1) as usize,
+            )
+        };
         offset = (offset + align - 1) & !(align - 1);
         // SAFETY: `param_offset` and `param_size` were checked non-null.
         unsafe {

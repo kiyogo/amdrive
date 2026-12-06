@@ -775,3 +775,76 @@ L_DONE:
     assert!(!audit.opcodes.contains(&OP_SWITCH));
     assert!(audit.opcodes.contains(&OP_LOOP_MERGE));
 }
+
+#[test]
+fn tracks_ptr_suboffsets_in_by_value_b8_struct_params() {
+    let ptx = r#"
+.version 7.8
+.target sm_61
+.address_size 64
+
+.visible .entry fusion_struct_kernel(
+    .param .u64 p_out,
+    .param .align 8 .b8 p_fusion[80]
+) {
+    .reg .pred %p<2>;
+    .reg .u32 %r<4>;
+    .reg .u64 %rd<8>;
+    ld.param.u64 %rd0, [p_out];
+    ld.param.u64 %rd1, [p_fusion+0];
+    ld.param.v2.u64 {%rd2, %rd3}, [p_fusion+8];
+    ld.param.u32 %r0, [p_fusion+24];
+    mov.u32 %r1, %tid.x;
+    setp.ge.u32 %p0, %r1, %r0;
+    @%p0 bra L_END;
+    cvt.u64.u32 %rd4, %r1;
+    shl.b64 %rd4, %rd4, 2;
+    add.u64 %rd5, %rd1, %rd4;
+    ld.global.u32 %r2, [%rd5];
+    add.u64 %rd6, %rd2, %rd4;
+    ld.global.u32 %r3, [%rd6];
+    add.u32 %r2, %r2, %r3;
+    setp.eq.u64 %p1, %rd3, 0;
+    @%p1 bra L_STORE;
+    add.u64 %rd7, %rd3, %rd4;
+    ld.global.u32 %r3, [%rd7];
+    add.u32 %r2, %r2, %r3;
+L_STORE:
+    add.u64 %rd0, %rd0, %rd4;
+    st.global.u32 [%rd0], %r2;
+L_END:
+    ret;
+}
+
+.visible .entry addr_taken_struct_kernel(
+    .param .u64 p_out,
+    .param .align 8 .b8 p_blob[24]
+) {
+    .reg .u64 %rd<4>;
+    ld.param.u64 %rd0, [p_out];
+    cvta.param.u64 %rd1, p_blob;
+    ld.param.u64 %rd2, [%rd1+8];
+    st.global.u64 [%rd0], %rd2;
+    ret;
+}
+"#;
+    let module = parse_ptx(ptx).expect("parse struct kernels");
+    let spv0 = lower_kernel_with_module_to_spirv(Some(&module), &module.kernels[0], [64, 1, 1])
+        .expect("lower fusion_struct_kernel");
+    assert_eq!(spv0.arg_abi, ArgAbi::StorageBuffer);
+    assert_eq!(spv0.params.len(), 2);
+    assert!(!spv0.params[0].is_aggregate);
+    assert_eq!(spv0.params[1].size, 80);
+    assert!(spv0.params[1].is_aggregate);
+    assert!(!spv0.params[1].ptr_suboffsets_conservative);
+    assert_eq!(spv0.params[1].ptr_suboffsets, vec![0, 8, 16]);
+    let _ = validate_spirv_words(&spv0.words);
+
+    let spv1 = lower_kernel_with_module_to_spirv(Some(&module), &module.kernels[1], [64, 1, 1])
+        .expect("lower addr_taken_struct_kernel");
+    assert_eq!(spv1.arg_abi, ArgAbi::StorageBuffer);
+    assert!(spv1.params[1].is_aggregate);
+    assert!(spv1.params[1].ptr_suboffsets_conservative);
+    assert_eq!(spv1.params[1].ptr_suboffsets, vec![0, 8, 16]);
+    let _ = validate_spirv_words(&spv1.words);
+}
