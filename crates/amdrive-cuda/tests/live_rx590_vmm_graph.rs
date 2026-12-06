@@ -760,3 +760,207 @@ fn driver_disjoint_aperture_and_gpu_written_bda_resolution_live_rx590() {
     assert_eq!(cuMemFree_v2(d_alloc), CUresult::CUDA_SUCCESS);
     assert_eq!(cuCtxDestroy_v2(ctx), CUresult::CUDA_SUCCESS);
 }
+
+const FUSION_80B_STRUCT_PTX: &[u8] = concat!(
+    ".version 7.8\n",
+    ".target sm_61\n",
+    ".address_size 64\n",
+    ".visible .entry fusion_80b_add(\n",
+    "    .param .u64 p_out,\n",
+    "    .param .align 8 .b8 p_fusion[80]\n",
+    ") {\n",
+    "    .reg .pred %p<3>;\n",
+    "    .reg .u32 %r<5>;\n",
+    "    .reg .u64 %rd<9>;\n",
+    "    ld.param.u64 %rd0, [p_out];\n",
+    "    ld.param.u64 %rd1, [p_fusion+0];\n",
+    "    ld.param.u64 %rd2, [p_fusion+8];\n",
+    "    ld.param.u64 %rd3, [p_fusion+16];\n",
+    "    ld.param.u32 %r0, [p_fusion+24];\n",
+    "    mov.u32 %r1, %tid.x;\n",
+    "    setp.ge.u32 %p0, %r1, %r0;\n",
+    "    @%p0 bra L_END;\n",
+    "    cvt.u64.u32 %rd4, %r1;\n",
+    "    shl.b64 %rd4, %rd4, 2;\n",
+    "    add.u64 %rd5, %rd1, %rd4;\n",
+    "    ld.global.u32 %r2, [%rd5];\n",
+    "    add.u64 %rd6, %rd2, %rd4;\n",
+    "    ld.global.u32 %r3, [%rd6];\n",
+    "    add.u32 %r2, %r2, %r3;\n",
+    "    setp.eq.u64 %p1, %rd3, 0;\n",
+    "    @%p1 bra L_STORE;\n",
+    "    add.u64 %rd7, %rd3, %rd4;\n",
+    "    ld.global.u32 %r4, [%rd7];\n",
+    "    add.u32 %r2, %r2, %r4;\n",
+    "L_STORE:\n",
+    "    add.u64 %rd8, %rd0, %rd4;\n",
+    "    st.global.u32 [%rd8], %r2;\n",
+    "L_END:\n",
+    "    ret;\n",
+    "}\n\0",
+)
+.as_bytes();
+
+#[test]
+fn driver_by_value_80b_struct_param_ptr_translation_live_rx590() {
+    assert_eq!(cuInit(0), CUresult::CUDA_SUCCESS);
+    let mut count = 0;
+    assert_eq!(
+        unsafe { cuDeviceGetCount(&mut count) },
+        CUresult::CUDA_SUCCESS
+    );
+    if count == 0 {
+        return;
+    }
+    let mut dev = -1;
+    assert_eq!(unsafe { cuDeviceGet(&mut dev, 0) }, CUresult::CUDA_SUCCESS);
+    let mut ctx: CUcontext = ptr::null_mut();
+    assert_eq!(
+        unsafe { cuCtxCreate_v2(&mut ctx, 0, dev) },
+        CUresult::CUDA_SUCCESS
+    );
+
+    let n = 64usize;
+    let bytes = n * 4;
+    let mut d_a: CUdeviceptr = 0;
+    let mut d_out: CUdeviceptr = 0;
+    assert_eq!(
+        unsafe { cuMemAlloc_v2(&mut d_a, bytes) },
+        CUresult::CUDA_SUCCESS
+    );
+    assert_eq!(
+        unsafe { cuMemAlloc_v2(&mut d_out, bytes) },
+        CUresult::CUDA_SUCCESS
+    );
+
+    // Put second operand inside a VMM-mapped 2 MiB region (mirrors ggml-cuda fusion args).
+    let prop = CUmemAllocationProp {
+        type_: CU_MEM_ALLOCATION_TYPE_PINNED,
+        requestedHandleTypes: CU_MEM_HANDLE_TYPE_NONE,
+        location: CUmemLocation {
+            type_: CU_MEM_LOCATION_TYPE_DEVICE,
+            id: 0,
+        },
+        win32HandleMetaData: ptr::null_mut(),
+        allocFlags: CUmemAllocationPropAllocFlags::default(),
+    };
+    let mut gran = 0usize;
+    assert_eq!(
+        unsafe {
+            cuMemGetAllocationGranularity(&mut gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM)
+        },
+        CUresult::CUDA_SUCCESS
+    );
+    let mut vmm_b: CUdeviceptr = 0;
+    let mut vmm_h: CUmemGenericAllocationHandle = 0;
+    assert_eq!(
+        unsafe { cuMemAddressReserve(&mut vmm_b, gran, gran, 0, 0) },
+        CUresult::CUDA_SUCCESS
+    );
+    assert_eq!(
+        unsafe { cuMemCreate(&mut vmm_h, gran, &prop, 0) },
+        CUresult::CUDA_SUCCESS
+    );
+    assert_eq!(cuMemMap(vmm_b, gran, 0, vmm_h, 0), CUresult::CUDA_SUCCESS);
+    let desc_rw = CUmemAccessDesc {
+        location: CUmemLocation {
+            type_: CU_MEM_LOCATION_TYPE_DEVICE,
+            id: 0,
+        },
+        flags: CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
+    };
+    assert_eq!(
+        unsafe { cuMemSetAccess(vmm_b, gran, &desc_rw, 1) },
+        CUresult::CUDA_SUCCESS
+    );
+
+    let host_a: Vec<u32> = (0..n as u32).map(|i| i * 11 + 3).collect();
+    let host_b: Vec<u32> = (0..n as u32).map(|i| i * 7 + 100).collect();
+    let expected: Vec<u32> = host_a.iter().zip(&host_b).map(|(&a, &b)| a + b).collect();
+    assert_eq!(
+        unsafe { cuMemcpyHtoD_v2(d_a, host_a.as_ptr().cast(), bytes) },
+        CUresult::CUDA_SUCCESS
+    );
+    assert_eq!(
+        unsafe { cuMemcpyHtoD_v2(vmm_b + 1024, host_b.as_ptr().cast(), bytes) },
+        CUresult::CUDA_SUCCESS
+    );
+
+    let mut module: CUmodule = ptr::null_mut();
+    let mut func: CUfunction = ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            cuModuleLoadData(&mut module, FUSION_80B_STRUCT_PTX.as_ptr().cast()),
+            CUresult::CUDA_SUCCESS
+        );
+        assert_eq!(
+            cuModuleGetFunction(&mut func, module, c"fusion_80b_add".as_ptr()),
+            CUresult::CUDA_SUCCESS
+        );
+
+        // Verify cuFuncGetParamInfo reports exact 80-byte size (critical for CUDA Graph capture!).
+        let mut p_off = 0usize;
+        let mut p_sz = 0usize;
+        assert_eq!(
+            cuFuncGetParamInfo(func, 1, &mut p_off, &mut p_sz),
+            CUresult::CUDA_SUCCESS
+        );
+        assert_eq!(p_off, 8);
+        assert_eq!(p_sz, 80);
+
+        // Build 80-byte struct with:
+        // +0: cuMemAlloc_v2 ptr, +8: VMM ptr (+1024 offset), +16: NULL (0),
+        // +24: n (u32), +72: uninitialized host stack tail (0x7f51_0000_0000).
+        let mut fusion_struct = [0u8; 80];
+        fusion_struct[0..8].copy_from_slice(&d_a.to_le_bytes());
+        fusion_struct[8..16].copy_from_slice(&(vmm_b + 1024).to_le_bytes());
+        fusion_struct[16..24].copy_from_slice(&0u64.to_le_bytes());
+        fusion_struct[24..28].copy_from_slice(&(n as u32).to_le_bytes());
+        fusion_struct[72..80].copy_from_slice(&0x7f51_0000_0000u64.to_le_bytes());
+
+        let mut p_out = d_out;
+        let mut params: [*mut c_void; 2] = [
+            (&mut p_out as *mut CUdeviceptr).cast(),
+            fusion_struct.as_mut_ptr().cast(),
+        ];
+        assert_eq!(
+            cuLaunchKernel(
+                func,
+                1,
+                1,
+                1,
+                64,
+                1,
+                1,
+                0,
+                ptr::null_mut(),
+                params.as_mut_ptr(),
+                ptr::null_mut(),
+            ),
+            CUresult::CUDA_SUCCESS
+        );
+    }
+    assert_eq!(cuCtxSynchronize(), CUresult::CUDA_SUCCESS);
+
+    let mut gpu_out = vec![0u32; n];
+    assert_eq!(
+        unsafe { cuMemcpyDtoH_v2(gpu_out.as_mut_ptr().cast(), d_out, bytes) },
+        CUresult::CUDA_SUCCESS
+    );
+    let exp_bytes = unsafe { std::slice::from_raw_parts(expected.as_ptr().cast::<u8>(), bytes) };
+    let out_bytes = unsafe { std::slice::from_raw_parts(gpu_out.as_ptr().cast::<u8>(), bytes) };
+    let rep = compare_strict("by_value_80b_struct_param", exp_bytes, out_bytes, 8);
+    assert!(
+        rep.passed && rep.different_bytes == 0,
+        "80B struct param kernel mismatch: {} diff bytes",
+        rep.different_bytes
+    );
+
+    assert_eq!(cuModuleUnload(module), CUresult::CUDA_SUCCESS);
+    assert_eq!(cuMemUnmap(vmm_b, gran), CUresult::CUDA_SUCCESS);
+    assert_eq!(cuMemRelease(vmm_h), CUresult::CUDA_SUCCESS);
+    assert_eq!(cuMemAddressFree(vmm_b, gran), CUresult::CUDA_SUCCESS);
+    assert_eq!(cuMemFree_v2(d_out), CUresult::CUDA_SUCCESS);
+    assert_eq!(cuMemFree_v2(d_a), CUresult::CUDA_SUCCESS);
+    assert_eq!(cuCtxDestroy_v2(ctx), CUresult::CUDA_SUCCESS);
+}

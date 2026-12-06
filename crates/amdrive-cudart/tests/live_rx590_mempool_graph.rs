@@ -872,3 +872,155 @@ fn cudart_phase4_graph_dag_and_stream_capture_live_rx590() {
         assert_eq!(cudaDeviceReset(), cudaError_t::cudaSuccess);
     }
 }
+
+#[test]
+fn cudart_phase4_graph_capture_by_value_80b_struct_param_live_rx590() {
+    const FUSION_80B_PTX: &[u8] = concat!(
+        ".version 7.8\n",
+        ".target sm_61\n",
+        ".address_size 64\n",
+        ".visible .entry fusion_80b_graph(\n",
+        "    .param .u64 p_out,\n",
+        "    .param .align 8 .b8 p_fusion[80]\n",
+        ") {\n",
+        "    .reg .pred %p<2>;\n",
+        "    .reg .u32 %r<4>;\n",
+        "    .reg .u64 %rd<7>;\n",
+        "    ld.param.u64 %rd0, [p_out];\n",
+        "    ld.param.u64 %rd1, [p_fusion+0];\n",
+        "    ld.param.u64 %rd2, [p_fusion+8];\n",
+        "    ld.param.u32 %r0, [p_fusion+24];\n",
+        "    mov.u32 %r1, %tid.x;\n",
+        "    setp.ge.u32 %p0, %r1, %r0;\n",
+        "    @%p0 bra DONE;\n",
+        "    cvt.u64.u32 %rd3, %r1;\n",
+        "    shl.b64 %rd3, %rd3, 2;\n",
+        "    add.u64 %rd4, %rd1, %rd3;\n",
+        "    ld.global.u32 %r2, [%rd4];\n",
+        "    add.u64 %rd5, %rd2, %rd3;\n",
+        "    ld.global.u32 %r3, [%rd5];\n",
+        "    add.u32 %r2, %r2, %r3;\n",
+        "    add.u64 %rd6, %rd0, %rd3;\n",
+        "    st.global.u32 [%rd6], %r2;\n",
+        "DONE:\n",
+        "    ret;\n",
+        "}\n\0",
+    )
+    .as_bytes();
+
+    unsafe {
+        let mut dev_count = 0;
+        if cudaGetDeviceCount(&mut dev_count) != cudaError_t::cudaSuccess || dev_count == 0 {
+            return;
+        }
+        assert_eq!(cudaSetDevice(0), cudaError_t::cudaSuccess);
+
+        let n = 64usize;
+        let bytes = n * 4;
+        let (mut d_a, mut d_b, mut d_out) = (ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+        assert_eq!(cudaMalloc(&mut d_a, bytes), cudaError_t::cudaSuccess);
+        assert_eq!(cudaMalloc(&mut d_b, bytes), cudaError_t::cudaSuccess);
+        assert_eq!(cudaMalloc(&mut d_out, bytes), cudaError_t::cudaSuccess);
+
+        let host_a: Vec<u32> = (0..n as u32).map(|i| i * 5 + 1).collect();
+        let host_b: Vec<u32> = (0..n as u32).map(|i| i * 13 + 7).collect();
+        let expected: Vec<u32> = host_a.iter().zip(&host_b).map(|(&a, &b)| a + b).collect();
+        assert_eq!(
+            cudaMemcpy(
+                d_a,
+                host_a.as_ptr().cast(),
+                bytes,
+                cudaMemcpyKind::cudaMemcpyHostToDevice,
+            ),
+            cudaError_t::cudaSuccess
+        );
+        assert_eq!(
+            cudaMemcpy(
+                d_b,
+                host_b.as_ptr().cast(),
+                bytes,
+                cudaMemcpyKind::cudaMemcpyHostToDevice,
+            ),
+            cudaError_t::cudaSuccess
+        );
+        assert_eq!(cudaMemset(d_out, 0, bytes), cudaError_t::cudaSuccess);
+
+        let mut mod_f: *mut c_void = ptr::null_mut();
+        let mut fn_f: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            cuModuleLoadData(&mut mod_f, FUSION_80B_PTX.as_ptr().cast()),
+            amdrive_cuda::abi::CUresult::CUDA_SUCCESS
+        );
+        assert_eq!(
+            cuModuleGetFunction(&mut fn_f, mod_f, c"fusion_80b_graph".as_ptr()),
+            amdrive_cuda::abi::CUresult::CUDA_SUCCESS
+        );
+
+        let mut stream: cudaStream_t = ptr::null_mut();
+        assert_eq!(cudaStreamCreate(&mut stream), cudaError_t::cudaSuccess);
+        assert_eq!(
+            cudaStreamBeginCapture(stream, cudaStreamCaptureMode::cudaStreamCaptureModeGlobal),
+            cudaError_t::cudaSuccess
+        );
+
+        let mut fusion = [0u8; 80];
+        fusion[0..8].copy_from_slice(&(d_a as u64).to_le_bytes());
+        fusion[8..16].copy_from_slice(&(d_b as u64).to_le_bytes());
+        fusion[24..28].copy_from_slice(&(n as u32).to_le_bytes());
+        fusion[72..80].copy_from_slice(&0x7f51_0000_0000u64.to_le_bytes());
+
+        let mut p_out = d_out;
+        let mut args: [*mut c_void; 2] = [
+            (&mut p_out as *mut *mut c_void).cast(),
+            fusion.as_mut_ptr().cast(),
+        ];
+        assert_eq!(
+            cudaLaunchKernel(
+                fn_f,
+                dim3 { x: 1, y: 1, z: 1 },
+                dim3 { x: 64, y: 1, z: 1 },
+                args.as_mut_ptr(),
+                0,
+                stream,
+            ),
+            cudaError_t::cudaSuccess
+        );
+
+        let mut graph: cudaGraph_t = ptr::null_mut();
+        assert_eq!(
+            cudaStreamEndCapture(stream, &mut graph),
+            cudaError_t::cudaSuccess
+        );
+        let mut exec: cudaGraphExec_t = ptr::null_mut();
+        assert_eq!(
+            cudaGraphInstantiate(&mut exec, graph, ptr::null_mut(), ptr::null_mut(), 0),
+            cudaError_t::cudaSuccess
+        );
+        assert_eq!(cudaGraphLaunch(exec, stream), cudaError_t::cudaSuccess);
+        assert_eq!(cudaStreamSynchronize(stream), cudaError_t::cudaSuccess);
+
+        let mut got = vec![0u32; n];
+        assert_eq!(
+            cudaMemcpy(
+                got.as_mut_ptr().cast(),
+                d_out,
+                bytes,
+                cudaMemcpyKind::cudaMemcpyDeviceToHost,
+            ),
+            cudaError_t::cudaSuccess
+        );
+        assert_eq!(got, expected, "CUDA Graph 80B struct param replay mismatch");
+
+        assert_eq!(cudaGraphExecDestroy(exec), cudaError_t::cudaSuccess);
+        assert_eq!(cudaGraphDestroy(graph), cudaError_t::cudaSuccess);
+        assert_eq!(cudaStreamDestroy(stream), cudaError_t::cudaSuccess);
+        assert_eq!(cudaFree(d_out), cudaError_t::cudaSuccess);
+        assert_eq!(cudaFree(d_b), cudaError_t::cudaSuccess);
+        assert_eq!(cudaFree(d_a), cudaError_t::cudaSuccess);
+        assert_eq!(
+            cuModuleUnload(mod_f),
+            amdrive_cuda::abi::CUresult::CUDA_SUCCESS
+        );
+        assert_eq!(cudaDeviceReset(), cudaError_t::cudaSuccess);
+    }
+}
