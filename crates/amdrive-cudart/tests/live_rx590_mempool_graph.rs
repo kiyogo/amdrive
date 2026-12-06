@@ -875,6 +875,7 @@ fn cudart_phase4_graph_dag_and_stream_capture_live_rx590() {
 
 #[test]
 fn cudart_phase4_graph_capture_by_value_80b_struct_param_live_rx590() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     const FUSION_80B_PTX: &[u8] = concat!(
         ".version 7.8\n",
         ".target sm_61\n",
