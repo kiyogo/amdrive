@@ -528,13 +528,14 @@ fn live_rx590_warp32_and_dp4a_strict_differential() {
         assert_eq!(cuDeviceGet(&mut dev, 0), CUresult::CUDA_SUCCESS);
         assert_eq!(cuCtxCreate_v2(&mut ctx, 0, dev), CUresult::CUDA_SUCCESS);
 
-        // Honest WarpSize reporting on RX 590 GME stays 64.
-        let mut hw_warp_size = 0;
+        // CUDA ABI virtual warp width is 32 (emulated on physical Polaris GCN wave64).
+        let mut cuda_warp_size = 0;
         assert_eq!(
-            cuDeviceGetAttribute(&mut hw_warp_size, CU_DEVICE_ATTRIBUTE_WARP_SIZE, dev),
+            cuDeviceGetAttribute(&mut cuda_warp_size, CU_DEVICE_ATTRIBUTE_WARP_SIZE, dev),
             CUresult::CUDA_SUCCESS
         );
-        assert_eq!(hw_warp_size, 64);
+        assert_eq!(cuda_warp_size, 32);
+        assert_eq!(amdrive_core::IsaTarget::Gfx803.wavefront_size(), 64);
 
         let mut module: CUmodule = ptr::null_mut();
         assert_eq!(

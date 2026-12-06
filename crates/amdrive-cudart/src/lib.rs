@@ -1822,7 +1822,7 @@ mod tests {
             .to_str()
             .expect("utf8");
         assert!(name.contains("AMD Radeon"), "unexpected name: {name}");
-        assert_eq!(prop.warpSize, 64);
+        assert_eq!(prop.warpSize, 32);
         assert_eq!(prop.multiProcessorCount, 36);
         assert_eq!(prop.sharedMemPerBlock, 65_536);
 

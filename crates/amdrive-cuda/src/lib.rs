@@ -832,8 +832,18 @@ pub unsafe extern "C" fn cuDeviceGetAttribute(
             CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Z => 65535,
             CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK => info.caps.lds_bytes_per_cu as c_int,
             CU_DEVICE_ATTRIBUTE_TOTAL_CONSTANT_MEMORY => 65536,
-            // Honest AMD GCN wavefront size (64); do not hide wave64 behind fake warp32!
-            CU_DEVICE_ATTRIBUTE_WARP_SIZE => info.caps.wavefront_size as c_int,
+            // CUDA ABI virtual warp width is 32 because `amdrive-ptx` emulates Warp-32 `%laneid` /
+            // `shfl.sync` / 32-bit `vote.ballot` semantics and unmodified NVCC kernels (e.g.
+            // `ggml-cuda` `mul_mat_vec_q`/`mul_mat_q`) hardcode `WARP_SIZE=32`, `tmp_shared[1536]`,
+            // and `.maxntid 128`. Physical Polaris GCN (`PolarisHal`/`DeviceCapabilities::wavefront_size`)
+            // honestly remains 64; set `AMDRIVE_REPORT_HW_WAVEFRONT_SIZE=1` for raw hardware width.
+            CU_DEVICE_ATTRIBUTE_WARP_SIZE => {
+                if std::env::var_os("AMDRIVE_REPORT_HW_WAVEFRONT_SIZE").is_some_and(|v| v == "1") {
+                    info.caps.wavefront_size as c_int
+                } else {
+                    32
+                }
+            }
             CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_BLOCK => 65536,
             CU_DEVICE_ATTRIBUTE_CLOCK_RATE => (info.caps.max_engine_clock_mhz * 1000) as c_int,
             CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT => info.caps.compute_units as c_int,
@@ -3755,7 +3765,10 @@ mod tests {
             unsafe { cuDeviceGetAttribute(&mut warp_size, CU_DEVICE_ATTRIBUTE_WARP_SIZE, dev) },
             CUresult::CUDA_SUCCESS
         );
-        assert_eq!(warp_size, 64);
+        assert_eq!(warp_size, 32);
+        // Physical Polaris GCN hardware wavefront width remains honestly 64 in core/HAL.
+        assert_eq!(amdrive_core::IsaTarget::Gfx803.wavefront_size(), 64);
+        assert_eq!(discover_polaris_devices()[0].caps.wavefront_size, 64);
 
         let expected_attrs = [
             (CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_BLOCK, 65_536),
